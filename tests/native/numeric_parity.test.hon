@@ -1,0 +1,159 @@
+import "@tests/support"
+
+float32_runtime_arithmetic_rounds_each_result test {
+    context := try support.init("float32 runtime arithmetic")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "float32_runtime_arithmetic_rounds_each_result",
+        `calculate proc(large, factor, one, ten f32) i32 {
+        `    if (large - (-one) != large) return 1
+        `    if (factor * factor != 16785408) return 2
+        `    if (f64(one / ten) != 0.100000001490116119384765625) return 3
+        `    if (rem!(-factor, ten) != -7) return 4
+        `    return 0
+        `}
+        `main proc() i32 { return calculate(16777216, 4097, 1, 10) }
+        ,
+        support.Expected{ status = 0, stdout = "", diagnostic = null },
+    )
+}
+
+float_comparisons_and_special_arithmetic_use_runtime_operands test {
+    context := try support.init("runtime IEEE operands")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "float_comparisons_and_special_arithmetic_use_runtime_operands",
+        `check proc($T type, zero, one T) i32 {
+        `    nan :: zero / zero
+        `    infinity :: one / zero
+        `    if (nan == one or one == nan or nan == nan) return 1
+        `    if (!(nan != one) or !(one != nan) or !(nan != nan)) return 2
+        `    if (nan < one or nan <= one or nan > one or nan >= one) return 3
+        `    if (one < nan or one <= nan or one > nan or one >= nan) return 4
+        `    if (!(infinity == infinity) or !(infinity <= infinity) or !(infinity >= infinity)) return 5
+        `    if (!(-infinity < -one) or !(one < infinity)) return 6
+        `    negative_zero :: -zero
+        `    if (negative_zero != zero or !(negative_zero <= zero) or !(negative_zero >= zero)) return 7
+        `    if (one / negative_zero != -infinity or one / -negative_zero != infinity) return 8
+        `    invalid :: infinity - infinity
+        `    product :: infinity * zero
+        `    quotient :: infinity / infinity
+        `    if (invalid == invalid or product == product or quotient == quotient) return 9
+        `    remainder :: rem!(infinity, one)
+        `    if (remainder == remainder or rem!(-one, infinity) != -one) return 10
+        `    remainder_zero :: rem!(-one, one)
+        `    if (one / remainder_zero != -infinity) return 11
+        `    return 0
+        `}
+        `main proc() i32 {
+        `    single :: check(f32, 0, 1)
+        `    if (single != 0) return single
+        `    return check(f64, 0, 1)
+        `}
+        ,
+        support.Expected{ status = 0, stdout = "", diagnostic = null },
+    )
+}
+
+float32_runtime_narrowing_preserves_underflow_sign_and_ties test {
+    context := try support.init("float32 runtime narrowing")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "float32_runtime_narrowing_preserves_underflow_sign_and_ties",
+        `narrow proc(value f64) f32 { return f32(value) }
+        `check proc(tiny, largest, two f64) i32 {
+        `    if (narrow(tiny / two) != 0) return 1
+        `    if (narrow(tiny * 1.5) != narrow(tiny * two)) return 2
+        `    negative_zero :: narrow(-tiny / two)
+        `    if (!(f32(1) / negative_zero < 0)) return 3
+        `    positive_zero :: narrow(tiny / two)
+        `    if (!(f32(1) / positive_zero > 0)) return 4
+        `    if (f64(narrow(largest)) != largest) return 5
+        `    infinity :: narrow(largest * two)
+        `    if (!(infinity > narrow(largest)) or narrow(-largest * two) != -infinity) return 6
+        `    return 0
+        `}
+        `main proc() i32 {
+        `    return check(
+        `        0.000000000000000000000000000000000000000000001401298464324817070923729583289916131280,
+        `        340282346638528859811704183484516925440.0, 2,
+        `    )
+        `}
+        ,
+        support.Expected{ status = 0, stdout = "", diagnostic = null },
+    )
+}
+
+float32_runtime_integer_casts_check_truncated_narrow_bounds test {
+    context := try support.init("float32 runtime integer casts")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "float32_runtime_integer_casts_check_truncated_narrow_bounds",
+        `check proc(low, high, negative, unsigned f32) i32 {
+        `    if (i8(low) != -128 or i8(high) != 127) return 1
+        `    if (u8(negative) != 0 or u8(unsigned) != 255) return 2
+        `    if (i16(low) != -128 or u16(unsigned) != 255) return 3
+        `    return 0
+        `}
+        `main proc() i32 { return check(-128.75, 127.75, -0.75, 255.75) }
+        ,
+        support.Expected{ status = 0, stdout = "", diagnostic = null },
+    )
+}
+
+float32_runtime_invalid_integer_casts_trap test {
+    context := try support.init("float32 invalid runtime integer casts")
+    defer support.deinit(&context)
+    Case :: struct { name []u8, source []u8 }
+    cases [_]Case :: [
+        Case{
+            name = "float32_nan_to_signed",
+            source = "convert proc(zero f32) i32 { return i32(zero / zero) }\nmain proc() i32 { return convert(0) }\n",
+        },
+        Case{
+            name = "float32_infinity_to_unsigned",
+            source = "convert proc(zero f32) u64 { return u64(f32(1) / zero) }\nmain proc() i32 { _ = convert(0)\nreturn 0 }\n",
+        },
+        Case{
+            name = "float32_i32_exclusive_upper_bound",
+            source = "convert proc(value f32) i32 { return i32(value) }\nmain proc() i32 { return convert(2147483648.0) }\n",
+        },
+    ]
+    for cases |case| {
+        try support.check_text(&context, case.name, case.source, support.Expected{
+            status = 1, stdout = "", diagnostic = "integer arithmetic overflow",
+        })
+    }
+}
+
+float64_runtime_arithmetic_preserves_binary64_precision_and_subnormals test {
+    context := try support.init("float64 runtime precision and subnormals")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "float64_runtime_arithmetic_preserves_binary64_precision_and_subnormals",
+        `check proc(large, factor, one, two, tiny, normal f64) i32 {
+        `    if ((large + one) - large != 0 or large - (-one) != large) return 1
+        `    if (factor * factor != 18014398777917440.0) return 2
+        `    if ((one / 10) * 10 != one) return 3
+        `    if (!(tiny > 0) or tiny / two != 0 or (tiny * two) / two != tiny) return 4
+        `    if (!(normal / two > 0) or (normal / two) * two != normal) return 5
+        `    underflow :: -tiny / two
+        `    if (!(one / underflow < 0)) return 6
+        `    return 0
+        `}
+        `main proc() i32 {
+        `    tiny_bits u64 :: 1
+        `    normal_bits u64 :: 4503599627370496
+        `    tiny :: ptrcast!(@f64, &tiny_bits)^
+        `    normal :: ptrcast!(@f64, &normal_bits)^
+        `    return check(9007199254740992.0, 134217729.0, 1, 2, tiny, normal)
+        `}
+        ,
+        support.Expected{ status = 0, stdout = "", diagnostic = null },
+    )
+}

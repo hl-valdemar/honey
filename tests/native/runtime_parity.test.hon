@@ -1,0 +1,67 @@
+import "@tests/support"
+
+runtime_call_snapshots_callee_and_earlier_arguments test {
+    context := try support.init("runtime call snapshots")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "callee_and_argument_snapshots",
+        "Pair :: struct { left i32, right i32 }\nCallback :: alias @proc(value Pair, amount i32) i32\nfirst proc(value Pair, amount i32) i32 { return value.left + value.right + amount }\nsecond proc(_ Pair, _ i32) i32 { return 99 }\nreplace proc(slot @mut Callback, value @mut Pair) i32 {\n    slot^ = second\n    value.left = 80\n    return 3\n}\nmain proc() i32 {\n    value Pair := { left = 10, right = 20 }\n    callback Callback := first\n    answer :: callback(value, replace(&callback, &value))\n    if (answer != 33 or value.left != 80) return 1\n    if (callback(value, 0) != 99) return 2\n    return 37\n}\n",
+        support.Expected{ stdout = "", status = 37, diagnostic = null },
+    )
+}
+
+runtime_global_address_preserves_initialized_storage_and_copies test {
+    context := try support.init("runtime global storage")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "global_address_initialization",
+        "Pair :: struct { left i32, right i32 }\nvalue Pair :: initialize()\ninitialize proc() Pair {\n    result Pair := { left = 1, right = 2 }\n    defer result.left = 0\n    return result\n}\nmain proc() i32 {\n    pointer :: &value\n    if (pointer.left != 1) return 1\n    copied := value\n    copied.left = 3\n    if (value.left != 1 or copied.left != 3) return 2\n    if (&value != pointer or pointer.right != 2) return 3\n    return 38\n}\n",
+        support.Expected{ stdout = "", status = 38, diagnostic = null },
+    )
+}
+
+runtime_memory_copy_adjacent_ranges_preserves_other_cells test {
+    context := try support.init("runtime adjacent memory copies")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "adjacent_memory_copies",
+        "main proc() i32 {\n    values [6]mut i16 := [1, 2, 3, 4, 5, 6]\n    memcopy!(values[2..4], values[..2])\n    if (values[0] != 1 or values[1] != 2 or values[2] != 1 or values[3] != 2 or values[4] != 5 or values[5] != 6) return 1\n    memcopy!(values[..2], values[4..])\n    if (values[0] != 5 or values[1] != 6 or values[2] != 1 or values[3] != 2 or values[4] != 5 or values[5] != 6) return 2\n    return 39\n}\n",
+        support.Expected{ stdout = "", status = 39, diagnostic = null },
+    )
+}
+
+runtime_memory_intrinsics_preserve_address_fields_and_snapshot_fill test {
+    context := try support.init("runtime address-bearing memory")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "address_fields_and_fill_snapshot",
+        "Callback :: alias @proc(value i16) i16\nEntry :: struct { pointer @mut i16, view []mut i16, run Callback, values [2]i16 }\nadd proc(value i16) i16 { return value + 1 }\nmain proc() i32 {\n    backing [2]mut i16 := [10, 20]\n    source [1]Entry :: [{ pointer = &backing[0], view = backing[..], run = add, values = [3, 4] }]\n    other Entry :: { pointer = &backing[1], view = backing[1..], run = add, values = [7, 8] }\n    target [2]mut Entry := [other, other]\n    memcopy!(target[..1], source[..])\n    if (target[0].pointer != &backing[0] or target[0].view.ptr != source[0].view.ptr or target[0].values[0] != 3) return 1\n    memset!(target[..], target[1])\n    if (target[0].pointer != &backing[1] or target[1].pointer != &backing[1]) return 2\n    target[0].view[0] = 30\n    if (target[1].pointer^ != 30 or target[0].run(4) != 5 or target[1].run(5) != 6) return 3\n    target[0].values = [0, 0]\n    if (target[1].values[0] != 7 or target[1].values[1] != 8 or source[0].values[0] != 3) return 4\n    return 40\n}\n",
+        support.Expected{ stdout = "", status = 40, diagnostic = null },
+    )
+}
+
+runtime_callback_error_payload_snapshots_before_cleanup test {
+    context := try support.init("runtime callback error cleanup")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "callback_error_payload_cleanup",
+        "Failure :: struct { code i16, pointer @mut i16 }\nCallback :: alias @proc(value @mut i16) i16 ! Failure\nfail proc(value @mut i16) i16 ! Failure {\n    failure Failure := { code = 17, pointer = value }\n    defer failure.code = 0\n    errdefer |err| err.pointer^ += err.code\n    return failure\n}\nmain proc() i32 {\n    value i16 := 2\n    callback Callback :: fail\n    answer :: callback(&value) catch |err| {\n        if (err.code != 17 or err.pointer != &value or err.pointer^ != 19) yield i16(0)\n        yield err.code\n    }\n    if (answer != 17 or value != 19) return 1\n    return 41\n}\n",
+        support.Expected{ stdout = "", status = 41, diagnostic = null },
+    )
+}
+
+runtime_zero_size_memory_operations_ignore_nonempty_overlap test {
+    context := try support.init("runtime zero-size memory")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context,
+        "zero_size_nonempty_memory",
+        "Empty :: struct {}\nmain proc() i32 {\n    values [3]mut Empty := [{}, {}, {}]\n    memcopy!(values[..], values[..])\n    memcopy!(values[1..], values[..2])\n    memset!(values[..], {})\n    if (values.len != 3) return 1\n    return 42\n}\n",
+        support.Expected{ stdout = "", status = 42, diagnostic = null },
+    )
+}

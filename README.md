@@ -138,6 +138,21 @@ generated bindings translate standard exact-width integer typedefs directly (`ui
 
 other acceptance suites are in [tests/](tests/): C ABI, binding generation, projects, installation and the test framework. self-hosting checks rebuild production sources without Bro and exercise the second-generation compiler.
 
+shared language behavior belongs in differential acceptance: each feature or semantic bug fix should add or extend a case using `support.check_text` or `support.check`. these run the same source through the interpreter and debug and release native builds, comparing exit status, stdout and stderr byte-for-byte. expected status and optional output/diagnostic assertions also catch engines agreeing on a wrong result.
+
+| shared behavior | differential coverage |
+| --- | --- |
+| integer widths, limits, arithmetic, bitwise operations, shifts and casts | `tests/native/cases_01.test.hon`, `cases_07.test.hon`, `cases_08.test.hon` |
+| floating-point arithmetic, rounding, comparisons and conversions | `tests/native/cases_07.test.hon`, `cases_08.test.hon`, `numeric_parity.test.hon`, `tests/abi/conformance.test.hon` |
+| branches, loops, evaluation order, returns, `defer` and `errdefer` | `tests/native/cases_01.test.hon`, `cases_02.test.hon`, `cases_06.test.hon` |
+| records, arrays, unions, optionals, errors, aliases and distinct types | `tests/native/cases_01.test.hon` through `cases_08.test.hon` |
+| pointers, slices, callbacks, aliasing, copies and memory builtins | `tests/native/cases_05.test.hon` through `cases_07.test.hon`, `runtime_parity.test.hon` |
+| generics, compile-time evaluation, generated types and reflection | `tests/native/cases_01.test.hon` through `cases_07.test.hon`, `reflection.hon` |
+| packages, globals and interpreter-compatible stdlib operations | `tests/native/packages.hon`, `libraries.hon`, `import_names.test.hon` |
+| entry statuses, source diagnostics and defined runtime traps | `tests/native/entry.test.hon`, `unused_locals.test.hon`, `cases_01.test.hon` through `cases_08.test.hon` |
+
+run both `./build/honey test tests/native` and `./build/honey test tests/abi` for this coverage. foreign calls and `process.Init` are native-only and tested separately within those suites, not compared for parity. interpreter execution limits are implementation bounds, not shared language behavior. this is regression coverage, not a proof of equivalence for every possible program.
+
 write tests in `.test.hon` files using `name test { ... }` and `@std/testing` assertions such as `try testing.expect_equal(expected, actual)`. each test runs in a separate native child process, so a trap does not prevent later tests from running. `test import "@package"` explicitly includes another package's tests.
 
 current boundaries:

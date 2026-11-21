@@ -9,12 +9,12 @@
     - keep language concise and salient.
 - [x] make parameterless `main` return an exit status instead of implicitly printing: `i32` returns the status, `void` succeeds, and uncaught errors return `1`.
 - [x] translate standard exact-width C integer typedefs directly to Honey types, retain meaningful library typedefs and function parameter names, and emit type aliases before constants/functions.
+- [x] Implement differential testing to verify that Honey’s interpreter and LLVM-based native compiler produce consistent results for the same programs.
+- [ ] Improve how developers interact with Honey’s interpreter and native compiler, emphasizing clarity, predictable behavior, and actionable diagnostics.
 - [ ] investigate the possibility of defining how translate-c should translate the symbol decls.
     - most c libraries rightly make use of a namespace convention like `ns_some_identifier`. but this becomes superfluous (and a bit annoying) when translated to honey bindings, since honey separates modules into their own namespaces.
     - to avoid having to write something like `ns.ns_some_identifier`, we could maybe allow a project local configuration for the toolchain that defines e.g. that when generating symbols for package `ns`, drop all instances of the matching package namespace prefix (would configuration input).
     - in plain language, a decl like: `when generating package "x" bindings -> omit prefix "x_"`
-- [ ] Implement differential testing to verify that Honey’s interpreter and LLVM-based native compiler produce consistent results for the same programs.
-- [ ] Improve how developers interact with Honey’s interpreter and native compiler, emphasizing clarity, predictable behavior, and actionable diagnostics.
 
 ## direct C interop and standalone projects
 
