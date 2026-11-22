@@ -128,6 +128,18 @@ bindings live under `ffi/<name>/`, with shared nominal types under `ffi/__c_type
 
 generated bindings translate standard exact-width integer typedefs directly (`uint32_t` becomes `u32`), retaining meaningful library typedefs. function parameter names are preserved, escaping Honey keywords and using `_` for unnamed parameters. external parameter names are documentary and may match type names. type aliases precede constants and functions; ordinary C integers retain target-dependent `c_int`/`c_uint` spellings.
 
+to omit C namespace prefixes in one binding package, add a top-level rule in `build.hon`:
+
+```hon
+translate_c :: &[build.TranslateCConfig{ name = "ns", omit_prefix = &["ns_", "NS_"] }]
+```
+
+`honey translate-c ns ...` then exposes `ns_open` as `ns.open`. omission removes only the first matching exact, case-sensitive leading prefix, in list order, from package-level declarations and their type references, not fields or parameters. an empty list leaves names unchanged. other packages and shared C type identities are unchanged; `--symbol` still selects original C names. function aliases retain the original linker symbol without C bridges.
+
+rules are evaluated as ordinary Honey configuration, including with `--target`: that flag overrides the target, not project naming settings. prefixes must be nonempty C identifiers; duplicate package rules, invalid resulting identifiers and name collisions fail before replacing generated output, even with `--all`. original function names remain hidden declarations and also reserve their names. the resolved prefix list is recorded in the regeneration recipe.
+
+existing projects must explicitly update their vendored `std/build` to use the array-valued `TranslateCConfig.omit_prefix`; builds and translation never refresh it.
+
 ## tests and compiler development
 
 ```sh

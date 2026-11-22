@@ -131,6 +131,28 @@ escaped proc(storage @mut Storage, name []u8) []u8 ! Error {
     return name
 }
 @hide:file
+omitted_name proc(options Options, name []u8) []u8 {
+    for (options.omit_prefix) |part| {
+        if (prefix(name, part)) return name[part.len..]
+    }
+    return name
+}
+@hide:file
+binding_name proc(context @Context, name []u8) []u8 ! Error {
+    public_name :: omitted_name(context.options, name)
+    if (!identifier(public_name) or mem.eql(public_name, "_")) {
+        try report(context, name, "prefix omission produces an empty or invalid Honey declaration name")
+        return .conflicting_declaration
+    }
+    return try escaped(context.storage, public_name)
+}
+@hide:file
+binding_put proc(context @mut Context, name, text []u8) void ! Error {
+    public_name :: omitted_name(context.options, name)
+    try entry_put(context, &context.binding_origins, public_name, name)
+    try entry_put(context, &context.bindings, public_name, text)
+}
+@hide:file
 hash proc(text []u8) u64 {
     value := u64(5381)
     # wrapping arithmetic expressed without overflow, for bootstrap compatibility.
@@ -349,6 +371,7 @@ qual_type proc(json @Json, node usize) []u8 { return json_text(json, property(js
 #! the CLI defaults an omitted --target to the configured project target.
 #! `all` selects declarations and macros from the selected headers plus required types;
 #! it is mutually exclusive with `symbols` and reports unsupported roots without failing.
+#! `omit_prefix` removes the first matching exact leading prefix, preserving external C names.
 Options :: struct {
     name []u8 = ""
     project []u8 = "."
@@ -360,6 +383,7 @@ Options :: struct {
     all bool = false
     includes [][]u8 = &[]
     defines [][]u8 = &[]
+    omit_prefix [][]u8 = &[]
 }
 
 #! CLI entry point; accepts the complete process argument vector, including translate-c.
@@ -374,7 +398,7 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 {
             .clang_failed: "Clang rejected the headers or selected constant; see its diagnostic above"
             .invalid_clang_output: "cannot decode Clang output; use a Clang installation supporting -ast-dump=json"
             .unsupported_declaration: "selected declaration or required type is unsupported; see diagnostic above"
-            .conflicting_declaration: "incompatible C declarations across binding packages; see diagnostic above"
+            .conflicting_declaration: "conflicting binding names or incompatible C declarations across binding packages; see diagnostic above"
             .unsafe_output: "refusing to overwrite an unowned or modified generated file; restore its exact generated contents or choose a fresh package/project"
             .spawn_failed: "cannot start Clang; install Clang or specify --clang"
             .wait_failed: "cannot wait for Clang"
@@ -427,14 +451,14 @@ command_inner proc(storage @mut Storage, runtime io.Io, args process.Args) i32 !
     options.symbols = symbols.items
     options.includes = includes.items
     options.defines = defines.items
-    if (!has_target) {
-        config := project.load_config(storage.allocator, runtime, options.project, true, false) catch |_| {
-            try io.write_all(io.stderr(runtime), "translate-c: cannot determine project target; fix build.hon or supply --target explicitly\n")
-            return .invalid_options
-        }
-        defer project.deinit_config(&config)
-        parts [1][]u8 :: [config.target]
-        options.target = try join(storage, parts[..])
+    config := project.load_config(storage.allocator, runtime, options.project, !has_target, false) catch |_| {
+        try io.write_all(io.stderr(runtime), "translate-c: cannot read project settings; fix build.hon (or supply --target if no config is declared)\n")
+        return .invalid_options
+    }
+    defer project.deinit_config(&config)
+    if (!has_target) options.target = config.target
+    for (config.translate_c.items) |rule| {
+        if (mem.eql(rule.name, options.name)) options.omit_prefix = rule.omit_prefix
     }
     try generate_inner(storage, runtime, options)
     return 0
@@ -498,6 +522,9 @@ c_string_literal proc(storage @mut Storage, text []u8) []u8 ! Error {
 @hide:file
 generate_inner proc(storage @mut Storage, runtime io.Io, options Options) void ! Error {
     if (!package_name(options.name) or mem.eql(options.name, "c") or mem.eql(options.name, "__c_types")) return .invalid_options
+    for (options.omit_prefix) |part| {
+        if (!identifier(part)) return .invalid_options
+    }
     if (options.headers.len == 0 or options.target.len == 0 or (options.all and options.symbols.len != 0) or (!options.all and options.symbols.len == 0)) return .invalid_options
     if (!(prefix(options.target, "arm64-apple-") or prefix(options.target, "aarch64-apple-")) or (find(options.target, "macos") == null and find(options.target, "darwin") == null)) {
         try io.write_all(io.stderr(runtime), "translate-c: only Darwin arm64 targets are supported\n")
@@ -602,6 +629,7 @@ Context :: struct {
     declarations arraylist.ArrayList(Declaration)
     bindings arraylist.ArrayList(Entry)
     common arraylist.ArrayList(Entry)
+    binding_origins arraylist.ArrayList(Entry)
     symbols arraylist.ArrayList(Entry)
     shared bool = false
     canonical bool = false
@@ -618,6 +646,7 @@ context_init proc(storage @mut Storage, runtime io.Io, json @Json, options Optio
         storage = storage, runtime = runtime, json = json, options = options, headers = headers,
         declarations = arraylist.init(storage.allocator), bindings = arraylist.init(storage.allocator),
         common = arraylist.init(storage.allocator), symbols = arraylist.init(storage.allocator),
+        binding_origins = arraylist.init(storage.allocator),
     }
     errdefer context_deinit(&context)
     # Clang elides filenames relative to the preceding serialized source location,
@@ -654,10 +683,10 @@ context_init proc(storage @mut Storage, runtime io.Io, json @Json, options Optio
     while true {
         collision := false
         for (context.declarations.items) |declaration| {
-            if (mem.eql(declaration.name, context.namespace)) collision = true
+            if (mem.eql(declaration.name, context.namespace) or mem.eql(omitted_name(options, declaration.name), context.namespace)) collision = true
         }
         for (options.symbols) |selection| {
-            if (mem.eql(selection, context.namespace)) collision = true
+            if (mem.eql(selection, context.namespace) or mem.eql(omitted_name(options, selection), context.namespace)) collision = true
         }
         if (!collision) break
         namespace_parts [2][]u8 :: [context.namespace, "_"]
@@ -670,6 +699,7 @@ context_deinit proc(context @mut Context) void {
     arraylist.deinit(&context.declarations)
     arraylist.deinit(&context.bindings)
     arraylist.deinit(&context.common)
+    arraylist.deinit(&context.binding_origins)
     arraylist.deinit(&context.symbols)
 }
 @hide:file
@@ -732,7 +762,9 @@ entry_put proc(context @Context, entries @mut arraylist.ArrayList(Entry), key, t
                 if (suffix(text, " :: opaque\n")) return
             }
         }
-        try report(context, key, "incompatible C declaration (including external linker symbols across packages)")
+        if (entries == &context.binding_origins) {
+            try io.print("translate-c: {s} and {s}: prefix omission collides at Honey name {s} (including hidden C function declarations)\n", io.stderr(context.runtime), {entry.text, text, key})
+        } else try report(context, key, "incompatible C declaration (including external linker symbols across packages)")
         return .conflicting_declaration
     }
     try arraylist.append(entries, Entry{ key = key, text = text })
@@ -886,7 +918,7 @@ require_record proc(context @mut Context, index usize) []u8 ! Error {
     context.declarations.items[index].required = true
     if (!context.shared and context.declarations.items[index].name.len != 0) {
         public_name :: try record_public_name(context, index)
-        if (!mem.eql(public_name, context.defining_typedef)) return try escaped(context.storage, public_name)
+        if (!mem.eql(public_name, context.defining_typedef)) return try binding_name(context, public_name)
     }
     name :: try record_name(context, index)
     namespace_parts [2][]u8 :: [context.namespace, "."]
@@ -1057,7 +1089,7 @@ render_type_inner proc(context @mut Context, spelling []u8, depth usize, indirec
         tag :: owned_record(context, node)
         if (tag) |record| {
             rendered :: try render_record_reference(context, record, indirect)
-            if (!context.shared and !mem.eql(text, context.defining_typedef)) return try escaped(context.storage, text)
+            if (!context.shared and !mem.eql(text, context.defining_typedef)) return try binding_name(context, text)
             return rendered
         }
         type_node :: inner(context.json, node)
@@ -1071,7 +1103,7 @@ render_type_inner proc(context @mut Context, spelling []u8, depth usize, indirec
             }
         }
         rendered :: try render_type_inner(context, qual_type(context.json, node), depth + 1, indirect)
-        if (!context.shared and !mem.eql(text, context.defining_typedef)) return try escaped(context.storage, text)
+        if (!context.shared and !mem.eql(text, context.defining_typedef)) return try binding_name(context, text)
         return rendered
     }
     try report(context, spelling, "unsupported or unresolved C type (long double, vectors and platform extensions are not guessed)")
@@ -1272,10 +1304,10 @@ select_all proc(context @mut Context) void ! Error {
     while true {
         collision := false
         for (context.declarations.items) |declaration| {
-            if (mem.eql(declaration.name, context.namespace)) collision = true
+            if (mem.eql(declaration.name, context.namespace) or mem.eql(omitted_name(context.options, declaration.name), context.namespace)) collision = true
         }
         for (macros.items) |macro| {
-            if (selected_file(context, macro.text) and mem.eql(macro.key, context.namespace)) collision = true
+            if (selected_file(context, macro.text) and (mem.eql(macro.key, context.namespace) or mem.eql(omitted_name(context.options, macro.key), context.namespace))) collision = true
         }
         if (!collision) break
         parts [2][]u8 :: [context.namespace, "_"]
@@ -1298,6 +1330,7 @@ select_all_item proc(context @mut Context, index ?usize, name, definition []u8) 
     isolated.declarations = arraylist.init(context.storage.allocator)
     isolated.bindings = arraylist.init(context.storage.allocator)
     isolated.common = arraylist.init(context.storage.allocator)
+    isolated.binding_origins = arraylist.init(context.storage.allocator)
     isolated.symbols = arraylist.init(context.storage.allocator)
     defer context_deinit(&isolated)
     try arraylist.reserve(&isolated.declarations, context.declarations.items.len)
@@ -1319,6 +1352,7 @@ select_all_item proc(context @mut Context, index ?usize, name, definition []u8) 
     for (isolated.declarations.items) |declaration, declaration_index| {
         context.declarations.items[declaration_index].enum_type = declaration.enum_type
     }
+    for (isolated.binding_origins.items) |entry| try entry_put(context, &context.binding_origins, entry.key, entry.text)
     for (isolated.common.items) |entry| try entry_put(context, &context.common, entry.key, entry.text)
     for (isolated.bindings.items) |entry| try entry_put(context, &context.bindings, entry.key, entry.text)
     for (isolated.symbols.items) |entry| try entry_put(context, &context.symbols, entry.key, entry.text)
@@ -1359,8 +1393,8 @@ emit_declaration proc(context @mut Context, index usize) void ! Error {
             public_name :: try record_public_name(context, index)
             explanation_parts [5][]u8 :: ["# C tag ", name, " is exported as ", public_name, " to avoid its ordinary C namespace.\n"]
             explanation []u8 :: if (mem.eql(public_name, name)) "" else try join(context.storage, explanation_parts[..])
-            alias_parts [7][]u8 :: [explanation, try escaped(context.storage, public_name), " :: alias ", context.namespace, ".", canonical, "\n"]
-            try entry_put(context, &context.bindings, public_name, try join(context.storage, alias_parts[..]))
+            alias_parts [7][]u8 :: [explanation, try binding_name(context, public_name), " :: alias ", context.namespace, ".", canonical, "\n"]
+            try binding_put(context, public_name, try join(context.storage, alias_parts[..]))
         }
         return
     }
@@ -1369,14 +1403,14 @@ emit_declaration proc(context @mut Context, index usize) void ! Error {
         context.defining_typedef = name
         defer context.defining_typedef = ""
         rendered :: try render_type_inner(context, name, 0, true)
-        typedef_parts [4][]u8 :: [try escaped(context.storage, name), " :: alias ", rendered, "\n"]
-        try entry_put(context, &context.bindings, name, try join(context.storage, typedef_parts[..]))
+        typedef_parts [4][]u8 :: [try binding_name(context, name), " :: alias ", rendered, "\n"]
+        try binding_put(context, name, try join(context.storage, typedef_parts[..]))
         return
     }
     if (kind(json, node, "EnumDecl")) {
         if (name.len != 0) {
-            alias_parts [4][]u8 :: [try escaped(context.storage, name), " :: alias ", try enum_underlying(context, node), "\n"]
-            try entry_put(context, &context.bindings, name, try join(context.storage, alias_parts[..]))
+            alias_parts [4][]u8 :: [try binding_name(context, name), " :: alias ", try enum_underlying(context, node), "\n"]
+            try binding_put(context, name, try join(context.storage, alias_parts[..]))
         }
         child := inner(json, node)
         while (child != 0) {
@@ -1445,8 +1479,15 @@ emit_declaration proc(context @mut Context, index usize) void ! Error {
         context.shared = false
         context.canonical = false
         try entry_put(context, &context.symbols, name, canonical_signature)
-        function_parts [4][]u8 :: [try escaped(context.storage, name), " ", signature, "\n"]
-        try entry_put(context, &context.bindings, name, try join(context.storage, function_parts[..]))
+        public_name :: try binding_name(context, name)
+        original_name :: try escaped(context.storage, name)
+        renamed :: !mem.eql(public_name, original_name)
+        # ponytail: aliases reserve original C names; use a separate generated module if overlap becomes necessary.
+        if (renamed) try entry_put(context, &context.binding_origins, name, name)
+        function_parts [5][]u8 :: [if (renamed) "@hide:file\n" else "", original_name, " ", signature, "\n"]
+        text := try join(context.storage, function_parts[..])
+        if (renamed) text = try join(context.storage, &[text, public_name, " :: ", original_name, "\n"])
+        try binding_put(context, name, text)
         return
     }
     if (kind(json, node, "VarDecl")) {
@@ -1579,8 +1620,8 @@ emit_enum_constant proc(context @mut Context, parent, node usize) void ! Error {
             if (explicit.len != 0) current = explicit
             if (child == node) {
                 name :: json_text(json, node, "name")
-                parts [6][]u8 :: [try escaped(context.storage, name), " ", try render_type(context, qual_type(json, node), 0), " :: ", current, "\n"]
-                try entry_put(context, &context.bindings, name, try join(context.storage, parts[..]))
+                parts [6][]u8 :: [try binding_name(context, name), " ", try render_type(context, qual_type(json, node), 0), " :: ", current, "\n"]
+                try binding_put(context, name, try join(context.storage, parts[..]))
                 return
             }
             current = try increment_decimal(context.storage, current)
@@ -1807,8 +1848,8 @@ select_constant proc(context @mut Context, name, declared_type []u8) void ! Erro
     string_constant :: prefix(literal, "\"")
     separator []u8 :: if (string_constant) "" else " "
     annotation []u8 :: if (string_constant) "" else rendered_type
-    binding_parts [6][]u8 :: [try escaped(storage, name), separator, annotation, " :: ", literal, "\n"]
-    try entry_put(context, &context.bindings, name, try join(storage, binding_parts[..]))
+    binding_parts [6][]u8 :: [try binding_name(context, name), separator, annotation, " :: ", literal, "\n"]
+    try binding_put(context, name, try join(storage, binding_parts[..]))
 }
 
 @hide:file
@@ -2030,7 +2071,7 @@ recipe proc(storage @mut Storage, options Options, includes, version, dependenci
     closing_parts [2][]u8 :: [environment, "}"]
     environment = try join(storage, closing_parts[..])
     all_text []u8 :: if (options.all) "true" else "false"
-    recipe_parts [29][]u8 :: [
+    recipe_parts [31][]u8 :: [
         "{\"generator\":\"honey translate-c format 2 (development)\",\"cwd\":", try json_quote(storage, cwd),
         ",\"name\":", try json_quote(storage, options.name), ",\"target\":", try json_quote(storage, options.target),
         ",\"clang\":", try json_quote(storage, options.clang), ",\"clang_version\":", try json_quote(storage, version),
@@ -2039,6 +2080,7 @@ recipe proc(storage @mut Storage, options Options, includes, version, dependenci
         ",\"all\":", all_text,
         ",\"symbols\":", try json_strings(storage, options.symbols), ",\"include_paths\":", try json_strings(storage, options.includes),
         ",\"defines\":", try json_strings(storage, options.defines),
+        ",\"omit_prefix\":", try json_strings(storage, options.omit_prefix),
         ",\"dependencies_makefile\":", try json_quote(storage, dependencies), ",\"environment\":", environment, "}",
     ]
     return try join(storage, recipe_parts[..])

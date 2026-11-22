@@ -310,7 +310,7 @@ all_selected_headers_exports_and_transitive_layouts test {
     try support.expect(&context, mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, manifest_path)), "failed --all regeneration changed generated metadata")
 }
 
-omitted_target_uses_project_configuration_and_override_is_independent test {
+omitted_target_uses_project_configuration_and_override_preserves_validation test {
     context := try support.init("cimport project target")
     defer support.deinit(&context)
     root :: try support.path(&context, context.temporary, "project")
@@ -345,7 +345,7 @@ omitted_target_uses_project_configuration_and_override_is_independent test {
     rejected :: try support.run(&context, &[context.compiler, "translate-c", "versioned", "--project", root, "--header", header, "--symbol", "Version"], {})
     try support.expect(&context, rejected.status == 2 and mem.eql(original, try support.read(&context, bindings)), "invalid configuration must not silently choose a target or change bindings")
     explicit :: try translate(&context, root, "versioned", header, &["Version"])
-    try support.expect_result(&context, explicit, 0, "", "")
+    try support.expect(&context, explicit.status == 2 and mem.eql(original, try support.read(&context, bindings)), "explicit target bypassed malformed naming configuration or changed bindings")
     empty :: try support.run(&context, &[context.compiler, "translate-c", "versioned", "--project", root, "--header", header, "--symbol", "Version", "--target", ""], {})
     try support.expect(&context, empty.status == 2, "empty explicit target must not fall back to project configuration")
 }
@@ -575,4 +575,151 @@ fixed_width_types_and_documented_parameters test {
     )
     implementation :: try support.put(&context, project, "widths.c", "#include \"widths.h\"\nz_result a_measure(Count width, uint32_t height, int proc, int context, int unused) { return (z_result){255, -1, 65535, -2, width + height, -3, UINT64_MAX, -4}; }\n")
     try expect_native_answer(&context, source, &[implementation])
+}
+
+project_local_prefix_omission_preserves_c_linkage test {
+    context := try support.init("cimport_prefix")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "project")
+    created :: try support.run(&context, &[context.compiler, "new", project], {})
+    try support.expect_result(&context, created, 0, "", "")
+    config :: try support.put(&context, project, "build.hon",
+        `import "@std/build"
+        `config :: build.BuildConfig{ name = "app", source = "source", macos_deployment_target = "11.0" }
+        `installation :: build.InstallConfig{ version = "prefix-check" }
+        `prefix proc() [][]u8 { return &["ns_", "NS_", "ns_ns_"] }
+        `translate_c :: &[build.TranslateCConfig{ name = "short", omit_prefix = $prefix() }]
+        `
+    )
+    header :: try support.put(&context, project, "prefix.h",
+        `typedef struct ns_Point { int ns_value; } ns_Point;
+        `struct ns_Tag { ns_Point ns_point; };
+        `typedef int ns_Count;
+        `typedef int (*ns_Callback)(ns_Count ns_argument);
+        `enum ns_Mode { NS_READY = 1, NS_DONE = 2 };
+        `#define ns_ANSWER 40
+        `#define ns_ns_ONCE 3
+        `#define OTHER_KEEP 4
+        `#define before_ns_KEEP 5
+        `static const int ns_OBJECT = 6;
+        `extern ns_Point ns_move(ns_Point ns_point, ns_Count ns_delta);
+        `extern int ns_proc(ns_Callback ns_callback, int ns_argument);
+        `extern int ns_identity(int ns_argument);
+        `#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 150000
+        `#define ns_TARGET 15
+        `#else
+        `#define ns_TARGET 11
+        `#endif
+        `
+    )
+    selections [14][;0]u8 :: ["ns_move", "ns_proc", "ns_identity", "ns_Tag", "ns_Mode", "ns_ANSWER", "ns_ns_ONCE", "OTHER_KEEP", "before_ns_KEEP", "ns_OBJECT", "ns_TARGET", "ns_Count", "ns_Callback", "ns_Point"]
+    generated :: try translate(&context, project, "short", header, selections[..])
+    try support.expect_result(&context, generated, 0, "", "")
+    bindings_path :: try support.path(&context, project, "ffi/short/bindings.hon")
+    common_path :: try support.path(&context, project, "ffi/__c_types/bindings.hon")
+    recipe_path :: try support.path(&context, project, "ffi/short/.honey-cimport")
+    bindings :: try support.read(&context, bindings_path)
+    common :: try support.read(&context, common_path)
+    recipe :: try support.read(&context, recipe_path)
+    for (["Point :: alias", "Tag :: alias", "Count :: alias", "Callback :: alias", "Mode :: alias", "READY c_int :: 1", "DONE c_int :: 2", "ANSWER c_int :: 40", "ns_ONCE c_int :: 3", "OTHER_KEEP c_int :: 4", "before_ns_KEEP c_int :: 5", "OBJECT c_int :: 6", "TARGET c_int :: 11"]) |declaration| {
+        try support.expect(&context, support.contains(bindings, declaration), "prefix omission lost a public declaration or ignored the explicit target")
+    }
+    try support.expect(&context, support.contains(bindings, "@hide:file\nns_move c_func(ns_point Point, ns_delta Count) Point") and support.contains(bindings, "move :: ns_move"), "renamed function did not preserve its hidden original ABI declaration and public type references")
+    try support.expect(&context, support.contains(bindings, "@\"proc\" :: ns_proc"), "transformed Honey keyword was not escaped")
+    try support.expect(&context, support.contains(common, "ns_Point :: c_struct") and support.contains(common, "ns_value c_int") and support.contains(common, "ns_point ns_Point"), "prefix omission changed shared nominal names or fields")
+    try support.expect(&context, support.contains(recipe, "\"omit_prefix\":[\"ns_\",\"NS_\",\"ns_ns_\"]") and support.contains(recipe, "ns_move"), "recipe omitted the naming rule or original external name")
+    again :: try translate(&context, project, "short", header, selections[..])
+    try support.expect_result(&context, again, 0, "", "")
+    try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "prefix regeneration is not deterministic")
+    other :: try translate(&context, project, "shorter", header, &["ns_move"])
+    try support.expect_result(&context, other, 0, "", "")
+    other_bindings :: try support.read(&context, try support.path(&context, project, "ffi/shorter/bindings.hon"))
+    try support.expect(&context, support.contains(other_bindings, "ns_move c_func") and support.contains(other_bindings, "ns_Point :: alias"), "package rule matching was not exact")
+    source :: try support.put(&context, project, "source/main.hon",
+        `a :: import "@ffi/short"
+        `b :: import "@ffi/shorter"
+        `convert proc(point a.Point) b.ns_Point { return point }
+        `main proc() i32 {
+        `    point a.Point :: { ns_value = 20 }
+        `    moved :: a.move(point, a.Count(2))
+        `    other :: b.ns_move(convert(moved), a.Count(0))
+        `    if (a.READY != 1 or a.DONE != 2 or a.ns_ONCE != 3 or a.OTHER_KEEP != 4 or a.before_ns_KEEP != 5 or a.OBJECT != 6) return 1
+        `    return other.ns_value + a.@"proc"(a.identity, a.ANSWER - 20)
+        `}
+        `
+    )
+    implementation :: try support.put(&context, project, "prefix.c", "#include \"prefix.h\"\nns_Point ns_move(ns_Point point, ns_Count delta) { point.ns_value += delta; return point; }\nint ns_proc(ns_Callback callback, int argument) { return callback ? callback(argument) : argument; }\nint ns_identity(int argument) { return argument; }\n")
+    try expect_native_answer(&context, source, &[implementation])
+    hidden_source :: try support.put(&context, project, "source/hidden.hon", "a :: import \"@ffi/short\"\nmain proc() i32 { return a.ns_proc(null, 42) }\n")
+    hidden :: try support.run(&context, &[context.compiler, "emit-llvm", hidden_source], {})
+    try support.expect(&context, hidden.status == 1, "original C function remained publicly accessible")
+    renamed_selection :: try translate(&context, project, "short", header, &["move"])
+    try support.expect(&context, renamed_selection.status == 1 and mem.eql(bindings, try support.read(&context, bindings_path)), "--symbol stopped selecting original C names or failure modified bindings")
+    try support.write(&context, config, "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\", macos_deployment_target = \"15.0\" }\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_n\"] }]\n")
+    changed :: try translate(&context, project, "short", header, selections[..])
+    try support.expect_result(&context, changed, 0, "", "")
+    try support.expect(&context, support.contains(try support.read(&context, bindings_path), "s_ONCE c_int :: 3") and support.contains(try support.read(&context, recipe_path), "\"omit_prefix\":[\"ns_n\"]"), "changing prefix did not regenerate the public API and recipe")
+    default_target :: try support.run(&context, &[context.compiler, "translate-c", "default", "--project", project, "--header", header, "--symbol", "ns_TARGET"], {})
+    try support.expect(&context, default_target.status == 1, "different project target was mixed with existing package targets")
+    default_project :: try support.path(&context, context.temporary, "default_project")
+    initialized :: try support.run(&context, &[context.compiler, "new", default_project], {})
+    try support.expect_result(&context, initialized, 0, "", "")
+    _ = try support.put(&context, default_project, "build.hon", "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\", macos_deployment_target = \"15.0\" }\ntranslate_c :: &[build.TranslateCConfig{ name = \"short-lib\", omit_prefix = &[\"ns_\"] }]\n")
+    implicit :: try support.run(&context, &[context.compiler, "translate-c", "short-lib", "--project", default_project, "--header", header, "--symbol", "ns_TARGET"], {})
+    try support.expect_result(&context, implicit, 0, "", "")
+    try support.expect(&context, support.contains(try support.read(&context, try support.path(&context, default_project, "ffi/short-lib/bindings.hon")), "TARGET c_int :: 15"), "project target path did not apply the naming rule to a hyphenated package")
+    try support.write(&context, config, "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\" }\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[] }]\n")
+    unchanged :: try translate(&context, project, "short", header, selections[..])
+    try support.expect_result(&context, unchanged, 0, "", "")
+    try support.expect(&context, support.contains(try support.read(&context, bindings_path), "ns_move c_func") and support.contains(try support.read(&context, recipe_path), "\"omit_prefix\":[]"), "empty prefix list changed C names or recipe")
+}
+
+prefix_name_failures_preserve_previous_outputs test {
+    context := try support.init("cimport_prefix_failures")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "project")
+    created :: try support.run(&context, &[context.compiler, "new", project], {})
+    try support.expect_result(&context, created, 0, "", "")
+    _ = try support.put(&context, project, "build.hon", "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\" }\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_\", \"NS_\"] }]\n")
+    header :: try support.put(&context, project, "prefix.h", "extern int ns_ok(void);\n")
+    generated :: try translate(&context, project, "short", header, &["ns_ok"])
+    try support.expect_result(&context, generated, 0, "", "")
+    bindings_path :: try support.path(&context, project, "ffi/short/bindings.hon")
+    common_path :: try support.path(&context, project, "ffi/__c_types/bindings.hon")
+    recipe_path :: try support.path(&context, project, "ffi/short/.honey-cimport")
+    bindings :: try support.read(&context, bindings_path)
+    common :: try support.read(&context, common_path)
+    recipe :: try support.read(&context, recipe_path)
+    headers [6][;0]u8 :: [
+        "#define ns_value 42\n#define value 42\n",
+        "typedef int ns_value;\ntypedef int value;\n",
+        "extern int ns_value(void);\nextern int ns_ns_value(void);\n",
+        "#define ns_ 42\n",
+        "#define ns_1bad 42\n",
+        "#define ns_value 42\n#define NS_value 42\n",
+    ]
+    first_names [6][;0]u8 :: ["ns_value", "ns_value", "ns_value", "ns_", "ns_1bad", "ns_value"]
+    second_names [6][;0]u8 :: ["value", "value", "ns_ns_value", "ns_", "ns_1bad", "NS_value"]
+    for (headers) |text, index| {
+        try support.write(&context, header, text)
+        selected :: try translate(&context, project, "short", header, &[first_names[index], second_names[index]])
+        try support.expect(&context, selected.status == 1 and support.contains(selected.stderr, "prefix omission"), "strict selection accepted a colliding, empty, or leading-digit transformed name")
+        try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "strict naming failure modified prior outputs")
+        all :: try support.run(&context, &[context.compiler, "translate-c", "short", "--project", project, "--target", "arm64-apple-macos11", "--header", header, "--all"], {})
+        try support.expect(&context, all.status == 1 and support.contains(all.stderr, "prefix omission"), "--all silently skipped a naming conflict")
+        try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "--all naming failure modified prior outputs")
+    }
+    config :: try support.path(&context, project, "build.hon")
+    try support.write(&context, header, "extern int ns_ok(void);\n")
+    try support.write(&context, config, "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\" }\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_\"] }, build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"other_\"] }]\n")
+    duplicate :: try translate(&context, project, "short", header, &["ns_ok"])
+    try support.expect(&context, duplicate.status == 2 and support.contains(duplicate.stderr, "translate_c"), "duplicate package naming rules were accepted")
+    try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "invalid naming configuration changed prior outputs")
+    for (["", "bad-", "1bad"]) |prefix| {
+        invalid_config :: try support.concat(&context, &["import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\" }\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_\", \"", prefix, "\"] }]\n"])
+        try support.write(&context, config, invalid_config)
+        invalid :: try translate(&context, project, "short", header, &["ns_ok"])
+        try support.expect(&context, invalid.status == 2 and support.contains(invalid.stderr, "omit_prefix"), "invalid or empty C prefix was accepted")
+        try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "invalid prefix modified generated bindings")
+    }
 }
