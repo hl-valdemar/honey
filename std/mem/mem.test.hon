@@ -25,3 +25,58 @@ fills_typed_values_within_slice_boundaries test {
         try testing.expect_equal(maxval!(u32), record.id)
     }
 }
+
+@hide:file
+expect_split proc(input []u8, expected [][]u8) void ! testing.Error {
+    parts := split_scalar(input, '\n')
+    for (expected) |field| {
+        actual :: next(&parts)
+        try testing.expect(actual != null)
+        try testing.expect_equal(field, actual?)
+    }
+    try testing.expect(next(&parts) == null)
+    try testing.expect(next(&parts) == null)
+}
+
+splits_scalar_preserving_empty_fields test {
+    try expect_split("", &[""])
+    try expect_split("abc", &["abc"])
+    try expect_split("\nabc", &["", "abc"])
+    try expect_split("abc\n", &["abc", ""])
+    try expect_split("a\n\nb", &["a", "", "b"])
+    try expect_split("\n", &["", ""])
+    try expect_split("\n\n", &["", "", ""])
+    try expect_split("a\r\nb\r\n", &["a\r", "b\r", ""])
+    try expect_split("a\x00b\nc", &["a\x00b", "c"])
+}
+
+split_fields_borrow_input_across_advances test {
+    input [5]mut u8 := ['a', 'b', '\n', 'c', 'd']
+    text []u8 :: input[..]
+    parts := split_scalar(input[..], '\n')
+    first :: next(&parts)
+    second :: next(&parts)
+    try testing.expect(first != null)
+    try testing.expect(second != null)
+    try testing.expect(first?.ptr == text.ptr)
+    try testing.expect(second?.ptr == text[3..].ptr)
+    input[0] = 'x'
+    try testing.expect_equal("xb", first?)
+    try testing.expect_equal("cd", second?)
+    try testing.expect(next(&parts) == null)
+    try testing.expect_equal("xb", first?)
+}
+
+splits_non_byte_elements test {
+    input [5]u32 :: [1000, 0, 2000, 0, 3000]
+    parts := split_scalar(input[..], u32(0))
+    expected [3]u32 :: [1000, 2000, 3000]
+    for (expected) |value| {
+        field :: next(&parts)
+        try testing.expect(field != null)
+        try testing.expect_equal(usize(1), field?.len)
+        try testing.expect_equal(value, field?[0])
+    }
+    try testing.expect(next(&parts) == null)
+    try testing.expect(next(&parts) == null)
+}
