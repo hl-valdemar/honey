@@ -86,3 +86,97 @@ auto_record_keys_use_field_values_and_array_order test {
         enabled = true, id = TestKeyId(18), kind = .first, indices = [2, 9],
     }))
 }
+
+get_or_put_initializes_updates_and_preserves_values_across_growth test {
+    map AutoHashMap(i64, usize) := init(mem.c_allocator)
+    defer deinit(&map)
+    first :: try get_or_put(&map, i64(-1))
+    try testing.expect(!first.found_existing)
+    first.value_ptr^ = 42
+    existing :: try get_or_put(&map, i64(-1))
+    try testing.expect(existing.found_existing)
+    try testing.expect_equal(usize(42), existing.value_ptr^)
+    existing.value_ptr^ += 1
+    for (i64(0)..i64(40)) |key| {
+        entry :: try get_or_put(&map, key)
+        try testing.expect(!entry.found_existing)
+        entry.value_ptr^ = usize(key)
+    }
+    try testing.expect_equal(usize(41), map.count)
+    try testing.expect_equal(usize(43), get(&map, i64(-1))?)
+    for (i64(0)..i64(40)) |key| {
+        entry :: try get_or_put(&map, key)
+        try testing.expect(entry.found_existing)
+        try testing.expect_equal(usize(key), entry.value_ptr^)
+    }
+}
+
+get_or_put_respects_custom_equality_and_collisions test {
+    map HashMap(u32, u32, collision_hash, collision_eql) := init(mem.c_allocator)
+    defer deinit(&map)
+    for (u32(1)..u32(32)) |key| {
+        entry :: try get_or_put(&map, key)
+        try testing.expect(!entry.found_existing)
+        entry.value_ptr^ = key * 2
+    }
+    entry :: try get_or_put(&map, u32(101))
+    try testing.expect(entry.found_existing)
+    try testing.expect_equal(u32(2), entry.value_ptr^)
+    entry.value_ptr^ = 99
+    try testing.expect_equal(u32(99), get(&map, u32(1))?)
+    try testing.expect_equal(usize(31), map.count)
+}
+
+get_or_put_keeps_the_stored_string_key test {
+    map StringHashMap(u32) := init(mem.c_allocator)
+    defer deinit(&map)
+    try put(&map, "key", 42)
+    duplicate [3]mut u8 := ['k', 'e', 'y']
+    entry :: try get_or_put(&map, duplicate[..])
+    try testing.expect(entry.found_existing)
+    entry.value_ptr^ = 99
+    duplicate[0] = 'x'
+    try testing.expect_equal(u32(99), get(&map, "key")?)
+    try testing.expect_equal(null, get(&map, duplicate[..]))
+}
+
+@hide:file
+deny_alloc proc(_ ?@mut anyopaque, _ usize, _ usize) ?*mut u8 { return null }
+
+@hide:file
+expect_get_or_put_out_of_memory proc(map @mut AutoHashMap(u32, u32), key u32) void ! testing.Error {
+    _ = get_or_put(map, key) catch |error| {
+        try testing.expect(error == .out_of_memory)
+        return
+    }
+    try testing.expect(false)
+}
+
+get_or_put_existing_needs_no_growth_and_failed_growth_keeps_entries test {
+    vtable mem.AllocatorVTable :: {
+        alloc = deny_alloc,
+        realloc = mem.c_allocator.vtable.realloc,
+        free = mem.c_allocator.vtable.free,
+    }
+    denied mem.Allocator :: { context = null, vtable = &vtable }
+    empty AutoHashMap(u32, u32) := init(denied)
+    defer deinit(&empty)
+    try expect_get_or_put_out_of_memory(&empty, u32(1))
+    try testing.expect_equal(usize(0), empty.count)
+    try testing.expect_equal(null, get(&empty, u32(1)))
+
+    map AutoHashMap(u32, u32) := init(mem.c_allocator)
+    defer deinit(&map)
+    for (u32(0)..u32(6)) |key| try put(&map, key, key * 2)
+    saved :: try get_or_put(&map, u32(0))
+    map.allocator = denied
+    existing :: try get_or_put(&map, u32(0))
+    try testing.expect(existing.found_existing)
+    try testing.expect(existing.value_ptr == saved.value_ptr)
+    existing.value_ptr^ = 99
+    try expect_get_or_put_out_of_memory(&map, u32(6))
+    try testing.expect_equal(usize(6), map.count)
+    try testing.expect_equal(u32(99), saved.value_ptr^)
+    for (u32(1)..u32(6)) |key| try testing.expect_equal(key * 2, get(&map, key)?)
+    try testing.expect_equal(null, get(&map, u32(6)))
+}

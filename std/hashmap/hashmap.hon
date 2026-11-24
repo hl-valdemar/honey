@@ -76,22 +76,9 @@ get proc(
     hash usize := 0
     if ($(hash_key == null)) hash = normalize(auto_hash(K, key))
     else hash = normalize(call_hash(K, hash_key?, key))
-    idx := hash & (map.entries.len - 1)
-
-    while true {
-        entry :: map.entries[idx]
-        if (entry.hash == 0) return null
-
-        if (entry.hash == hash) {
-            if $(keys_eql == null) {
-                if (auto_eql(K, entry.key, key)) return entry.value
-            } else {
-                if (call_eql(K, keys_eql?, entry.key, key)) return entry.value
-            }
-        }
-
-        idx = (idx + 1) & (map.entries.len - 1)
-    }
+    idx :: find_slot(map, key, hash)
+    if (map.entries[idx].hash == 0) return null
+    return map.entries[idx].value
 }
 
 put proc(
@@ -102,6 +89,45 @@ put proc(
     key K,
     value V,
 ) void ! (PutError | mem.AllocError) {
+    result :: try get_or_put(map, key)
+    if (result.found_existing) return .key_exists
+    result.value_ptr^ = value
+}
+
+GetOrPutResult proc($V type) type {
+    return struct {
+        found_existing bool
+        value_ptr @mut V
+    }
+}
+
+#! find an existing value or insert `key` with an undefined value.
+#! initialize a new value immediately, before reading it or doing fallible work.
+#! existing keys and values are preserved; an existing-key lookup never allocates.
+#! the value pointer borrows map storage and is invalidated by growth or deinit.
+#! referenced key resources remain caller-owned and must outlive the entry.
+get_or_put proc(
+    $K, $V type,
+    $hash_key ?proc(key K) usize,
+    $keys_eql ?proc(a, b K) bool,
+    map @mut HashMap(K, V, hash_key, keys_eql),
+    key K,
+) GetOrPutResult(V) ! mem.AllocError {
+    hash usize := 0
+    if ($(hash_key == null)) hash = normalize(auto_hash(K, key))
+    else hash = normalize(call_hash(K, hash_key?, key))
+
+    idx := usize(0)
+    if (map.entries.len != 0) {
+        idx = find_slot(map, key, hash)
+        if (map.entries[idx].hash != 0) {
+            return GetOrPutResult(V){
+                found_existing = true,
+                value_ptr = &map.entries[idx].value,
+            }
+        }
+    }
+
     threshold :: map.entries.len - divtrunc!(map.entries.len, 4)
     if (map.entries.len == 0 or map.count + 1 > threshold) {
         old_entries :: map.entries
@@ -121,33 +147,39 @@ put proc(
 
         map.entries = new_entries
         mem.free(map.allocator, old_entries)
+        idx = find_slot(map, key, hash)
     }
 
-    hash usize := 0
-    if ($(hash_key == null)) hash = normalize(auto_hash(K, key))
-    else hash = normalize(call_hash(K, hash_key?, key))
+    map.entries[idx].key = key
+    map.entries[idx].hash = hash
+    map.count += 1
+
+    return GetOrPutResult(V){
+        found_existing = false,
+        value_ptr = &map.entries[idx].value,
+    }
+}
+
+@hide:file
+find_slot proc(
+    $K, $V type,
+    $hash_key ?proc(key K) usize,
+    $keys_eql ?proc(a, b K) bool,
+    map @HashMap(K, V, hash_key, keys_eql),
+    key K,
+    hash usize,
+) usize {
     idx := hash & (map.entries.len - 1)
-
     while true {
-        entry :: map.entries[idx]
-        if entry.hash == 0 {
-            map.entries[idx] = Entry(K, V){
-                hash = hash,
-                key = key,
-                value = value,
-            }
-            map.count += 1
-            return
-        }
-
+        entry :: &map.entries[idx]
+        if (entry.hash == 0) return idx
         if (entry.hash == hash) {
             if $(keys_eql == null) {
-                if (auto_eql(K, entry.key, key)) return .key_exists
+                if (auto_eql(K, entry.key, key)) return idx
             } else {
-                if (call_eql(K, keys_eql?, entry.key, key)) return .key_exists
+                if (call_eql(K, keys_eql?, entry.key, key)) return idx
             }
         }
-
         idx = (idx + 1) & (map.entries.len - 1)
     }
 }
