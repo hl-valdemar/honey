@@ -158,7 +158,8 @@ elaborate proc(
         if (class == .expression and ast.expr_kind(&original, id) == .builtin_call) {
             name :: ast.builtin_call(&original, id).name
             text :: ast.source_text(&original, ast.node_span(&original, name))
-            if (mem.eql(text, "field") or mem.eql(text, "struct_type") or mem.eql(text, "typeinfo")
+            if (mem.eql(text, "field") or mem.eql(text, "struct_type") or mem.eql(text, "tuple_type")
+                or mem.eql(text, "typeinfo") or mem.eql(text, "slice_info")
                 or mem.eql(text, "compile_error")) needed = true
         }
         if (class == .function and ast.function_generic(&original, id)) needed = true
@@ -508,6 +509,7 @@ closed_computation proc(state @State, id, body ast.NodeId, depth usize) bool {
             and !mem.eql(name, "minval") and !mem.eql(name, "sizeof")
             and !mem.eql(name, "alignof") and !mem.eql(name, "typeinfo")
             and !mem.eql(name, "field") and !mem.eql(name, "struct_type")
+            and !mem.eql(name, "tuple_type") and !mem.eql(name, "slice_info")
             and !mem.eql(name, "some")) return false
     }
     if (class == .expression and ast.expr_kind(&state.tree, id) == .call) {
@@ -894,8 +896,16 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
             try expand_struct_type(state, id)
             return
         }
+        if (mem.eql(ast.source_text(&state.tree, ast.node_span(&state.tree, name)), "tuple_type")) {
+            try expand_tuple_type(state, id)
+            return
+        }
         if (mem.eql(ast.source_text(&state.tree, ast.node_span(&state.tree, name)), "typeinfo")) {
             try expand_typeinfo(state, id)
+            return
+        }
+        if (mem.eql(ast.source_text(&state.tree, ast.node_span(&state.tree, name)), "slice_info")) {
+            try expand_slice_info(state, id)
             return
         }
     }
@@ -1496,6 +1506,64 @@ expand_typeinfo proc(state @mut State, id ast.NodeId) void ! Error {
     try refresh(state)
 }
 
+@hide:file
+expand_slice_info proc(state @mut State, id ast.NodeId) void ! Error {
+    if (ast.call_arg_count(&state.tree, id) != 1) {
+        try reject(state, id, .argument_count_mismatch)
+        return
+    }
+    begin_type_execution(state)
+    defer state.type_execution_depth -= 1
+    state.evaluation_diagnostic = diagnostics.no_diagnostic
+    argument :: ast.call_arg(&state.tree, id, 0)
+    value :: try evaluate(state, argument)
+    if (value.kind != .type) {
+        if (state.evaluation_diagnostic != diagnostics.no_diagnostic) try reject_evaluation(state, id)
+        else try reject(state, id, .expected_type)
+        return
+    }
+    type :: value.node
+    if (ast.expr_kind(&state.tree, type) != .slice_type) {
+        try reject(state, id, .invalid_operand)
+        return
+    }
+    package :: package_import(state, "@std/meta")
+    if (package == no_node) {
+        try reject(state, id, .missing_slice_metadata_import)
+        return
+    }
+    info :: try metadata_type(state, package, "SliceInfo")
+    names [2][]u8 :: ["child", "mutable"]
+    types [2]ast.NodeId :: [try builtin(state, id, .type), try builtin(state, id, .bool)]
+    if (!try metadata_schema(state, info, names[..], types[..])) {
+        try reject(state, id, .invalid_metadata_abi)
+        return
+    }
+    if (type_record_storage(state, type, 0)) {
+        if (!try type_record_check(state, type)) {
+            try reject_evaluation(state, id)
+            return
+        }
+    } else {
+        constraint :: try ast.add_type_operand(state.builder, ast.node_span(&state.tree, argument), argument, true)
+        try refresh(state)
+        try arraylist.append(&state.rewrites.constraints, constraint)
+    }
+    slice :: ast.slice_type(&state.tree, type)
+    child_value :: try evaluate(state, slice.element)
+    if (child_value.kind != .type) {
+        if (state.evaluation_diagnostic != diagnostics.no_diagnostic) try reject_evaluation(state, id)
+        else try reject(state, id, .expected_type)
+        return
+    }
+    child :: (try materialize(state, child_value)).node
+    mutable :: try ast.add_boolean(state.builder, ast.node_span(&state.tree, id), slice.mutable)
+    values [2]ast.NodeId :: [child, mutable]
+    result :: try metadata_record(state, id, info, values[..])
+    try replace(state, id, result)
+    try refresh(state)
+}
+
 # erase only the name: ordinary selection checks the base and retains its place,
 # evaluation order, mutability and active-union checks through both backends.
 @hide:file
@@ -1640,6 +1708,53 @@ struct_collection_item proc(state @mut State, input ast.NodeId, index usize) ast
     result :: try ast.add_typed_constant(state.builder, ast.node_span(&state.tree, element), annotation, element)
     try refresh(state)
     return result
+}
+
+@hide:file
+expand_tuple_type proc(state @mut State, id ast.NodeId) void ! Error {
+    if (ast.call_arg_count(&state.tree, id) != 1) {
+        try reject(state, id, .argument_count_mismatch)
+        return
+    }
+    begin_type_execution(state)
+    defer state.type_execution_depth -= 1
+    state.evaluation_diagnostic = diagnostics.no_diagnostic
+    collection :: try struct_collection(state, ast.call_arg(&state.tree, id, 0))
+    if (collection == no_node) {
+        try reject_evaluation(state, id)
+        return
+    }
+    count :: struct_collection_count(state, collection)
+    if (count > state.type_execution_remaining) {
+        try reject(state, id, .comptime_execution_limit)
+        return
+    }
+    fields := arraylist.init(ast.NodeId, state.allocator)
+    defer arraylist.deinit(&fields)
+    for (0..count) |i| {
+        if (!try type_step(state, id)) {
+            try reject_evaluation(state, id)
+            return
+        }
+        input :: try struct_collection_item(state, collection, i)
+        value :: try evaluate(state, input)
+        if (value.kind != .type) {
+            if (state.evaluation_diagnostic == diagnostics.no_diagnostic)
+                state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
+                    .invalid_record_field_type, ast.node_span(&state.tree, input))
+            try reject_evaluation(state, id)
+            return
+        }
+        type :: (try materialize(state, value)).node
+        field :: try ast.add_field(state.builder, ast.node_span(&state.tree, input), null, type, null)
+        try refresh(state)
+        try arraylist.append(&fields, field)
+    }
+    record :: try ast.add_record_type(state.builder, ast.node_span(&state.tree, id), fields.items)
+    try replace(state, id, record)
+    try refresh(state)
+    state.expanded.items[usize(id)] = 0
+    try expand(state, id)
 }
 
 @hide:file
@@ -2519,8 +2634,8 @@ type_storage_initializer proc(
             return type_storage_yields(tree, bindings, ast.block_expr(tree, input), scalar_type, depth + 1)
         .builtin_call: {
             name :: ast.literal_text(tree, ast.builtin_call(tree, input).name)
-            if (mem.eql(name, "typeinfo")) return true
-            if (mem.eql(name, "struct_type")) return scalar_type
+            if (mem.eql(name, "typeinfo") or mem.eql(name, "slice_info")) return true
+            if (mem.eql(name, "struct_type") or mem.eql(name, "tuple_type")) return scalar_type
             if (mem.eql(name, "some") and ast.call_arg_count(tree, input) == 1)
                 return type_storage_initializer(tree, bindings, ast.call_arg(tree, input, 0), true, depth + 1)
             return false

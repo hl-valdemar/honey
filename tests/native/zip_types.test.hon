@@ -1,0 +1,188 @@
+import "@tests/support"
+
+tuple_type_without_metadata_import test {
+    context := try support.init("tuple type without metadata")
+    defer support.deinit(&context)
+    try support.check_text(&context, "tuple_type_without_metadata",
+        `Empty :: tuple_type!([])
+        `One :: tuple_type!({i16})
+        `Many :: tuple_type!([i16, bool, ?u8, i16, i16, i16, i16, i16, i16, i16, i16, i16])
+        `main proc() i32 {
+        `    empty Empty :: {}
+        `    one One :: {19}
+        `    many Many :: {1, true, null, 2, 3, 4, 5, 6, 7, 8, 9, 23}
+        `    _ = empty
+        `    if (!many.1 or many.2 != null or many.10 != 9) return 1
+        `    return if (one.0 + many.11 == 42) 0 else 2
+        `}
+        , {stdout = ""})
+}
+
+tuple_type_reflected_pointer_factory test {
+    context := try support.init("tuple type reflected pointers")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    try support.check_text(&context, "tuple_type_reflected_pointers",
+        `import "@std/meta"
+        `Id :: distinct i16
+        `Row proc($Sources type) type {
+        `    match typeinfo!(Sources) {
+        `        .record |record|: {
+        `            fields [record.fields.len]mut type := undefined
+        `            inline for record.fields |field, index| {
+        `                info :: slice_info!(field.type)
+        `                Child :: info.child
+        `                fields[index] = if (info.mutable) @mut Child else @Child
+        `            }
+        `            return tuple_type!(fields)
+        `        }
+        `        else: compile_error!("expected tuple"),
+        `    }
+        `}
+        `InputSlices :: alias struct { []mut Id, []bool, []?u8 }
+        `make proc(value @mut Id, flag @bool, maybe @?u8) Row(InputSlices) {
+        `    return {value, flag, maybe}
+        `}
+        `valid proc() bool {
+        `    info meta.RecordInfo :: typeinfo!(Row(InputSlices)).record
+        `    if (!info.is_tuple or info.layout != .auto or info.fields.len != 3) return false
+        `    if (info.fields[0].name.len != 1 or info.fields[0].name[0] != '0') return false
+        `    return (
+        `        info.fields[0].type == @mut Id and info.fields[1].type == @bool
+        `        and info.fields[2].type == @?u8
+        `    )
+        `}
+        `main proc() i32 {
+        `    if (!$(valid())) return 1
+        `    value Id := Id(19)
+        `    flag bool :: true
+        `    maybe ?u8 :: null
+        `    row :: make(&value, &flag, &maybe)
+        `    row.0^ = Id(42)
+        `    if (i16(value) != 42 or !row.1^ or row.2^ != null) return 2
+        `    return 0
+        `}
+        , {stdout = ""})
+}
+
+tuple_type_owned_collections_and_ordinals test {
+    context := try support.init("tuple type owned collections")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    try support.check_text(&context, "tuple_type_owned_collections",
+        `import "@std/meta"
+        `Id :: distinct i16
+        `FromTuple proc() type {
+        `    fields struct { type, type } :: {Id, bool}
+        `    return tuple_type!(fields)
+        `}
+        `Empty proc() type {
+        `    fields [0]type :: []
+        `    return tuple_type!(fields)
+        `}
+        `Pair proc() type {
+        `    fields [2]type :: [Id, bool]
+        `    return tuple_type!(fields)
+        `}
+        `Many :: tuple_type!([i16, i16, i16, i16, i16, i16, i16, i16, i16, i16, i16, Id])
+        `valid proc() bool {
+        `    empty meta.RecordInfo :: typeinfo!(Empty()).record
+        `    pair meta.RecordInfo :: typeinfo!(Pair()).record
+        `    other meta.RecordInfo :: typeinfo!(FromTuple()).record
+        `    last meta.FieldInfo :: typeinfo!(Many).record.fields[11]
+        `    return (
+        `        empty.is_tuple and empty.fields.len == 0 and empty.layout == .auto
+        `        and pair.is_tuple and pair.fields.len == 2 and pair.fields[0].type == Id
+        `        and other.is_tuple and other.fields[1].type == bool
+        `        and last.index == 11 and last.type == Id
+        `        and last.name.len == 2 and last.name[0] == '1' and last.name[1] == '1'
+        `    )
+        `}
+        `main proc() i32 {
+        `    if (!$(valid())) return 1
+        `    value Pair() :: {Id(19), true}
+        `    other FromTuple() :: {Id(23), false}
+        `    many Many :: {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Id(42)}
+        `    if (i16(value.0) + i16(other.0) != i16(field!(many, "11"))) return 2
+        `    return 0
+        `}
+        , {stdout = ""})
+}
+
+slice_info_preserves_child_and_capability test {
+    context := try support.init("slice info identity")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    try support.check_text(&context, "slice_info_identity",
+        `import "@std/meta"
+        `Id :: distinct i16
+        `Other :: distinct i16
+        `Record :: struct { value i16 }
+        `OtherRecord :: struct { value i16 }
+        `View :: alias []mut Id
+        `describe proc($T type) meta.SliceInfo { return slice_info!(T) }
+        `pointer proc(info meta.SliceInfo) type {
+        `    Child :: info.child
+        `    return if (info.mutable) @mut Child else @Child
+        `}
+        `valid proc() bool {
+        `    saved :: describe(View)
+        `    changed := saved
+        `    changed.child = bool
+        `    changed.mutable = false
+        `    if (saved.child != Id or !saved.mutable or changed.child != bool or changed.mutable) return false
+        `    if (saved.child == Other or pointer(saved) != @mut Id) return false
+        `    if (pointer(describe([]Record)) != @Record or describe([]Record).child == OtherRecord) return false
+        `    if (slice_info!([]?Id).child != ?Id or slice_info!([]?Id).mutable) return false
+        `    if (slice_info!([][]mut Id).child != []mut Id) return false
+        `    if (slice_info!([;0]u8).child != u8 or slice_info!([;0]u8).mutable) return false
+        `    if (slice_info!([;0]mut u8).child != u8 or !slice_info!([;0]mut u8).mutable) return false
+        `    return match typeinfo!(View) { .slice: true, else: false }
+        `}
+        `main proc() i32 { return if ($(valid())) 0 else 1 }
+        , {stdout = ""})
+}
+
+zip_type_primitives_reject_invalid_inputs test {
+    context := try support.init("zip primitive diagnostics")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    cases :: [
+        {name = "tuple_missing_argument", source = "Bad :: tuple_type!()\nmain proc() i32 { return 0 }\n", diagnostic = "argument count"},
+        {name = "tuple_extra_argument", source = "Bad :: tuple_type!([i16], [bool])\nmain proc() i32 { return 0 }\n", diagnostic = "argument count"},
+        {name = "tuple_non_type", source = "Bad :: tuple_type!([i16, 42])\nmain proc() i32 { return 0 }\n", diagnostic = "record fields require a concrete value type"},
+        {name = "tuple_named_collection", source = "Bad :: tuple_type!({value = i16})\nmain proc() i32 { return 0 }\n", diagnostic = "compile-time value"},
+        {name = "tuple_runtime_collection", source = "consume proc(values []i32) i32 { Bad :: tuple_type!(values)\nreturn 0 }\nmain proc() i32 { values [1]i32 :: [42]\nreturn consume(values[..]) }\n", diagnostic = "compile-time value"},
+        {name = "tuple_no_implicit_defaults", source = "Row :: tuple_type!([i16, bool])\nmain proc() i32 { row Row :: {42}\n_ = row\nreturn 0 }\n", diagnostic = "tuple initializer arity does not match its type"},
+        {name = "slice_missing_argument", source = "import \"@std/meta\"\nBad :: slice_info!()\nmain proc() i32 { return 0 }\n", diagnostic = "argument count"},
+        {name = "slice_extra_argument", source = "import \"@std/meta\"\nBad :: slice_info!([]i16, []bool)\nmain proc() i32 { return 0 }\n", diagnostic = "argument count"},
+        {name = "slice_non_type", source = "import \"@std/meta\"\nBad :: slice_info!(42)\nmain proc() i32 { return 0 }\n", diagnostic = "must name a type"},
+        {name = "slice_array", source = "import \"@std/meta\"\nBad :: slice_info!([1]i16)\nmain proc() i32 { return 0 }\n", diagnostic = "operator requires compatible operand types"},
+        {name = "slice_runtime_child", source = "import \"@std/meta\"\nChild i32 := 0\nBad :: slice_info!([]Child)\nmain proc() i32 { return 0 }\n", diagnostic = "must name a type"},
+        {name = "slice_non_type_child", source = "import \"@std/meta\"\nChild :: 42\nBad :: slice_info!([]Child)\nmain proc() i32 { return 0 }\n", diagnostic = "must name a type"},
+        {name = "slice_pointer", source = "import \"@std/meta\"\nBad :: slice_info!(@i16)\nmain proc() i32 { return 0 }\n", diagnostic = "operator requires compatible operand types"},
+        {name = "slice_distinct_wrapper", source = "import \"@std/meta\"\nWrapped :: distinct []i16\nBad :: slice_info!(Wrapped)\nmain proc() i32 { return 0 }\n", diagnostic = "operator requires compatible operand types"},
+        {name = "slice_missing_meta", source = "Bad :: slice_info!([]i16)\nmain proc() i32 { return 0 }\n", diagnostic = "requires importing @std/meta"},
+    ]
+    for cases |case| {
+        try support.check_text(&context, case.name, case.source, {stdout = "", diagnostic = case.diagnostic})
+    }
+}
+
+slice_info_rejects_malformed_schema test {
+    context := try support.init("slice info malformed schema")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "malformed")
+    _ = try support.put(&context, project, "build.hon", "# project root\n")
+    schema :: try support.put(&context, project, "std/meta/meta.hon", "SliceInfo :: struct { child usize, mutable bool }\n")
+    main :: try support.put(&context, project, "main.hon", "import \"@std/meta\"\nBad :: slice_info!([]i16)\nmain proc() i32 { return 0 }\n")
+    try support.check(&context, main, {stdout = "", diagnostic = "@std/meta declarations do not match the compiler reflection ABI"})
+    try support.write(&context, schema, "SliceInfo :: struct { mutable bool, child type }\n")
+    try support.check(&context, main, {stdout = "", diagnostic = "@std/meta declarations do not match the compiler reflection ABI"})
+    try support.write(&context, schema, "Unrelated :: struct { child type, mutable bool }\n")
+    try support.check(&context, main, {stdout = "", diagnostic = "@std/meta declarations do not match the compiler reflection ABI"})
+}
