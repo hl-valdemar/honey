@@ -1,0 +1,65 @@
+import "@std/meta"
+
+#! a lazy cursor over a nonempty tuple of slices; descriptors are captured by value.
+#! backing storage must outlive the iterator and any saved rows. lanes may alias.
+Iterator proc($Sources type) type {
+    _ = source_fields(Sources)
+    return struct {
+        sources Sources
+        index usize = 0
+        limit usize
+    }
+}
+
+#! a flat tuple of element pointers, preserving each source slice's mutability.
+Item proc($Sources type) type {
+    fields :: source_fields(Sources)
+    types [fields.len]mut type := undefined
+    inline for fields |field, index| {
+        info :: slice_info!(field.type)
+        Child :: info.child
+        types[index] = if (info.mutable) @mut Child else @Child
+    }
+    return tuple_type!(types)
+}
+
+#! captures slice descriptors without copying elements or allocating storage.
+#! later rebinding of the caller's descriptors does not redirect this iterator.
+init proc($Sources type, sources Sources) Iterator(Sources) {
+    limit usize := maxval!(usize)
+    inline for source_fields(Sources) |field| {
+        length :: field!(sources, field.name).len
+        if (length < limit) limit = length
+    }
+    return { sources = sources, index = 0, limit = limit }
+}
+
+#! returns borrowed pointers until the shortest lane ends; exhaustion is fused.
+#! saved rows observe live backing elements; copied iterators advance independently.
+next proc($Sources type, iterator @mut Iterator(Sources)) ?Item(Sources) {
+    if (iterator.index == iterator.limit) return null
+    row Item(Sources) := undefined
+    inline for source_fields(Sources) |field| {
+        field!(row, field.name) = &field!(iterator.sources, field.name)[iterator.index]
+    }
+    iterator.index += 1
+    return some!(row)
+}
+
+@hide:file
+source_fields proc($Sources type) []meta.FieldInfo {
+    match typeinfo!(Sources) {
+        .record |info|: {
+            if (!info.is_tuple or info.fields.len == 0)
+                compile_error!("zip inputs must be a nonempty tuple of slices")
+            inline for info.fields |field| {
+                match typeinfo!(field.type) {
+                    .slice: {}
+                    else: compile_error!("zip inputs must be a nonempty tuple of slices")
+                }
+            }
+            return info.fields
+        }
+        else: compile_error!("zip inputs must be a nonempty tuple of slices")
+    }
+}

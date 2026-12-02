@@ -1,0 +1,266 @@
+import "@std/testing"
+
+borrows_heterogeneous_elements_and_stops_at_shortest test {
+    values [3]mut i32 := [10, 20, 30]
+    flags [2]bool :: [true, false]
+    rows := init({values[..], flags[..]})
+    first :: next(&rows)?
+    try testing.expect_equal(i32(10), first.0^)
+    try testing.expect(first.1^)
+    first.0^ = 42
+    try testing.expect_equal(i32(42), values[0])
+    second :: next(&rows)?
+    try testing.expect_equal(i32(20), second.0^)
+    try testing.expect(!second.1^)
+    try testing.expect(next(&rows) == null)
+    try testing.expect(next(&rows) == null)
+    try testing.expect_equal(i32(30), values[2])
+}
+
+shortest_lane_can_be_first_middle_or_last test {
+    short [1]i32 :: [7]
+    long [3]i32 :: [10, 20, 30]
+    first := init({short[..], long[..], long[..]})
+    middle := init({long[..], short[..], long[..]})
+    last := init({long[..], long[..], short[..]})
+    try testing.expect_equal(i32(7), (next(&first)?).0^)
+    try testing.expect_equal(i32(7), (next(&middle)?).1^)
+    try testing.expect_equal(i32(7), (next(&last)?).2^)
+    try testing.expect(next(&first) == null)
+    try testing.expect(next(&middle) == null)
+    try testing.expect(next(&last) == null)
+}
+
+empty_lane_can_be_first_middle_or_last test {
+    empty [0]i32 :: []
+    values [2]i32 :: [10, 20]
+    first := init({empty[..], values[..], values[..]})
+    middle := init({values[..], empty[..], values[..]})
+    last := init({values[..], values[..], empty[..]})
+    for (0..3) |_| {
+        try testing.expect(next(&first) == null)
+        try testing.expect(next(&middle) == null)
+        try testing.expect(next(&last) == null)
+    }
+}
+
+singleton_rows_are_pointer_tuples test {
+    values [2]mut i32 := [10, 20]
+    rows := init({values[..],})
+    first :: next(&rows)?
+    try testing.expect_type(@mut i32, first.0)
+    try testing.expect(first.0 == &values[0])
+    first.0^ = 42
+    try testing.expect_equal(i32(42), values[0])
+    try testing.expect_equal(i32(20), (next(&rows)?).0^)
+    try testing.expect(next(&rows) == null)
+}
+
+twelve_lanes_preserve_numeric_field_order test {
+    values [13]i32 :: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    rows := init({
+        values[0..], values[1..], values[2..], values[3..],
+        values[4..], values[5..], values[6..], values[7..],
+        values[8..], values[9..], values[10..], values[11..],
+    })
+    for (usize(0)..2) |index| {
+        row :: next(&rows)?
+        try testing.expect(row.0 == &values[index])
+        try testing.expect(row.1 == &values[index + 1])
+        try testing.expect(row.2 == &values[index + 2])
+        try testing.expect(row.3 == &values[index + 3])
+        try testing.expect(row.4 == &values[index + 4])
+        try testing.expect(row.5 == &values[index + 5])
+        try testing.expect(row.6 == &values[index + 6])
+        try testing.expect(row.7 == &values[index + 7])
+        try testing.expect(row.8 == &values[index + 8])
+        try testing.expect(row.9 == &values[index + 9])
+        try testing.expect(row.10 == &values[index + 10])
+        try testing.expect(row.11 == &values[index + 11])
+    }
+    try testing.expect(next(&rows) == null)
+}
+
+saved_rows_remain_live_after_advancing_and_exhaustion test {
+    values [3]mut i32 := [10, 20, 30]
+    readonly []i32 :: values[..]
+    rows := init({values[..], readonly})
+    saved :: next(&rows)?
+    try testing.expect_type(@mut i32, saved.0)
+    try testing.expect_type(@i32, saved.1)
+    second :: next(&rows)?
+    saved.0^ = 41
+    values[1] = 42
+    try testing.expect_equal(i32(41), saved.1^)
+    try testing.expect_equal(i32(42), second.1^)
+    _ = next(&rows)?
+    try testing.expect(next(&rows) == null)
+    values[0] = 43
+    try testing.expect_equal(i32(43), saved.0^)
+    saved.0^ = 44
+    try testing.expect_equal(i32(44), values[0])
+}
+
+overlapping_and_repeated_lanes_share_backing_elements test {
+    values [3]mut i32 := [10, 20, 30]
+    rows := init({values[..2], values[1..], values[..2]})
+    first :: next(&rows)?
+    try testing.expect(first.0 == first.2)
+    first.2^ = 40
+    try testing.expect_equal(i32(40), first.0^)
+    first.1^ = 41
+    second :: next(&rows)?
+    try testing.expect(first.1 == second.0)
+    try testing.expect_equal(i32(41), second.2^)
+    second.0^ = 42
+    try testing.expect_equal(i32(42), first.1^)
+    try testing.expect_equal(i32(42), values[1])
+    try testing.expect(next(&rows) == null)
+}
+
+rebinding_source_descriptors_does_not_redirect_capture test {
+    original [2]mut i32 := [10, 20]
+    replacement [1]mut i32 := [99]
+    view []mut i32 := original[..]
+    sources := {view, original[..]}
+    rows := init(sources)
+    view = replacement[..]
+    sources.0 = view
+    sources.1 = original[..0]
+    try testing.expect_equal(i32(99), sources.0[0])
+    first :: next(&rows)?
+    try testing.expect(first.0 == &original[0])
+    first.0^ = 41
+    try testing.expect_equal(i32(41), first.1^)
+    second :: next(&rows)?
+    try testing.expect_equal(i32(20), second.0^)
+    try testing.expect(next(&rows) == null)
+    try testing.expect_equal(i32(99), replacement[0])
+}
+
+row_pointer_reassignment_does_not_change_other_rows_or_cursor test {
+    values [2]mut i32 := [10, 20]
+    replacement i32 := 99
+    rows := init({values[..],})
+    first := next(&rows)?
+    saved :: first
+    first.0 = &replacement
+    first.0^ = 42
+    try testing.expect_equal(i32(42), replacement)
+    try testing.expect(saved.0 == &values[0])
+    try testing.expect_equal(i32(10), saved.0^)
+    second :: next(&rows)?
+    try testing.expect(second.0 == &values[1])
+    try testing.expect_equal(i32(20), second.0^)
+    try testing.expect(next(&rows) == null)
+}
+
+iterator_copies_have_independent_cursors_and_shared_backing test {
+    values [3]mut i32 := [10, 20, 30]
+    original := init({values[..],})
+    _ = next(&original)?
+    copy := original
+    from_original :: next(&original)?
+    _ = next(&original)?
+    try testing.expect(next(&original) == null)
+    from_copy :: next(&copy)?
+    try testing.expect(from_copy.0 == from_original.0)
+    from_copy.0^ = 42
+    try testing.expect_equal(i32(42), from_original.0^)
+    try testing.expect_equal(i32(30), (next(&copy)?).0^)
+    try testing.expect(next(&copy) == null)
+}
+
+@hide:file
+ZipId :: distinct i32
+
+distinct_optional_and_nested_slice_elements_keep_their_types test {
+    ids [2]mut ZipId := [ZipId(10), ZipId(20)]
+    options [2]mut ?i32 := [null, 7]
+    backing [2]mut i32 := [30, 40]
+    views [2]mut []mut i32 := [backing[..1], backing[1..]]
+    rows := init({ids[..], options[..], views[..]})
+    first :: next(&rows)?
+    try testing.expect_type(@mut ZipId, first.0)
+    try testing.expect_type(@mut ?i32, first.1)
+    try testing.expect_type(@mut []mut i32, first.2)
+    first.0^ = ZipId(42)
+    try testing.expect_equal(ZipId(42), ids[0])
+    try testing.expect(first.1^ == null)
+    first.1^ = 41
+    try testing.expect_equal(i32(41), options[0]?)
+    (first.2^)[0] = 43
+    try testing.expect_equal(i32(43), backing[0])
+    first.2^ = backing[1..]
+    view :: views[0]
+    view[0] = 45
+    try testing.expect_equal(i32(45), backing[1])
+    second :: next(&rows)?
+    try testing.expect_equal(ZipId(20), second.0^)
+    try testing.expect_equal(i32(7), (second.1^)?)
+    (second.2^)[0] = 44
+    try testing.expect_equal(i32(44), backing[1])
+    try testing.expect(next(&rows) == null)
+}
+
+@hide:file
+ZipEmpty :: struct {}
+
+zero_sized_elements_advance_by_logical_length test {
+    empty [3]mut ZipEmpty := [{}, {}, {}]
+    values [2]i32 :: [10, 20]
+    rows := init({empty[..], values[..]})
+    first :: next(&rows)?
+    try testing.expect_type(@mut ZipEmpty, first.0)
+    try testing.expect_type(@i32, first.1)
+    first.0^ = {}
+    try testing.expect_equal(i32(10), first.1^)
+    second :: next(&rows)?
+    second.0^ = first.0^
+    try testing.expect_equal(i32(20), second.1^)
+    try testing.expect(next(&rows) == null)
+    only_empty := init({empty[..],})
+    count usize := 0
+    while next(&only_empty) |row| {
+        row.0^ = {}
+        count += 1
+    }
+    try testing.expect_equal(usize(3), count)
+    try testing.expect(next(&only_empty) == null)
+}
+
+sentinel_slices_exclude_endpoints_and_preserve_mutability test {
+    values [2;0]mut u8 := [10, 20]
+    readonly [;0]u8 :: &values
+    writable [;0]mut u8 :: &values
+    rows := init({writable, readonly})
+    first :: next(&rows)?
+    try testing.expect_type(@mut u8, first.0)
+    try testing.expect_type(@u8, first.1)
+    first.0^ = 42
+    try testing.expect_equal(u8(42), first.1^)
+    try testing.expect_equal(u8(20), (next(&rows)?).1^)
+    try testing.expect(next(&rows) == null)
+    try testing.expect_equal(u8(0), readonly.ptr[readonly.len])
+    empty [0;0]u8 :: []
+    empty_view [;0]u8 :: &empty
+    empty_rows := init({readonly, empty_view})
+    try testing.expect(next(&empty_rows) == null)
+    try testing.expect(next(&empty_rows) == null)
+}
+
+breaking_iteration_allows_resuming_at_the_next_row test {
+    values [3]mut i32 := [10, 20, 30]
+    rows := init({values[..],})
+    while next(&rows) |row| {
+        row.0^ += 1
+        break
+    }
+    second :: next(&rows)?
+    try testing.expect_equal(i32(20), second.0^)
+    second.0^ = 42
+    try testing.expect_equal(i32(30), (next(&rows)?).0^)
+    try testing.expect(next(&rows) == null)
+    try testing.expect_equal(i32(11), values[0])
+    try testing.expect_equal(i32(42), values[1])
+}

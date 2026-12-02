@@ -1,0 +1,144 @@
+import "@tests/support"
+
+zip_borrows_mixed_types_in_all_engines test {
+    context := try support.init("zip mixed types")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    try support.check_text(
+        &context,
+        "zip_mixed_types",
+        `import "@std/zip"
+        `advance proc($Sources type, iterator @mut zip.Iterator(Sources)) ?zip.Item(Sources) {
+        `    return zip.next(iterator)
+        `}
+        `main proc() i32 {
+        `    values [3]mut i32 := [10, 20, 30]
+        `    flags [2]bool :: [true, false]
+        `    labels [2][]u8 :: ["a", "b"]
+        `    rows := zip.init({values[..], flags[..], labels[..]})
+        `    first :: advance(&rows)?
+        `    if (first.0^ != 10 or !first.1^ or first.2^[0] != 'a') return 1
+        `    first.0^ = 42
+        `    if (values[0] != 42) return 2
+        `    second :: advance(&rows)?
+        `    if (second.0^ != 20 or second.1^ or second.2^[0] != 'b') return 3
+        `    if (zip.next(&rows) != null or zip.next(&rows) != null) return 4
+        `    if (values[2] != 30 or first.0^ != 42) return 5
+        `    return 0
+        `}
+        ,
+        {stdout = ""},
+    )
+}
+
+zip_rejects_invalid_input_shapes test {
+    context := try support.init("zip invalid inputs")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    diagnostic :: "zip inputs must be a nonempty tuple of slices"
+    try support.check_text(&context, "zip_empty_tuple",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    rows := zip.init({})
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_named_record",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    values [1]u8 :: [42]
+        `    rows := zip.init({values = values[..]})
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_array_of_slices",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    values [1][]u8 :: ["a"]
+        `    rows := zip.init(values)
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_invalid_lane_after_empty",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    empty []u8 :: &[]
+        `    rows := zip.init({empty, usize(1)})
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_optional_slice",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    values ?[]u8 :: null
+        `    rows := zip.init({values})
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_unsliced_array_lane",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    values [1]u8 :: [42]
+        `    rows := zip.init({values})
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_scalar",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    rows := zip.init(usize(1))
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_pointer",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    values [1]u8 :: [42]
+        `    rows := zip.init(&values[0])
+        `    _ = zip.next(&rows)
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_distinct_slice",
+        `import "@std/zip"
+        `View :: distinct []u8
+        `main proc() i32 {
+        `    _ = sizeof!(zip.Iterator(struct { View }))
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+    try support.check_text(&context, "zip_distinct_tuple",
+        `import "@std/zip"
+        `Views :: distinct struct { []u8 }
+        `main proc() i32 {
+        `    _ = sizeof!(zip.Iterator(Views))
+        `    return 0
+        `}
+        , {diagnostic = diagnostic})
+}
+
+zip_readonly_lanes_cannot_be_written test {
+    context := try support.init("zip readonly lane")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    try support.check_text(&context, "zip_readonly_lane",
+        `import "@std/zip"
+        `main proc() i32 {
+        `    values [1]u8 :: [42]
+        `    rows := zip.init({values[..]})
+        `    row :: zip.next(&rows)?
+        `    row.0^ = 0
+        `    return 0
+        `}
+        , {diagnostic = "pointer assignment requires a mutable pointee"})
+}
