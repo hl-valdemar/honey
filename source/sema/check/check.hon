@@ -2333,6 +2333,31 @@ readonly_pointer_mismatch proc(state @State, actual, expected Type) bool {
 }
 
 @hide:file
+readonly_slice_mismatch proc(state @State, actual, expected Type) bool {
+    source := actual
+    target := expected
+    while (target.kind == .optional) {
+        target = state.arrays.items[usize(target.array_type)].element
+        if (source.kind == .optional) source = state.arrays.items[usize(source.array_type)].element
+    }
+    if (target.kind != .slice) return false
+    destination :: state.arrays.items[usize(target.array_type)]
+    if (!destination.mutable) return false
+    if (source.kind == .pointer) {
+        pointer :: state.pointers.items[usize(source.pointer_type)]
+        if (source.nominal != ast.NodeId(maxval!(u32)) or pointer.many) return false
+        source = pointer.element
+        if (source.kind != .array or source.nominal != ast.NodeId(maxval!(u32))) return false
+    }
+    if (source.kind != .array and source.kind != .slice) return false
+    elements :: state.arrays.items[usize(source.array_type)]
+    return (
+        !elements.mutable and same_type(state, elements.element, destination.element)
+        and (destination.sentinel == null or same_sentinel(elements.sentinel, destination.sentinel))
+    )
+}
+
+@hide:file
 immutable_storage_declaration proc(state @mut State, id ast.NodeId) ?ast.Span {
     kind :: ast.expr_kind(state.tree, id)
     if (kind == .selection and sema.binding(state.resolution, id).kind == .none) {
@@ -2369,7 +2394,13 @@ compatible proc(state @mut State, value ast.NodeId, expected Type) void ! (mem.A
                     state.diagnostics.list.items[usize(diagnostic)].immutable_declaration = immutable_storage_declaration(state, view.operand)
                 }
             }
-        } else try fail(state, value, .type_mismatch, ast.node_span(state.tree, value))
+        } else {
+            try fail(state, value, .type_mismatch, ast.node_span(state.tree, value))
+            if (readonly_slice_mismatch(state, actual, expected)) {
+                diagnostic :: state.types[usize(value)].diagnostic
+                state.diagnostics.list.items[usize(diagnostic)].readonly_elements = true
+            }
+        }
     }
 }
 
@@ -2435,6 +2466,18 @@ validate proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnost
                     code = .invalid_pointer_assignment
                 }
                 try fail(state, id, code, ast.node_span(tree, assignment.target))
+                if (kind == .index) {
+                    base := state.types[usize(ast.index_expr(tree, assignment.target).base)]
+                    if (base.kind == .pointer) {
+                        pointer :: state.pointers.items[usize(base.pointer_type)]
+                        if (!pointer.many) base = pointer.element
+                    }
+                    if ((base.kind == .array or base.kind == .slice)
+                        and !state.arrays.items[usize(base.array_type)].mutable) {
+                        diagnostic :: state.types[usize(id)].diagnostic
+                        state.diagnostics.list.items[usize(diagnostic)].readonly_elements = true
+                    }
+                }
             }
         }
         .return_stmt: {

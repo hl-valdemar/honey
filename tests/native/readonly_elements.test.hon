@@ -1,0 +1,37 @@
+import "@tests/support"
+
+readonly_array_elements_explain_mutability test {
+    context := try support.init("readonly_array_elements_explain_mutability")
+    defer support.deinit(&context)
+    operations [][]u8 :: [
+        "result.ids[0] = 1",
+        "fill(result.ids[..])",
+        "fill(&result.ids)",
+    ]
+    for (operations) |operation| {
+        source :: try support.concat(&context, [
+            "Result proc($N usize) type { return struct { ids [N]uint } }\n",
+            "fill proc(values []mut uint) void { values[0] = 0 }\n",
+            "main proc() i32 { result := Result(2){ ids = undefined }\n",
+            operation, "\nreturn 0 }\n",
+        ])
+        try support.check_text(&context, "readonly_elements", source,
+            support.Expected{ stdout = "", diagnostic = "help: use `[N]mut T` for writable array elements or `[]mut T` for a writable slice; `:=` alone does not make elements mutable" })
+    }
+}
+
+unrelated_type_errors_do_not_suggest_element_mutability test {
+    context := try support.init("unrelated_type_errors_do_not_suggest_element_mutability")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        "fill proc(values []mut u32) void { values[0] = 0 }\nmain proc() i32 { values [2]u8 := [1, 2]\nfill(values[..])\nreturn 0 }\n",
+        "fill proc(values []mut u32) void { values[0] = 0 }\nmain proc() i32 { values [2]mut u32 :: [1, 2]\nfill(values)\nreturn 0 }\n",
+    ]
+    for (sources) |source| {
+        path :: try support.put(&context, context.temporary, "unrelated.hon", source)
+        result :: try support.run(&context, [context.compiler, "run", path], support.RunOptions{})
+        try support.expect(&context, result.status == 1, "invalid argument must be rejected")
+        try support.expect(&context, support.contains(result.stderr, "incompatible value type"), "missing type mismatch")
+        try support.expect(&context, !support.contains(result.stderr, "help: use `[N]mut T`"), "misleading element mutability help")
+    }
+}
