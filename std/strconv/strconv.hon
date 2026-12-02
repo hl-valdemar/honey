@@ -1,5 +1,6 @@
 import "@ffi/c"
 import "@std/mem"
+import "@std/meta"
 
 ParseError :: enum {
     invalid_number
@@ -9,6 +10,36 @@ ParseError :: enum {
 #! parses a complete unsigned decimal or 0b/0o/0x integer without allocation.
 #! returns null for invalid digits, empty input or a magnitude above `limit`.
 parse_unsigned proc(text []u8, limit u64) ?u64 {
+    return parse_magnitude(text, limit) catch |_| { return null }
+}
+
+#! parse a complete signed or unsigned integer of type `T`, without allocation.
+#! accepts an optional sign and decimal or 0b/0o/0x digits, but no whitespace.
+#! negative unsigned values are out of range; malformed input is invalid even if its magnitude overflows.
+parse_int proc($T type, text []u8) T ! ParseError {
+    match typeinfo!(T) {
+        .integer: {}
+        else: compile_error!("parse_int requires an integer type")
+    }
+    if (text.len == 0) return .invalid_number
+    negative :: text[0] == '-'
+    start :: if (negative or text[0] == '+') usize(1) else usize(0)
+    limit := u64(maxval!(T))
+    if $(minval!(T) < 0) {
+        if (negative) limit += 1
+    }
+    magnitude :: try parse_magnitude(text[start..], limit)
+    if negative {
+        if $(minval!(T) < 0) {
+            if (magnitude == 0) return T(0)
+            return -T(magnitude - 1) - 1
+        } else return .out_of_range
+    }
+    return T(magnitude)
+}
+
+@hide:file
+parse_magnitude proc(text []u8, limit u64) u64 ! ParseError {
     base := u64(10)
     start := usize(0)
     if (text.len >= 2 and text[0] == '0') {
@@ -20,16 +51,23 @@ parse_unsigned proc(text []u8, limit u64) ?u64 {
         }
         if (base != 10) start = 2
     }
-    if (start == text.len) return null
+    if (start == text.len) return .invalid_number
     value := u64(0)
+    overflow := false
     for (text[start..]) |byte| {
         digit := u64(16)
         if (byte >= '0' and byte <= '9') digit = u64(byte - '0')
         else if (byte >= 'a' and byte <= 'f') digit = u64(byte - 'a') + 10
         else if (byte >= 'A' and byte <= 'F') digit = u64(byte - 'A') + 10
-        if (digit >= base or digit > limit or value > divtrunc!(limit - digit, base)) return null
+        if (digit >= base) return .invalid_number
+        if (overflow) continue
+        if (digit > limit or value > divtrunc!(limit - digit, base)) {
+            overflow = true
+            continue
+        }
         value = value * base + digit
     }
+    if (overflow) return .out_of_range
     return value
 }
 
