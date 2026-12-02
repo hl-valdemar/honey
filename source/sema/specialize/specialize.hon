@@ -113,6 +113,7 @@ State :: struct {
     yield_type ast.NodeId = no_node
     demand_depth usize = 0
     snapshot_uninitialized bool = false
+    undefined_initializer ast.NodeId = no_node
     demanded_functions []mut u8
     execution_functions []mut u8
     execution_visited arraylist.ArrayList(ast.NodeId)
@@ -7780,6 +7781,28 @@ type_sum_value proc(state @mut State, expression, type ast.NodeId) ast.NodeId ! 
     return result
 }
 
+# only the mutable declaration's direct literal tree owns undefined storage.
+# expressions, defaults and substituted snapshots do not inherit that permission.
+# ponytail: membership is quadratic in the bounded type-execution literal; index its leaves if large metadata initializers dominate.
+@hide:file
+type_initializer_contains proc(state @State, root, target ast.NodeId) bool {
+    if (root == no_node) return false
+    if (root == target) return true
+    kind :: ast.expr_kind(&state.tree, root)
+    if (kind == .array_literal) {
+        for (0..ast.array_element_count(&state.tree, root)) |i| {
+            if (type_initializer_contains(state, ast.array_element(&state.tree, root, i), target)) return true
+        }
+    }
+    if (kind == .record_literal) {
+        for (0..ast.record_field_count(&state.tree, root)) |i| {
+            field :: ast.field(&state.tree, ast.record_field(&state.tree, root, i))
+            if (field.value != null and type_initializer_contains(state, field.value?, target)) return true
+        }
+    }
+    return false
+}
+
 @hide:file
 type_execution_value proc(state @mut State, input, annotation ast.NodeId) ast.NodeId ! Error {
     if (input == no_node or annotation == no_node) return no_node
@@ -7807,6 +7830,31 @@ type_execution_value proc(state @mut State, input, annotation ast.NodeId) ast.No
     if (resolved.kind == .invalid) {
         state.evaluation_diagnostic = resolved.data.diagnostic
         return no_node
+    }
+    if (type_initializer_contains(state, state.undefined_initializer, expression)) {
+        if (ast.expr_kind(&state.tree, expression) == .literal_undefined)
+            return try type_storage_undefined(state, expression, annotation)
+        if (!is_type(state, annotation) and !type_record_storage(state, annotation, 0)
+            and type_snapshot_uninitialized(state, expression)) {
+            # keep ordinary checking at its declaration boundary, then snapshot
+            # storage without reading its still-uninitialized subobjects.
+            span :: ast.node_span(&state.tree, expression)
+            local :: try ast.add_statement_decl(state.builder, span, span, strpool.no_str,
+                annotation, .variable, expression)
+            try refresh(state)
+            returned :: try ast.add_return_stmt(state.builder, span, try reference(state, expression, local))
+            statements [2]ast.NodeId :: [local, returned]
+            body :: try ast.add_block(state.builder, span, statements[..])
+            try refresh(state)
+            saved_uninitialized :: state.snapshot_uninitialized
+            state.snapshot_uninitialized = true
+            defer state.snapshot_uninitialized = saved_uninitialized
+            value :: try evaluate_ir_body(state, expression, body, annotation)
+            if (value.kind == .invalid) return no_node
+            result :: try ast.add_typed_constant(state.builder, span, annotation, value.node)
+            try refresh(state)
+            return result
+        }
     }
     if (!is_type(state, annotation) and type_record_storage(state, annotation, 0)
         and resolved.kind == .declaration
@@ -8409,6 +8457,14 @@ execute_type_statement_body proc(state @mut State, execution @mut TypeExecution,
                 }
             }
             if (annotation == no_node) return .invalid
+            saved_initializer :: state.undefined_initializer
+            defer state.undefined_initializer = saved_initializer
+            state.undefined_initializer = no_node
+            if (declaration.mutability == .variable
+                and type_snapshot_uninitialized(state, expression)
+                and (ast.expr_kind(&state.tree, expression) == .record_literal
+                    or ast.expr_kind(&state.tree, expression) == .array_literal))
+                state.undefined_initializer = expression
             value :: try type_execution_value(state, expression, annotation)
             if (value == no_node) return .invalid
             if (ast.expr_kind(&state.tree, value) == .typed_constant)

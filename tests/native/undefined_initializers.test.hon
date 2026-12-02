@@ -1,0 +1,202 @@
+import "@tests/support"
+
+undefined_initializers_preserve_generic_defaults_and_mem_set test {
+    context := try support.init("undefined_initializers_preserve_generic_defaults_and_mem_set")
+    defer support.deinit(&context)
+    _ = try support.put(&context, context.temporary, "build.hon", "# project root\n")
+    try support.symlink(&context, try support.path(&context, context.root, "std"), try support.path(&context, context.temporary, "std"))
+    try support.symlink(&context, try support.path(&context, context.root, "ffi"), try support.path(&context, context.temporary, "ffi"))
+    try support.check_text(&context, "generic_defaults_and_mem_set",
+        `import "@std/mem"
+        `Result proc($N usize) type {
+        `    return struct {
+        `        ids [N]mut uint
+        `        frequencies [N]mut uint
+        `        product uint = 1
+        `    }
+        `}
+        `fill proc($N usize) Result(N) {
+        `    result := Result(N){ ids = undefined, frequencies = undefined }
+        `    mem.set(result.ids[..], uint(7))
+        `    mem.set(result.frequencies[..], uint(3))
+        `    for (usize(0)..N) |index| {
+        `        result.ids[index] += uint(index)
+        `        result.product *= result.frequencies[index]
+        `    }
+        `    return result
+        `}
+        `main proc() i32 {
+        `    empty :: fill(0)
+        `    pair :: fill(2)
+        `    if (empty.ids.len != 0 or empty.frequencies.len != 0 or empty.product != 1) return 1
+        `    if (pair.ids[0] != 7 or pair.ids[1] != 8) return 2
+        `    if (pair.frequencies[0] != 3 or pair.frequencies[1] != 3) return 3
+        `    if (pair.product != 9) return 4
+        `    return 0
+        `}
+        , support.Expected{ stdout = "", diagnostic = null })
+}
+
+undefined_initializers_contextual_nested_fields_and_comptime_fill test {
+    context := try support.init("undefined_initializers_contextual_nested_fields_and_comptime_fill")
+    defer support.deinit(&context)
+    try support.check_text(&context, "contextual_nested_fields_and_comptime_fill",
+        `Error :: enum { failed }
+        `Cell :: struct { scalar i16, optional ?i16, fallible i16 ! Error }
+        `Packet :: struct { cells [2]mut Cell, rows [2]mut [2]mut i16, bias i16 = 1 }
+        `fill proc() Packet {
+        `    packet Packet := {
+        `        cells = [{ scalar = undefined, optional = undefined, fallible = undefined }, undefined],
+        `        rows = [[undefined, 3], undefined],
+        `    }
+        `    packet.cells[0].scalar = 7
+        `    packet.cells[0].optional = null
+        `    packet.cells[0].fallible = 5
+        `    packet.cells[1].scalar = 11
+        `    packet.cells[1].optional = 13
+        `    packet.cells[1].fallible = 7
+        `    (packet.rows[0])[0] = 2
+        `    packet.rows[1] = [17, 19]
+        `    return packet
+        `}
+        `score proc(packet Packet) i16 {
+        `    if (packet.cells[0].optional != null) return -1
+        `    return (packet.cells[0].scalar + packet.cells[1].scalar
+        `        + packet.cells[1].optional? + packet.rows[0][0] + packet.rows[0][1]
+        `        + packet.rows[1][0] + packet.rows[1][1] + packet.bias
+        `        + (packet.cells[0].fallible catch 0) + (packet.cells[1].fallible catch 0))
+        `}
+        `main proc() i32 {
+        `    runtime :: fill()
+        `    constant :: $(fill())
+        `    if (score(runtime) != 85 or score(constant) != 85) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "", diagnostic = null })
+}
+
+undefined_initializers_partial_copies_fill_independently test {
+    context := try support.init("undefined_initializers_partial_copies_fill_independently")
+    defer support.deinit(&context)
+    try support.check_text(&context, "partial_copies_fill_independently",
+        `Item :: struct { values [3]mut i16, bias i16 = 1 }
+        `fill proc() [2]i16 {
+        `    original := Item{ values = [19, undefined, undefined] }
+        `    copied := original
+        `    original.values[0] = 7
+        `    original.values[1] = 11
+        `    original.values[2] = 13
+        `    copied.values[1] = 17
+        `    copied.values[2] = 23
+        `    return [original.values[0] + original.values[1] + original.values[2] + original.bias,
+        `        copied.values[0] + copied.values[1] + copied.values[2] + copied.bias]
+        `}
+        `main proc() i32 {
+        `    runtime :: fill()
+        `    constant :: $(fill())
+        `    if (runtime[0] != 32 or runtime[1] != 60) return 1
+        `    if (constant[0] != 32 or constant[1] != 60) return 2
+        `    return 0
+        `}
+        , support.Expected{ stdout = "", diagnostic = null })
+}
+
+undefined_initializers_reject_comptime_uninitialized_reads test {
+    context := try support.init("undefined_initializers_reject_comptime_uninitialized_reads")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        "Item :: struct { values [2]mut i16 }\nfill proc() i16 { item := Item{ values = [42, undefined] }\n    return item.values[1] }\nmain proc() i32 { _ = $(fill())\n    return 0 }\n",
+        "Item :: struct { optional ?i16 }\nfill proc() bool { item := Item{ optional = undefined }\n    return item.optional == null }\nmain proc() i32 { _ = $(fill())\n    return 0 }\n",
+        "Item :: struct { values [2]mut i16 }\nfill proc() Item { item := Item{ values = [42, undefined] }\n    saved := item\n    item.values[1] = 7\n    return saved }\nmain proc() i32 { _ = $(fill())\n    return 0 }\n",
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "comptime_uninitialized_read", source,
+            support.Expected{ stdout = "", diagnostic = "read before initialization" })
+    }
+}
+
+undefined_initializers_keep_declaration_restrictions test {
+    context := try support.init("undefined_initializers_keep_declaration_restrictions")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        "value i16 := undefined\nmain proc() i32 { _ = value\n    return 0 }\n",
+        "Item :: struct { value i16 }\nvalue := Item{ value = undefined }\nmain proc() i32 { _ = value\n    return 0 }\n",
+        "main proc() i32 { value i16 :: undefined\n    _ = value\n    return 0 }\n",
+        "Item :: struct { value i16 }\nmain proc() i32 { value :: Item{ value = undefined }\n    _ = value\n    return 0 }\n",
+        "main proc() i32 { value := undefined\n    value = i16(42)\n    return 0 }\n",
+        "make proc() i16 { return undefined }\nmain proc() i32 { _ = make()\n    return 0 }\n",
+        "Item :: struct { value i16 }\nmake proc() Item { return { value = undefined } }\nmain proc() i32 { _ = make()\n    return 0 }\n",
+        "take proc(value i16) void { _ = value }\nmain proc() i32 { take(undefined)\n    return 0 }\n",
+        "Item :: struct { value i16 }\ntake proc(value Item) void { _ = value }\nmain proc() i32 { take({ value = undefined })\n    return 0 }\n",
+        "main proc() i32 { value := { field = undefined }\n    value.field = i16(42)\n    return 0 }\n",
+        "Item :: struct { value i16 }\nmain proc() i32 { value Item := { value = 0 }\n    value = { value = undefined }\n    return 0 }\n",
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "declaration_restriction", source,
+            support.Expected{ stdout = "", diagnostic = "undefined requires a concrete mutable local declaration" })
+    }
+}
+
+undefined_initializers_do_not_authorize_nested_expressions test {
+    context := try support.init("undefined_initializers_do_not_authorize_nested_expressions")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        "Item :: struct { value i16 }\nmain proc() i32 { value := Item{ value = undefined + 1 }\n    _ = value\n    return 0 }\n",
+        "Item :: struct { value i16 }\nmain proc() i32 { value := Item{ value = if (true) undefined else 42 }\n    _ = value\n    return 0 }\n",
+        "Item :: struct { value i16 }\nidentity proc(value Item) Item { return value }\nmain proc() i32 { value Item := identity({ value = undefined })\n    _ = value\n    return 0 }\n",
+        "Item :: struct { value i16 }\nmain proc() i32 { value Item := if (true) { value = undefined } else { value = 42 }\n    _ = value\n    return 0 }\n",
+        "Item :: struct { value i16 }\nmain proc() i32 { value := Item{ value = { yield undefined } }\n    _ = value\n    return 0 }\n",
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "nested_expression_restriction", source,
+            support.Expected{ stdout = "", diagnostic = "undefined requires a concrete mutable local declaration" })
+    }
+}
+
+undefined_initializers_resolve_outer_but_not_unknown_inner_array_counts test {
+    context := try support.init("undefined_initializers_resolve_outer_but_not_unknown_inner_array_counts")
+    defer support.deinit(&context)
+    try support.check_text(&context, "inferred_outer_array_count",
+        `fill proc() i16 {
+        `    values [_]mut [2]mut i16 := [undefined]
+        `    values[0] = [19, 23]
+        `    return values[0][0] + values[0][1] + i16(values.len)
+        `}
+        `main proc() i32 {
+        `    if (fill() != 43 or $(fill()) != 43) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "", diagnostic = null })
+    try support.check_text(&context, "unknown_inner_array_count",
+        `main proc() i32 {
+        `    values [2]mut [_]mut i16 := [undefined, undefined]
+        `    values[0] = [19, 23]
+        `    values[1] = [7, 11]
+        `    return 0
+        `}
+        , support.Expected{ stdout = "", diagnostic = "undefined requires a concrete mutable local declaration" })
+}
+
+undefined_initializers_fill_metadata_type_and_array_fields test {
+    context := try support.init("undefined_initializers_fill_metadata_type_and_array_fields")
+    defer support.deinit(&context)
+    try support.check_text(&context, "metadata_type_and_array_fields",
+        `Info :: struct { child type, values [2]mut i16, product usize = 1 }
+        `Selected proc() type {
+        `    info := Info{ child = undefined, values = [undefined, i16(2)] }
+        `    info.child = i16
+        `    info.values[0] = 19
+        `    other := Info{ child = i16, values = undefined }
+        `    other.values[0] = 7
+        `    other.values[1] = 11
+        `    if (info.product != 1 or info.values[0] + info.values[1] != 21) return bool
+        `    if (other.product != 1 or other.values[0] + other.values[1] != 18) return bool
+        `    return info.child
+        `}
+        `evaluate proc() Selected() { return 42 }
+        `main proc() i32 {
+        `    if (evaluate() != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "", diagnostic = null })
+}

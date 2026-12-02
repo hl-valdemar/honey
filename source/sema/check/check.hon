@@ -1111,6 +1111,8 @@ collect_declaration proc(state @mut State, id ast.NodeId) void ! (mem.AllocError
         try depend(state, declaration.initializer, id)
         return
     }
+    if (state.cells[usize(id)].local and declaration.mutability == .variable)
+        allow_undefined_initializer(state, declaration.initializer)
     try collect_expression(state, declaration.initializer)
     if (
         type_syntax(ast.expr_kind(state.tree, declaration.initializer))
@@ -1121,6 +1123,25 @@ collect_declaration proc(state @mut State, id ast.NodeId) void ! (mem.AllocError
         state.cells[usize(id)].type = state.cells[usize(declaration.initializer)].type
     }
     try depend(state, declaration.initializer, id)
+}
+
+# only owned aggregate literals inherit a mutable local's initialization context.
+@hide:file
+allow_undefined_initializer proc(state @mut State, id ast.NodeId) void {
+    match ast.expr_kind(state.tree, id) {
+        .literal_undefined: state.cells[usize(id)].literal = id
+        .record_literal: {
+            for (0..ast.record_field_count(state.tree, id)) |i| {
+                value :: ast.field(state.tree, ast.record_field(state.tree, id, i)).value?
+                allow_undefined_initializer(state, value)
+            }
+        }
+        .array_literal: {
+            for (0..ast.array_element_count(state.tree, id)) |i|
+                allow_undefined_initializer(state, ast.array_element(state.tree, id, i))
+        }
+        else: {}
+    }
 }
 
 @hide:file
@@ -1489,7 +1510,10 @@ collect_expression proc(state @mut State, id ast.NodeId) void ! (mem.AllocError 
         .literal_string: state.cells[usize(id)].type = Type{ kind = .string }
         .literal_null: state.cells[usize(id)].type = Type{ kind = .null }
         .literal_void: state.cells[usize(id)].type = Type{ kind = .void }
-        .literal_undefined: try fail(state, id, .invalid_undefined, ast.node_span(tree, id))
+        .literal_undefined: {
+            if (state.cells[usize(id)].literal != id)
+                try fail(state, id, .invalid_undefined, ast.node_span(tree, id))
+        }
         .builtin_call: try collect_builtin(state, id)
         .slice: {
             view :: ast.slice_expr(tree, id)
@@ -1889,6 +1913,13 @@ demand proc(state @mut State, id ast.NodeId, expected Type, code diagnostics.Cod
     if (state.types[usize(id)].kind == .invalid) return
     index :: root(state, usize(id))
     literal_node :: state.cells[index].literal
+    if (state.cells[usize(id)].role == .expression and ast.expr_kind(state.tree, id) == .literal_undefined) {
+        if (expected.kind == .none) return
+        if (expected.kind == .type_value or has_inferred_count(state, expected))
+            try fail(state, id, .invalid_undefined, ast.node_span(state.tree, id))
+        else seed(state, id, expected)
+        return
+    }
     if (state.cells[usize(id)].role == .expression and ast.expr_kind(state.tree, id) == .builtin_call) {
         name :: builtin_name(state, id)
         if (mem.eql(name, "ptrcast") or mem.eql(name, "constcast")) {
@@ -2430,6 +2461,11 @@ validate proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnost
         }
         .expression: {
             match ast.expr_kind(tree, id) {
+                .literal_undefined: {
+                    type :: state.types[usize(id)]
+                    if (type.kind == .none or type.kind == .type_value or has_inferred_count(state, type))
+                        try fail(state, id, .invalid_undefined, ast.node_span(tree, id))
+                }
                 .typed_constant: {
                     value :: ast.typed_constant(tree, id)
                     try compatible(state, value.value, state.cells[usize(id)].type)

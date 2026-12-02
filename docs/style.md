@@ -14,6 +14,7 @@ these guidelines apply to Honey programs, the compiler, and the standard library
 - infer types when the initializer makes the intended type clear. write an explicit type when it determines representation, mutability, or a public contract.
 - request mutable pointers and slices only when the operation needs to modify their contents.
 - give aggregates meaningful defaults. use `undefined` only when every value that can be read is assigned first.
+- `undefined` may initialize an explicitly typed mutable local or a context-typed field or element in its nested record/array literal initializer. it skips defaults only for the storage explicitly marked `undefined`; omitted fields retain their defaults.
 
 ## layout and control flow
 
