@@ -15,6 +15,7 @@
     - preserve original C linker symbols and shared type identity; reject naming collisions before writing output. resolved prefixes are recorded in regeneration recipes.
 - [ ] Improve how developers interact with Honey’s interpreter and native compiler, emphasizing clarity, predictable behavior, and actionable diagnostics.
 - [ ] add a `mod!()` intrinsic for mathematical modulo, distinct from `rem!()` for negative operands.
+- [ ] diagnose unknown builtins by name: `divfloor!(cursor, num_rows)` with `usize` operands currently reports “operator requires compatible operand types” instead of an unknown-builtin error (`source/sema/check/check.hon`, `infer_builtin`).
 
 ## direct C interop and standalone projects
 

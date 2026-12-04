@@ -1324,6 +1324,18 @@ parse_record proc(
             and (next_n_is(state, 1, .double_colon) or next_n_is(state, 1, .colon_equal) or next_n_is(state, 1, .proc))
         ) return try invalid_record(state, start, false)
         field_start :: state.next_token
+        last_name := field_start
+        if (declaration) {
+            while (
+                state.tokens[last_name].kind == .ident
+                and state.tokens[last_name + 1].kind == .comma
+                and state.tokens[last_name + 2].kind == .ident
+            ) {
+                last_name += 2
+            }
+            if (!starts_type(state.tokens[last_name + 1].kind)) last_name = field_start
+        }
+        state.next_token = last_name
         field :: parse_record_field(state, declaration) catch |err| {
             match err {
                 .unexpected_token: {}
@@ -1335,6 +1347,18 @@ parse_record proc(
             recovered_type ?ast.NodeId :: if (declaration) invalid else null
             recovered_value ?ast.NodeId :: if (declaration) null else invalid
             yield try ast.add_field(state.builder, span, null, recovered_type, recovered_value)
+        }
+        if (last_name != field_start) {
+            tree :: ast.view(state.builder, field)
+            shared :: ast.field(&tree, field)
+            for (field_start..last_name) |index| {
+                token :: state.tokens[index]
+                if (token.kind != .ident) continue
+                name :: try ast.add_identifier(state.builder, token.span, token.data.str_id)
+                try arraylist.append(&fields, try ast.add_field(state.builder, ast.Span{
+                    start = token.span.start, end = shared.span.end, source = token.span.source,
+                }, name, shared.type, shared.value))
+            }
         }
         try arraylist.append(&fields, field)
         if next_is(state, .close_curly) break

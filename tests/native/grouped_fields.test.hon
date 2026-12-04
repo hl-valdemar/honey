@@ -1,0 +1,109 @@
+import "@tests/support"
+
+grouped_fields_preserve_order_types_and_overrides test {
+    context := try support.init("grouped_fields_preserve_order_types_and_overrides")
+    defer support.deinit(&context)
+    try support.check_text(&context, "order_types_and_overrides",
+        `Dimensions :: struct {
+        `    marker u8
+        `    rows, cols usize
+        `    x, y, z i16 = 7
+        `    tail bool = true
+        `}
+        `Packed :: c_struct { left, right i32, tail u8 }
+        `Item :: struct { value i16 }
+        `Tuple :: alias struct { Item, bool }
+        `Zeros :: struct { rows, cols usize = 0 }
+        `main proc() i32 {
+        `    named :: Dimensions{ marker = 3, cols = 5, rows = 2, y = 11 }
+        `    if (named.marker != 3 or named.rows != 2 or named.cols != 5) return 1
+        `    if (named.x != 7 or named.y != 11 or named.z != 7 or !named.tail) return 2
+        `    zero :: Zeros{}
+        `    if (zero.rows != 0 or zero.cols != 0) return 7
+        `    positional :: Dimensions{ 1, 13, 17, 19, 23, 29, false }
+        `    if (positional.rows != 13 or positional.cols != 17) return 3
+        `    if (positional.x != 19 or positional.y != 23 or positional.z != 29 or positional.tail) return 4
+        `    packed :: Packed{ 31, 37, 41 }
+        `    if (packed.left != 31 or packed.right != 37 or packed.tail != 41) return 5
+        `    tuple :: Tuple{ { value = 43 }, true }
+        `    if (tuple.0.value != 43 or !tuple.1) return 6
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+grouped_fields_evaluate_each_omitted_default_independently test {
+    context := try support.init("grouped_fields_evaluate_each_omitted_default_independently")
+    defer support.deinit(&context)
+    try support.check_text(&context, "independent_defaults",
+        `next proc(counter @mut i32) i32 { counter^ += 1
+        `    return counter^ }
+        `evaluate proc() i32 {
+        `    counter i32 := 0
+        `    Pair :: struct { left, right i32 = { value :: next(&counter)
+        `        yield value } }
+        `    first :: Pair{}
+        `    if (first.left != 1 or first.right != 2 or counter != 2) return 1
+        `    second :: Pair{ right = 99 }
+        `    if (second.left != 3 or second.right != 99 or counter != 3) return 2
+        `    third :: Pair{ left = 98 }
+        `    if (third.left != 98 or third.right != 4 or counter != 4) return 3
+        `    explicit :: Pair{ left = 97, right = 96 }
+        `    if (explicit.left != 97 or explicit.right != 96 or counter != 4) return 4
+        `    return 0
+        `}
+        `main proc() i32 {
+        `    runtime :: evaluate()
+        `    if (runtime != 0) return runtime
+        `    return $(evaluate())
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+grouped_fields_support_generics_comptime_and_mutable_defaults test {
+    context := try support.init("grouped_fields_support_generics_comptime_and_mutable_defaults")
+    defer support.deinit(&context)
+    try support.check_text(&context, "generic_and_mutable_defaults",
+        `Pair proc($T type) type { return struct { first, second T } }
+        `Cell :: struct { values [2]mut i16 = [3, 5] }
+        `Packet :: struct { left, right Cell = {} }
+        `evaluate proc() i16 {
+        `    pair :: Pair(i16){ first = 7, second = 11 }
+        `    packet := Packet{}
+        `    packet.left.values[0] = 13
+        `    if (packet.right.values[0] != 3 or packet.right.values[1] != 5) return -1
+        `    return pair.first + pair.second + packet.left.values[0] + packet.right.values[0]
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 34 or $(evaluate()) != 34) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+grouped_fields_reject_duplicate_names test {
+    context := try support.init("grouped_fields_reject_duplicate_names")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        "Bad :: struct { rows, rows usize }\nmain proc() i32 { _ = Bad{ 1, 2 }\n    return 0 }\n",
+        "Bad :: struct { rows usize, cols, rows usize }\nmain proc() i32 { _ = Bad{ 1, 2, 3 }\n    return 0 }\n",
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "duplicate_name", source,
+            support.Expected{ stdout = "", diagnostic = "record field is specified more than once" })
+    }
+}
+
+grouped_fields_reject_malformed_declarations test {
+    context := try support.init("grouped_fields_reject_malformed_declarations")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        "Bad :: struct { rows,, cols usize }\nmain proc() i32 { return 0 }\n",
+        "Bad :: struct { rows, cols [] }\nmain proc() i32 { return 0 }\n",
+        "Bad :: struct { rows, cols usize = }\nmain proc() i32 { return 0 }\n",
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "malformed_declaration", source,
+            support.Expected{ stdout = "", diagnostic = "unexpected token" })
+    }
+}
