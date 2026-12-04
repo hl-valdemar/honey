@@ -14,6 +14,7 @@
     - `build.TranslateCConfig{ name = "ns", omit_prefix = &["ns_", "NS_"] }` removes the first matching exact leading prefix in list order from package-level declarations and type references, not fields or parameters.
     - preserve original C linker symbols and shared type identity; reject naming collisions before writing output. resolved prefixes are recorded in regeneration recipes.
 - [ ] Improve how developers interact with Honey’s interpreter and native compiler, emphasizing clarity, predictable behavior, and actionable diagnostics.
+- [ ] add a `mod!()` intrinsic for mathematical modulo, distinct from `rem!()` for negative operands.
 
 ## direct C interop and standalone projects
 

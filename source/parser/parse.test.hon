@@ -8,6 +8,52 @@ import "@source/lexer"
 import "@source/ast"
 import "@source/ast/renderer"
 
+distinguishes_chained_index_statements_from_array_declarations test {
+    source ::
+        `run proc() void {
+        `    rows[r][c] = value
+        `    rows[r][c] += value
+        `    cube[r][c][d] = value
+        `    rows[r][c]
+        `    matrix [height][width]u8 := undefined
+        `    slices []mut []mut u8 := undefined
+        `    match flag {
+        `        true: rows[r][c] = value
+        `        else: rows[r][c] += value
+        `    }
+        `    values :: [child[0] * count, child[1]]
+        `}
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    diagnostic_store := diagnostics.init(mem.c_allocator)
+    defer diagnostics.deinit(&diagnostic_store)
+    scan_state := lexer.init(mem.c_allocator)
+    defer lexer.deinit(&scan_state)
+    try lexer.scan(&scan_state, source, &strings, &diagnostic_store)
+    tree := try parse(mem.c_allocator, scan_state.tokens.items, source, &diagnostic_store)
+    defer ast.deinit(&tree)
+    try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+    body :: ast.function_decl(&tree, ast.package_decl(&tree, 0)).body
+    for (usize(0)..3) |index| {
+        try testing.expect_equal(ast.StmtKind.assignment_stmt, ast.stmt_kind(&tree, ast.block_statement(&tree, body, index)))
+        target :: ast.assignment_stmt(&tree, ast.block_statement(&tree, body, index)).target
+        try testing.expect_equal(ast.ExprKind.index, ast.expr_kind(&tree, target))
+        try testing.expect_equal(ast.ExprKind.index, ast.expr_kind(&tree, ast.index_expr(&tree, target).base))
+    }
+    try testing.expect_equal(ast.StmtKind.expression, ast.stmt_kind(&tree, ast.block_statement(&tree, body, 3)))
+    for (usize(4)..6) |index| {
+        try testing.expect_equal(ast.StmtKind.declaration, ast.stmt_kind(&tree, ast.block_statement(&tree, body, index)))
+    }
+    branch :: ast.statement_expr(&tree, ast.block_statement(&tree, body, 6))
+    assignment_arm :: ast.match_arm_view(&tree, ast.match_arm(&tree, branch, 0)).body
+    compound_arm :: ast.match_arm_view(&tree, ast.match_arm(&tree, branch, 1)).body
+    try testing.expect_equal(ast.StmtKind.assignment_stmt, ast.stmt_kind(&tree, ast.block_statement(&tree, assignment_arm, 0)))
+    try testing.expect_equal(ast.StmtKind.assignment_stmt, ast.stmt_kind(&tree, ast.block_statement(&tree, compound_arm, 0)))
+    values :: ast.statement_decl(&tree, ast.block_statement(&tree, body, 7)).initializer
+    try testing.expect_equal(ast.ExprKind.array_literal, ast.expr_kind(&tree, values))
+    try testing.expect_equal(ast.ExprKind.binary, ast.expr_kind(&tree, ast.array_element(&tree, values, 0)))
+}
+
 parses_production_prefixed_flags_and_leading_dot_conditional_values test {
     source ::
         `@hide:file file_local_flag u8 :: 0b00000001
@@ -1742,13 +1788,13 @@ parses_postfix_indices_and_general_assignment_targets test {
     try testing.expect_equal(ast.ExprKind.literal_int, ast.expr_kind(&tree, invalid_target.target))
 }
 
-mirrors_array_type_and_leading_declaration_ambiguities test {
+distinguishes_array_types_from_chained_index_assignments test {
     strings := strpool.init(mem.c_allocator)
     defer strpool.deinit(&strings)
     diagnostic_store := diagnostics.init(mem.c_allocator)
     defer diagnostics.deinit(&diagnostic_store)
     source ::
-        `ambiguous :: [1, 2][0]
+        `indexed :: [1, 2][0]
         `shape :: [1]mut [2]i64
         `main proc() void {
         `    matrix[1][0] = 9
@@ -1760,15 +1806,17 @@ mirrors_array_type_and_leading_declaration_ambiguities test {
     try lexer.scan(&scan_state, source, &strings, &diagnostic_store)
     tree := try parse(mem.c_allocator, scan_state.tokens.items, source, &diagnostic_store)
     defer ast.deinit(&tree)
-    try testing.expect_equal(2, diagnostics.count(&diagnostic_store))
+    try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
     try testing.expect_equal(3, ast.package_decl_count(&tree))
-    try testing.expect_equal(ast.DeclKind.invalid, ast.decl_kind(&tree, ast.package_decl(&tree, 0)))
+    indexed :: ast.statement_decl(&tree, ast.package_decl(&tree, 0)).initializer
+    try testing.expect_equal(ast.ExprKind.index, ast.expr_kind(&tree, indexed))
+    try testing.expect_equal(ast.ExprKind.array_literal, ast.expr_kind(&tree, ast.index_expr(&tree, indexed).base))
     shape :: ast.statement_decl(&tree, ast.package_decl(&tree, 1)).initializer
     try testing.expect_equal(ast.ExprKind.array_type, ast.expr_kind(&tree, shape))
     try testing.expect_equal(ast.ExprKind.array_type, ast.expr_kind(&tree, ast.array_type(&tree, shape).element))
     body :: ast.function_decl(&tree, ast.package_decl(&tree, 2)).body
     try testing.expect_equal(3, ast.block_statement_count(&tree, body))
-    try testing.expect_equal(ast.StmtKind.invalid, ast.stmt_kind(&tree, ast.block_statement(&tree, body, 0)))
+    try testing.expect_equal(ast.StmtKind.assignment_stmt, ast.stmt_kind(&tree, ast.block_statement(&tree, body, 0)))
     try testing.expect_equal(ast.StmtKind.assignment_stmt, ast.stmt_kind(&tree, ast.block_statement(&tree, body, 1)))
     result :: ast.statement_decl(&tree, ast.block_statement(&tree, body, 2)).initializer
     try testing.expect_equal(ast.ExprKind.index, ast.expr_kind(&tree, result))
