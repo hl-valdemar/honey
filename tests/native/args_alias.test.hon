@@ -1,0 +1,48 @@
+import "@tests/support"
+
+native_startup_accepts_argument_slice_alias test {
+    context := try support.init("argument slice alias")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "project")
+    _ = try support.put(&context, project, "build.hon", "# isolated alias fixture\n")
+    try support.copy_tree(&context,
+        try support.path(&context, context.root, "std"),
+        try support.path(&context, project, "std"), true)
+    try support.symlink(&context,
+        try support.path(&context, context.root, "ffi"),
+        try support.path(&context, project, "ffi"))
+    _ = try support.put(&context, project, "std/process/process.hon",
+        `import "@std/io"
+        `Init :: struct { io io.Io, args Args }
+        `Args :: alias [][;0]u8
+        `
+    )
+    source :: try support.put(&context, project, "main.hon",
+        `import "@std/process"
+        `import "@std/io"
+        `Failure :: enum { failed }
+        `main proc(init process.Init) i32 ! (io.WriteError | Failure) {
+        `    if (init.args.len != 4) return 80
+        `    if (init.args[0].len == 0) return 81
+        `    if (init.args[1][0] == '!') return .failed
+        `    for (init.args[1..]) |argument| {
+        `        if (argument.ptr[argument.len] != 0) return 82
+        `        try io.write_all(io.stdout(init.io), argument)
+        `        try io.write_all(io.stdout(init.io), "\n")
+        `    }
+        `    return 23
+        `}
+        `
+    )
+    for ["--debug", "--release"] |mode| {
+        built :: try support.run(&context, [context.compiler, "build", source, "-o", context.executable, mode], {})
+        try support.expect_result(&context, built, 0, "", "")
+        native :: try support.run(&context, [context.executable, "a b", "", "héllø 世界"], {})
+        try support.expect_result(&context, native, 23, "a b\n\nhéllø 世界\n", "")
+        absent :: try support.run(&context, [context.executable], {})
+        try support.expect_result(&context, absent, 80, "", "")
+        failed :: try support.run(&context, [context.executable, "!fail", "", ""], {})
+        try support.expect_result(&context, failed, 1, "", "")
+        try support.remove(&context, context.executable)
+    }
+}
