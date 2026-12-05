@@ -13,9 +13,11 @@
 - [x] define project-local `translate-c` declaration naming through optional `translate_c` rules in `build.hon`.
     - `build.TranslateCConfig{ name = "ns", omit_prefix = &["ns_", "NS_"] }` removes the first matching exact leading prefix in list order from package-level declarations and type references, not fields or parameters.
     - preserve original C linker symbols and shared type identity; reject naming collisions before writing output. resolved prefixes are recorded in regeneration recipes.
-- [ ] Improve how developers interact with Honey’s interpreter and native compiler, emphasizing clarity, predictable behavior, and actionable diagnostics.
-- [ ] add a `mod!()` intrinsic for mathematical modulo, distinct from `rem!()` for negative operands.
+- [ ] support `yield [value]` with the same result typing/inference as `return [value]`: bare `yield` produces `void`; reject missing/incompatible results in nonvoid contexts and nonvoid fallthrough. target the nearest value block, match arm or catch handler across ordinary statement blocks and loops; keep `break` loop-only and loops non-value-producing.
+    - [ ] add `name: construct` labels; depends on `yield [value]` above. `yield :name [value]` targets an enclosing value-producing construct; `break :name` and `continue :name` target enclosing loops. reject unknown/non-enclosing labels and wrong target kinds. check yielded values against the named target's result type; copy before unwinding exited scopes' cleanup, without requiring results from bypassed inner blocks.
 - [ ] diagnose unknown builtins by name: `divfloor!(cursor, num_rows)` with `usize` operands currently reports “operator requires compatible operand types” instead of an unknown-builtin error (`source/sema/check/check.hon`, `infer_builtin`).
+- [ ] add a `mod!()` intrinsic for mathematical modulo, distinct from `rem!()` for negative operands.
+- [ ] Improve how developers interact with Honey’s interpreter and native compiler, emphasizing clarity, predictable behavior, and actionable diagnostics.
 
 ## direct C interop and standalone projects
 
