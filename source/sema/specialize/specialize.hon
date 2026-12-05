@@ -5680,12 +5680,8 @@ execute_type_value_block proc(
     if (flow != .next) execution.pending_flow = flow
     else {
         inferred :: if (annotation == no_node) try value_block_type(state, block, 0) else annotation
-        result :: binding(state, inferred)
-        if (result.kind == .builtin and result.data.builtin == .void) {
-            value :: try ast.add_literal(state.builder, .void, ast.node_span(&state.tree, block))
-            try refresh(state)
-            return value
-        }
+        result :: try type_void_completion(state, inferred, block)
+        if (result != no_node) return result
         state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
             .missing_yield, ast.node_span(&state.tree, block))
         execution.pending_flow = .invalid
@@ -8404,14 +8400,24 @@ execute_type_statement_body proc(state @mut State, execution @mut TypeExecution,
                     .cleanup_control_flow, ast.node_span(&state.tree, statement))
                 return .invalid
             }
-            value :: ast.yield_stmt(&state.tree, statement).value?
-            expression :: try type_snapshot_expected(state, execution, value, execution.yield_type)
-            if (expression == no_node) return .invalid
-            annotation := execution.yield_type
-            if (annotation == no_node) annotation = try expression_type(state, expression, 0)
-            execution.yielded = try type_execution_value(state, expression, annotation)
-            if (execution.yielded == no_node
-                or !try type_array_initialized(state, execution.yielded, value)) return .invalid
+            if (ast.yield_stmt(&state.tree, statement).value) |value| {
+                expression :: try type_snapshot_expected(state, execution, value, execution.yield_type)
+                if (expression == no_node) return .invalid
+                annotation := execution.yield_type
+                if (annotation == no_node) annotation = try expression_type(state, expression, 0)
+                execution.yielded = try type_execution_value(state, expression, annotation)
+                if (execution.yielded == no_node
+                    or !try type_array_initialized(state, execution.yielded, value)) return .invalid
+            } else {
+                annotation := execution.yield_type
+                if (annotation == no_node) annotation = try builtin(state, statement, .void)
+                execution.yielded = try type_void_completion(state, annotation, statement)
+                if (execution.yielded == no_node) {
+                    state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
+                        .yield_type_mismatch, ast.node_span(&state.tree, statement))
+                    return .invalid
+                }
+            }
             return .yielded
         }
         .return_stmt: {
@@ -9432,8 +9438,12 @@ value_block_yield proc(state @mut State, id ast.NodeId, depth usize) ast.NodeId 
     if (class != .block and class != .statement) return no_node
     if (class == .statement) {
         kind :: ast.stmt_kind(&state.tree, id)
-        if (kind == .yield_stmt)
-            return ast.yield_stmt(&state.tree, id).value?
+        if (kind == .yield_stmt) {
+            if (ast.yield_stmt(&state.tree, id).value) |value| return value
+            value :: try ast.add_literal(state.builder, .void, ast.node_span(&state.tree, id))
+            try refresh(state)
+            return value
+        }
         if (kind != .block_stmt and kind != .if_stmt and kind != .while_stmt and kind != .for_stmt)
             return no_node
     }

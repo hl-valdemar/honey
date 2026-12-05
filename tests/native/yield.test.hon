@@ -1,0 +1,249 @@
+import "@tests/support"
+
+yield_bare_targets_and_terminators test {
+    context := try support.init("yield_bare_targets_and_terminators")
+    defer support.deinit(&context)
+    try support.check_text(&context, "bare_targets_and_terminators",
+        `Error :: enum { failed }
+        `fail proc() void ! Error { return .failed }
+        `choose proc(flag bool, trace @mut i16) void {
+        `    return {
+        `        trace^ += 1
+        `        if (flag) yield else yield
+        `        trace^ = -100
+        `    }
+        `}
+        `arm proc(flag bool, trace @mut i16) void {
+        `    return match flag {
+        `        true: yield,
+        `        false: { trace^ += 2
+        `            yield },
+        `    }
+        `}
+        `evaluate proc() i16 {
+        `    trace i16 := 0
+        `    choose(true, &trace)
+        `    choose(false, &trace)
+        `    arm(true, &trace)
+        `    arm(false, &trace)
+        `    fail() catch { trace += 4
+        `        yield
+        `        trace = -100 }
+        `    ({ yield })
+        `    return trace
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 8 or $(evaluate()) != 8) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+yield_bare_generic_and_fallible_results_match_return test {
+    context := try support.init("yield_bare_generic_and_fallible_results_match_return")
+    defer support.deinit(&context)
+    try support.check_text(&context, "generic_and_fallible_results",
+        `Error :: enum { failed }
+        `nothing proc() void { return { yield } }
+        `generic proc($T type, value T) T { return { yield value } }
+        `fallthrough proc(flag bool) void ! Error {
+        `    return { if (flag) yield }
+        `}
+        `selected proc($empty bool) void {
+        `    return { if (empty) yield
+        `        yield compile_error!("unselected") }
+        `}
+        `returned proc(flag bool) void ! Error {
+        `    if (flag) return
+        `    return .failed
+        `}
+        `yielded proc(flag bool) void ! Error {
+        `    return { if (flag) yield
+        `        yield .failed }
+        `}
+        `evaluate proc() i16 {
+        `    nothing()
+        `    fallthrough(true) catch { unreachable }
+        `    fallthrough(false) catch { unreachable }
+        `    selected(true)
+        `    trace i16 := 0
+        `    returned(true) catch { trace += 100
+        `        yield }
+        `    yielded(true) catch { trace += 1000
+        `        yield }
+        `    returned(false) catch { trace += 1
+        `        yield }
+        `    yielded(false) catch { trace += 2
+        `        yield }
+        `    return generic(i16, trace)
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 3 or $(evaluate()) != 3) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+yield_bare_crosses_statement_blocks_and_loops_with_cleanup test {
+    context := try support.init("yield_bare_crosses_statement_blocks_and_loops_with_cleanup")
+    defer support.deinit(&context)
+    try support.check_text(&context, "bare_loop_cleanup",
+        `Error :: enum { failed }
+        `fail proc() void ! Error { return .failed }
+        `evaluate proc() i16 {
+        `    trace i16 := 0
+        `    ({
+        `        defer trace = trace * 10 + 1
+        `        while true {
+        `            defer trace = trace * 10 + 2
+        `            { defer trace = trace * 10 + 3
+        `                yield }
+        `        }
+        `        trace = -100
+        `    })
+        `    if (trace != 321) return -1
+        `    trace = 0
+        `    match true {
+        `        true: {
+        `            defer trace = trace * 10 + 4
+        `            for (0..2) |_| {
+        `                defer trace = trace * 10 + 5
+        `                { yield }
+        `            }
+        `            trace = -100
+        `        },
+        `        false: yield,
+        `    }
+        `    if (trace != 54) return -2
+        `    trace = 0
+        `    fail() catch {
+        `        defer trace = trace * 10 + 6
+        `        while true {
+        `            defer trace = trace * 10 + 7
+        `            for (0..2) |_| {
+        `                defer trace = trace * 10 + 8
+        `                { yield }
+        `            }
+        `        }
+        `        trace = -100
+        `    }
+        `    return trace
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 876 or $(evaluate()) != 876) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+yield_bare_rejects_nonvoid_contexts test {
+    context := try support.init("yield_bare_rejects_nonvoid_contexts")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        `main proc() i32 { return { yield } }
+        ,
+        `main proc() i32 { return match true { true: yield, false: 0 } }
+        ,
+        `Error :: enum { failed }
+        `fail proc() i32 ! Error { return .failed }
+        `main proc() i32 { return fail() catch { yield } }
+        ,
+        `Error :: enum { failed }
+        `compute proc() i32 ! Error { return { yield } }
+        `main proc() i32 { return compute() catch 0 }
+        ,
+        `main proc() i32 { value ?i32 :: { yield }
+        `    return value orelse 0 }
+        ,
+        `generic proc($T type) T { return { yield } }
+        `main proc() i32 { return generic(i32) }
+        ,
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "missing_nonvoid_result", source,
+            support.Expected{ stdout = "", diagnostic = "yield does not match the value block result type" })
+    }
+}
+
+yield_rejects_inferred_void_value_mixtures test {
+    context := try support.init("yield_rejects_inferred_void_value_mixtures")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        `choose proc(flag bool) void { _ = { if (flag) yield
+        `    yield i16(7) } }
+        `main proc() i32 { choose(true)
+        `    return 0 }
+        ,
+        `choose proc(flag bool) void { _ = { if (flag) yield i16(7)
+        `    yield } }
+        `main proc() i32 { choose(false)
+        `    return 0 }
+        ,
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "inferred_void_value_mixture", source,
+            support.Expected{ stdout = "", diagnostic = "yield does not match the value block result type" })
+    }
+}
+
+yield_does_not_make_break_a_value_transfer test {
+    context := try support.init("yield_does_not_make_break_a_value_transfer")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        `main proc() i32 { return { break
+        `    yield 0 } }
+        ,
+        `main proc() i32 { return match true {
+        `    true: { break
+        `        yield 0 }, false: 0 } }
+        ,
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "break_without_loop", source,
+            support.Expected{ stdout = "", diagnostic = "break requires an enclosing loop" })
+    }
+    try support.check_text(&context, "loop_does_not_supply_result",
+        `choose proc(flag bool) i32 {
+        `    return { while (flag) { break }
+        `        if (flag) yield 42 }
+        `}
+        `main proc() i32 { return choose(false) }
+        , support.Expected{ stdout = "", diagnostic = "nonvoid value block can finish without yielding a value" })
+}
+
+yield_void_context_rejects_values test {
+    context := try support.init("yield_void_context_rejects_values")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        `nothing proc() void { return { yield i16(7) } }
+        `main proc() i32 { nothing()
+        `    return 0 }
+        ,
+        `Error :: enum { failed }
+        `nothing proc() void ! Error { return { yield i16(7) } }
+        `main proc() i32 { nothing() catch {}
+        `    return 0 }
+        ,
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "valued_void_result", source,
+            support.Expected{ stdout = "", diagnostic = "yield does not match the value block result type" })
+    }
+}
+
+yield_loops_are_not_value_targets test {
+    context := try support.init("yield_loops_are_not_value_targets")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        `main proc() i32 { while true { yield }
+        `    return 0 }
+        ,
+        `main proc() i32 { for (0..1) |_| { yield }
+        `    return 0 }
+        ,
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "loop_without_value_target", source,
+            support.Expected{ stdout = "", diagnostic = "yield requires an enclosing value block" })
+    }
+}

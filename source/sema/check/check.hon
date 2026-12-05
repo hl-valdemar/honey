@@ -695,6 +695,7 @@ check_elaborated proc(
         if (!explicit and cells[i].role != .value_body) continue
         result :: types[i]
         if (result.kind == .none or result.kind == .void or result.kind == .invalid) continue
+        if (result.kind == .fallible and state.arrays.items[usize(result.array_type)].element.kind == .void) continue
         body :: if (explicit) ast.block_expr(tree, id) else id
         if (!block_falls_through(&state, body)) continue
         diagnostic :: try diagnostics.add(diagnostic_store, .missing_yield, ast.node_span(tree, body))
@@ -2434,7 +2435,10 @@ validate proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnost
             if (actual.kind != .invalid and !assignable_value(state, value, actual, expected)) {
                 try fail(state, value, .yield_type_mismatch, ast.node_span(tree, value))
             }
-        }
+        } else if (
+            expected.kind != .void
+            and !(expected.kind == .fallible and state.arrays.items[usize(expected.array_type)].element.kind == .void)
+        ) try fail(state, id, .yield_type_mismatch, ast.node_span(tree, id))
         return
     }
     match state.cells[usize(id)].role {
@@ -3578,12 +3582,13 @@ infer_value_block proc(state @mut State, owner ast.NodeId, defaults bool) Type !
         payload = state.arrays.items[usize(expected.array_type)].element
     payload_only := payload.kind != .none and yield_id != ast.NodeId(maxval!(u32))
     while (yield_id != ast.NodeId(maxval!(u32))) {
+        actual := Type{ kind = .void }
         if (ast.yield_stmt(state.tree, yield_id).value) |value| {
             if (expected.kind != .none and (contextual or defaults)) try demand(state, value, expected, .yield_type_mismatch)
-            actual :: try infer_shape(state, value, defaults)
-            if (payload_only and (actual.kind == .none or !assignable_type(state, actual, payload, true))) payload_only = false
-            if (expected.kind == .none and actual.kind != .none and actual.kind != .invalid) expected = actual
+            actual = try infer_shape(state, value, defaults)
         }
+        if (payload_only and (actual.kind == .none or !assignable_type(state, actual, payload, true))) payload_only = false
+        if (expected.kind == .none and actual.kind != .none and actual.kind != .invalid) expected = actual
         yield_id = state.cells[usize(yield_id)].next_yield
     }
     # wrapping belongs to the consuming use, not every alias of a payload-only block.

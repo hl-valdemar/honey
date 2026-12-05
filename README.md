@@ -50,6 +50,8 @@ Honey supports generics, compile-time type construction, records, tagged unions,
 
 struct fields can share a type and default expression: `rows, cols usize = 0` declares two independent fields in source order. each omitted field evaluates its default separately; an explicit initializer overrides only that field.
 
+`yield [value]` exits the nearest value block, match arm or catch handler, even from nested statement blocks and loops. its result follows `return` typing and inference. bare `yield` produces `void`; nonvoid results require a compatible value on every completing path. yielded values are copied before exited scopes run cleanup. `break` and `continue` remain loop-only, and loops do not produce values.
+
 compiler diagnostics show source excerpts and underline the affected span. passing read-only storage to a writable pointer labels the storage requirement; when an immutable binding causes it, a named note underlines that declaration and conditionally suggests `:=`. read-only pointer contents and unrelated type mismatches do not receive that suggestion. dynamic runtime traps retain compact location-based reporting.
 
 unaliased imports infer their namespace from the resolved package directory's final component, replacing hyphens with underscores: `import "@ffi/pine-window"` declares `pine_window`. paths keep their original spelling. other characters that cannot form an identifier require an explicit alias, such as `window :: import "@ffi/pine.window"`. inferred namespaces use the normal duplicate-name diagnostics; explicit aliases are unchanged.

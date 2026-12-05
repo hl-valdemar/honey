@@ -2455,7 +2455,7 @@ preserves_record_literals_alongside_value_blocks test {
     try testing.expect_equal(ast.ExprKind.block_expr, ast.expr_kind(&tree, block))
 }
 
-requires_yield_values_and_recovers_following_statements test {
+parses_bare_yields_and_recovers_following_statements test {
     strings := strpool.init(mem.c_allocator)
     defer strpool.deinit(&strings)
     diagnostic_store := diagnostics.init(mem.c_allocator)
@@ -2477,18 +2477,54 @@ requires_yield_values_and_recovers_following_statements test {
     try lexer.scan(&scan_state, source, &strings, &diagnostic_store)
     tree := try parse(mem.c_allocator, scan_state.tokens.items, source, &diagnostic_store)
     defer ast.deinit(&tree)
-    try testing.expect_equal(3, diagnostics.count(&diagnostic_store))
+    try testing.expect_equal(1, diagnostics.count(&diagnostic_store))
     try testing.expect_equal(2, ast.package_decl_count(&tree))
     function :: ast.function_decl(&tree, ast.package_decl(&tree, 0))
     value :: ast.statement_decl(&tree, ast.block_statement(&tree, function.body, 0)).initializer
     block :: ast.block_expr(&tree, value)
     try testing.expect_equal(5, ast.block_statement_count(&tree, block))
     missing :: ast.yield_stmt(&tree, ast.block_statement(&tree, block, 0))
-    try testing.expect_equal(ast.ExprKind.invalid, ast.expr_kind(&tree, missing.value?))
+    try testing.expect(missing.value == null)
+    try testing.expect_equal("yield", ast.source_text(&tree, missing.span))
     try testing.expect_equal(ast.StmtKind.declaration, ast.stmt_kind(&tree, ast.block_statement(&tree, block, 1)))
+    branch :: ast.if_stmt(&tree, ast.block_statement(&tree, block, 2))
+    try testing.expect(ast.yield_stmt(&tree, ast.block_statement(&tree, branch.then_block, 0)).value == null)
     try testing.expect_equal(ast.StmtKind.invalid, ast.stmt_kind(&tree, ast.block_statement(&tree, block, 3)))
     last :: ast.yield_stmt(&tree, ast.block_statement(&tree, block, 4))
     try testing.expect_equal("after", ast.source_text(&tree, ast.node_span(&tree, last.value?)))
+}
+
+parses_bare_yield_statement_terminators test {
+    sources [5][]u8 :: [
+        "run proc() void { yield\n}",
+        "run proc() void { yield}",
+        "run proc() void { yield",
+        "run proc() void { match true { true: yield, else: yield } }",
+        "run proc() void { if (true) yield else yield }",
+    ]
+    for (sources) |source, index| {
+        strings := strpool.init(mem.c_allocator)
+        defer strpool.deinit(&strings)
+        diagnostic_store := diagnostics.init(mem.c_allocator)
+        defer diagnostics.deinit(&diagnostic_store)
+        scan_state := lexer.init(mem.c_allocator)
+        defer lexer.deinit(&scan_state)
+        try lexer.scan(&scan_state, source, &strings, &diagnostic_store)
+        tree := try parse(mem.c_allocator, scan_state.tokens.items, source, &diagnostic_store)
+        defer ast.deinit(&tree)
+        if (index == 2) {
+            try testing.expect_equal(1, diagnostics.count(&diagnostic_store))
+            continue
+        }
+        rendered := renderer.init(mem.c_allocator)
+        defer renderer.deinit(&rendered)
+        try renderer.render(&rendered, &tree)
+        expected :: if (index < 2) "package\n  function run\n    yield\n"
+            else if (index == 3) "package\n  function run\n    expression match true { true: yield, else: yield }\n"
+            else "package\n  function run\n    if true\n      yield\n    else\n      yield\n"
+        try testing.expect(mem.eql(expected, rendered.bytes.items))
+        try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+    }
 }
 
 keeps_yielding_match_and_catch_bodies_as_raw_blocks test {

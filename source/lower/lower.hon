@@ -825,7 +825,12 @@ lower_value_body proc(state @mut State, block, owner ast.NodeId, type typecheck.
     try predeclare_locals(state, block)
     try lower_block(state, block, true)
     if (!state.terminated) {
-        # checking permits an implicit result only for void blocks.
+        if (type.kind == .fallible) {
+            value :: try wrap_fallible(state, ir.no_value, type, false, ast.node_span(state.tree, block))
+            _ = try emit(state, ir.Instruction{
+                op = .store_local, left = value, slot = slot, span = ast.node_span(state.tree, block),
+            })
+        }
         state.module.functions.items[state.function].blocks.items[usize(state.block)].terminator = ir.Terminator{
             kind = .jump, target = join, span = ast.node_span(state.tree, block),
         }
@@ -1276,8 +1281,11 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
         .yield_stmt: {
             statement :: ast.yield_stmt(tree, id)
             if (state.value_target) |target| {
-                value :: try lower_as(state, statement.value?, target.type)
+                value := ir.no_value
+                if (statement.value) |expression| value = try lower_as(state, expression, target.type)
                 if (state.terminated or trap_type(state, id)) return
+                if (statement.value == null and target.type.kind == .fallible)
+                    value = try wrap_fallible(state, value, target.type, false, statement.span)
                 if (lower_type(state, target.type) != .void) _ = try emit(state, ir.Instruction{
                     op = .store_local, left = value, slot = target.slot, span = statement.span,
                 })
