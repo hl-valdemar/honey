@@ -1,0 +1,235 @@
+import "@tests/support"
+
+@hide:file
+common_type_libraries proc(context @mut support.Context) void ! support.Error {
+    for (["std", "ffi"]) |package| {
+        try support.symlink(context,
+            try support.path(context, context.root, package),
+            try support.path(context, context.temporary, package))
+    }
+}
+
+common_slice_types_preserve_contents_and_specialization_identity test {
+    context := try support.init("common_slice_types")
+    defer support.deinit(&context)
+    try common_type_libraries(&context)
+    try support.check_text(&context, "slices",
+        `import "@std/mem"
+        `Box proc($T type) type { return struct { value T } }
+        `box proc($T type, left, right T) Box(T) { _ = right
+        `    return { value = left } }
+        `first proc($T type, left, right T) T { _ = right
+        `    return left }
+        `write proc($T type, left, right T) void { left[0] = right[0] }
+        `touch proc($T type, left, right T) void { _ = right
+        `    left[0]^ = 9 }
+        `main proc() i32 {
+        `    bytes [2]mut u8 := ['o', 'k']
+        `    other [2]mut u8 := ['n', 'o']
+        `    writable []mut u8 :: bytes[..]
+        `    readonly []u8 :: bytes[..]
+        `    if (!mem.eql(first(readonly, writable), "ok")) return 1
+        `    if (!mem.eql(first(writable, readonly), "ok")) return 2
+        `    if (!mem.eql(first("ok", writable), "ok")) return 3
+        `    if (!mem.eql(first(writable, "ok"), "ok")) return 4
+        `    a Box([]u8) :: box(readonly, writable)
+        `    b Box([]u8) :: box(writable, readonly)
+        `    c Box([]u8) :: box("ok", writable)
+        `    d Box([]u8) :: box(writable, "ok")
+        `    again Box([]u8) :: box(readonly, writable)
+        `    if (!mem.eql(a.value, b.value) or !mem.eql(c.value, d.value)) return 5
+        `    if (!mem.eql(again.value, "ok")) return 6
+        `    terminated [2;0]mut u8 := ['o', 'k']
+        `    sentinel_view [;0]mut u8 :: terminated[..;0]
+        `    if (!mem.eql(first(readonly, sentinel_view), "ok")) return 10
+        `    mutable Box([]mut u8) :: box(writable, other[..])
+        `    mutable.value[1] = '!'
+        `    if (bytes[1] != '!') return 7
+        `    write(writable, other[..])
+        `    if (bytes[0] != 'n' or bytes[1] != '!') return 8
+        `    write(other[..], writable)
+        `    if (other[0] != 'n' or other[1] != 'o') return 9
+        `    value u8 := 4
+        `    pointers [1]mut @mut u8 := [&value]
+        `    readonly_pointers []@mut u8 :: pointers[..]
+        `    writable_pointers []mut @mut u8 :: pointers[..]
+        `    touch(readonly_pointers, writable_pointers)
+        `    if (value != 9) return 11
+        `    value = 4
+        `    touch(writable_pointers, readonly_pointers)
+        `    if (value != 9) return 12
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+common_optional_slice_types_preserve_null_and_content_outcomes test {
+    context := try support.init("common_optional_slice_types")
+    defer support.deinit(&context)
+    try common_type_libraries(&context)
+    try support.check_text(&context, "optionals",
+        `import "@std/mem"
+        `first proc($T type, left, right T) T { _ = right
+        `    return left }
+        `identity proc($T type, value T) T { return value }
+        `equal proc($T type, left, right T) bool {
+        `    if (left == null or right == null) return left == null and right == null
+        `    return mem.eql(left?, right?)
+        `}
+        `main proc() i32 {
+        `    bytes [2]mut u8 := ['o', 'k']
+        `    readonly ?[]u8 :: "ok"
+        `    writable ?[]mut u8 :: bytes[..]
+        `    no_readonly ?[]u8 :: null
+        `    no_writable ?[]mut u8 :: null
+        `    if (!equal(readonly, writable) or !equal(writable, readonly)) return 1
+        `    if (!equal(no_readonly, no_writable) or !equal(no_writable, no_readonly)) return 2
+        `    if (equal(no_readonly, writable) or equal(writable, no_readonly)) return 3
+        `    if (equal(readonly, no_writable) or equal(no_writable, readonly)) return 4
+        `    if (first(no_writable, readonly) != null) return 5
+        `    if (!mem.eql(first(readonly, no_writable)?, "ok")) return 6
+        `    if (!equal(first(identity(some!("ok")), writable), readonly)) return 8
+        `    if (!equal(first(writable, identity(some!("ok"))), readonly)) return 9
+        `    bytes[1] = 'x'
+        `    if (equal(readonly, writable) or equal(writable, readonly)) return 7
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+common_type_inference_settles_before_nested_calls_and_numeric_literals test {
+    context := try support.init("common_type_context")
+    defer support.deinit(&context)
+    try common_type_libraries(&context)
+    try support.check_text(&context, "context",
+        `import "@std/mem"
+        `first proc($T type, left, right T) T { _ = right
+        `    return left }
+        `three proc($T type, left, middle, right T) T { _ = left
+        `    _ = right
+        `    return middle }
+        `empty proc($T type) T { return [] }
+        `identity proc($T type, value T) T { return value }
+        `sum proc($T type, left, right T) T { return left + right }
+        `partial proc($T type, $U type, left, right T, marker U) T { _ = marker
+        `    _ = right
+        `    return left }
+        `main proc() i32 {
+        `    bytes [2]mut u8 := ['o', 'k']
+        `    readonly []u8 :: bytes[..]
+        `    if (!mem.eql(first(identity("ok"), bytes[..]), "ok")) return 1
+        `    if (!mem.eql(first(bytes[..], identity("ok")), "ok")) return 2
+        `    if (!mem.eql(first(identity(identity("ok")), bytes[..]), "ok")) return 8
+        `    if (!mem.eql(first(bytes[..], identity(identity("ok"))), "ok")) return 9
+        `    if (three(bytes[..], empty(), readonly).len != 0) return 3
+        `    if (three(readonly, empty(), bytes[..]).len != 0) return 4
+        `    if (sum(19, i16(23)) != 42 or sum(i16(19), 23) != 42) return 5
+        `    low i8 :: sum(-128, i8(0))
+        `    high u8 :: sum(u8(0), 255)
+        `    if (low != -128 or high != 255) return 6
+        `    locked []mut u8 :: partial([]mut u8, bytes[..], bytes[..], i16(7))
+        `    locked[0] = '!'
+        `    if (bytes[0] != '!') return 7
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+common_readonly_slice_types_do_not_allow_generic_writes test {
+    context := try support.init("common_type_writer_rejections")
+    defer support.deinit(&context)
+    calls [][]u8 :: [
+        "write(readonly, writable)", "write(writable, readonly)",
+        "write(\"ok\", writable)", "write(writable, \"ok\")",
+    ]
+    for (calls) |call| {
+        source :: try support.concat(&context, [
+            "write proc($T type, left, right T) void { left[0] = right[0] }\n",
+            "main proc() i32 { bytes [2]mut u8 := ['o', 'k']\n",
+            "readonly []u8 :: bytes[..]\nwritable []mut u8 :: bytes[..]\n_ = readonly\n_ = writable\n",
+            call, "\nreturn 0 }\n",
+        ])
+        try support.check_text(&context, "writer", source,
+            support.Expected{ stdout = "", diagnostic = "writable" })
+    }
+}
+
+common_slice_inference_keeps_explicit_type_prefixes_fixed test {
+    context := try support.init("common_type_explicit_locks")
+    defer support.deinit(&context)
+    calls [][]u8 :: [
+        "first([]mut u8, readonly, writable)",
+        "first([]mut u8, writable, readonly)",
+        "first([]mut u8, \"ok\", writable)",
+        "first([]mut u8, writable, \"ok\")",
+        "partial([]mut u8, readonly, writable, i16(7))",
+        "partial([]mut u8, writable, readonly, i16(7))",
+        "partial([]mut u8, \"ok\", writable, i16(7))",
+        "partial([]mut u8, writable, \"ok\", i16(7))",
+        "first(writable, identity([]mut u8, \"ok\"))",
+        "first(identity([]mut u8, \"ok\"), writable)",
+    ]
+    for (calls) |call| {
+        source :: try support.concat(&context, [
+            "first proc($T type, left, right T) T { _ = right\nreturn left }\n",
+            "partial proc($T type, $U type, left, right T, marker U) T { _ = marker\n_ = right\nreturn left }\n",
+            "identity proc($T type, value T) T { return value }\n",
+            "main proc() i32 { bytes [2]mut u8 := ['o', 'k']\n",
+            "readonly []u8 :: bytes[..]\nwritable []mut u8 :: bytes[..]\n_ = readonly\n_ = writable\n_ = ",
+            call, "\nreturn 0 }\n",
+        ])
+        try support.check_text(&context, "explicit_lock", source,
+            support.Expected{ stdout = "", diagnostic = "incompatible value type" })
+    }
+}
+
+common_slice_inference_does_not_merge_incompatible_payloads test {
+    context := try support.init("common_type_payload_rejections")
+    defer support.deinit(&context)
+    Case :: struct { source []u8, diagnostic []u8 }
+    setups []Case :: [
+        { source = "a [1]u8 :: [1]\nb [1]mut u16 := [1]\nleft :: a[..]\nright :: b[..]\n",
+            diagnostic = "incompatible value type" },
+        { source = "A :: distinct u8\nB :: distinct u8\na [1]A :: [A(1)]\nb [1]mut B := [B(1)]\nleft :: a[..]\nright :: b[..]\n",
+            diagnostic = "incompatible value type" },
+        { source = "a [1;0]u8 :: [1]\nb [1;1]mut u8 := [1]\nleft [;0]u8 :: a[..;0]\nright [;1]mut u8 :: b[..;1]\n",
+            diagnostic = "incompatible value type" },
+        { source = "a [1]mut u8 := [1]\nreadonly []u8 := a[..]\nwritable []mut u8 := a[..]\nleft @mut []u8 :: &readonly\nright @mut []mut u8 :: &writable\n",
+            diagnostic = "cannot infer consistent compile-time arguments" },
+        { source = "value u8 := 1\na [1]@u8 :: [&value]\nb [1]mut @mut u8 := [&value]\nleft :: a[..]\nright :: b[..]\n",
+            diagnostic = "incompatible value type" },
+        { source = "value u8 := 1\na [1]*u8 :: [ptrcast!(*u8, &value)]\nb [1]mut *mut u8 := [ptrcast!(*mut u8, &value)]\nleft :: a[..]\nright :: b[..]\n",
+            diagnostic = "incompatible value type" },
+    ]
+    calls [][]u8 :: ["first(left, right)", "first(right, left)"]
+    for (setups) |setup| {
+        for (calls) |call| {
+            source :: try support.concat(&context, [
+                "first proc($T type, left, right T) T { _ = right\nreturn left }\n",
+                "main proc() i32 {\n", setup.source, "_ = ", call, "\nreturn 0 }\n",
+            ])
+            try support.check_text(&context, "payload", source,
+                support.Expected{ stdout = "", diagnostic = setup.diagnostic })
+        }
+    }
+}
+
+common_numeric_type_inference_keeps_literal_range_checks test {
+    context := try support.init("common_type_numeric_ranges")
+    defer support.deinit(&context)
+    Case :: struct { call []u8, diagnostic []u8 }
+    calls []Case :: [
+        { call = "first(128, i8(0))", diagnostic = "numeric literal is outside its runtime type's range" },
+        { call = "first(i8(0), 128)", diagnostic = "numeric literal is outside its runtime type's range" },
+        { call = "first(-1, u8(0))", diagnostic = "operator requires compatible operand types" },
+        { call = "first(u8(0), -1)", diagnostic = "operator requires compatible operand types" },
+    ]
+    for (calls) |item| {
+        source :: try support.concat(&context, [
+            "first proc($T type, left, right T) T { _ = right\nreturn left }\n",
+            "main proc() i32 { _ = ", item.call, "\nreturn 0 }\n",
+        ])
+        try support.check_text(&context, "numeric_range", source,
+            support.Expected{ stdout = "", diagnostic = item.diagnostic })
+    }
+}

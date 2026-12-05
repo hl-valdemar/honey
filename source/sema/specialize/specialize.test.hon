@@ -786,3 +786,124 @@ comptime_float32_aggregate_snapshots_keep_record_and_union_layout test {
         , .compile_error, 0,
     )
 }
+
+settles_whole_slice_types_before_context_dependent_calls test {
+    try expect_specialization(
+        `identity proc($T type, value T) T { return value }
+        `make proc($T type) T { return "ok" }
+        `same proc($T type, left, middle, right T) void {
+        `    if T != []u8 { compile_error!("expected a read-only byte slice") }
+        `    _ = left
+        `    _ = middle
+        `    _ = right
+        `}
+        `main proc() void {
+        `    bytes [2]mut u8 := [111, 107]
+        `    text :: "ok"
+        `    same(make(), identity(bytes[..]), text)
+        `    same(text, identity(bytes[..]), make())
+        `    same(bytes[..], make(), "ok")
+        `    same("ok", make(), bytes[..])
+        `}
+        , .compile_error, 0,
+    )
+}
+
+retains_writable_inference_and_shallow_pointer_permissions test {
+    try expect_specialization(
+        `write proc($T type, left, right T) void {
+        `    left[0] = right[0]
+        `}
+        `pointees proc($T type, left, right T) void {
+        `    if T != []@mut u8 { compile_error!("changed element permissions") }
+        `    left[0]^ = right[0]^
+        `}
+        `main proc() void {
+        `    bytes [2]mut u8 := [1, 2]
+        `    write(bytes[..], bytes[..])
+        `    value u8 := 1
+        `    readonly [1]@mut u8 :: [&value]
+        `    writable [1]mut @mut u8 := [&value]
+        `    pointees(readonly[..], writable[..])
+        `    pointees(writable[..], readonly[..])
+        `}
+        , .compile_error, 0,
+    )
+}
+
+joins_matching_optional_slice_wrappers_without_losing_null_context test {
+    try expect_specialization(
+        `same proc($T type, left, right, missing T) void {
+        `    if T != ?[]u8 { compile_error!("expected an optional read-only slice") }
+        `    _ = left
+        `    _ = right
+        `    _ = missing
+        `}
+        `main proc() void {
+        `    bytes [2]mut u8 := [111, 107]
+        `    readonly ?[]u8 :: bytes[..]
+        `    writable ?[]mut u8 :: bytes[..]
+        `    same(readonly, writable, null)
+        `    same(writable, readonly, null)
+        `    text :: "ok"
+        `    same(writable, text, null)
+        `    same(writable, some!("ok"), null)
+        `}
+        , .compile_error, 0,
+    )
+}
+
+keeps_explicit_prefix_types_fixed_during_slice_inference test {
+    try expect_specialization(
+        `same proc($T, $U type, left, right T, other U) void {
+        `    _ = left
+        `    _ = right
+        `    _ = other
+        `}
+        `main proc() void {
+        `    bytes [2]mut u8 := [111, 107]
+        `    same([]mut u8, bytes[..], "ok", i16(1))
+        `}
+        , .type_mismatch, maxval!(usize),
+    )
+}
+
+rejects_nested_and_sentinel_slice_differences_in_whole_type_evidence test {
+    try expect_specialization(
+        `same proc($T type, left, right T) void { _ = left
+        `    _ = right }
+        `main proc() void {
+        `    value u8 := 1
+        `    left [1]@u8 :: [&value]
+        `    right [1]mut @mut u8 := [&value]
+        `    same(left[..], right[..])
+        `}
+        , .type_mismatch, maxval!(usize),
+    )
+    try expect_specialization(
+        `same proc($T type, left, right T) void { _ = left
+        `    _ = right }
+        `main proc() void {
+        `    left [1;0]u8 :: [1]
+        `    right [1;1]mut u8 := [1]
+        `    same(left[..;0], right[..;1])
+        `}
+        , .type_mismatch, maxval!(usize),
+    )
+}
+
+preserves_existing_fixed_slice_sentinel_borrowing test {
+    try expect_specialization(
+        `same proc($T type, left, right T) void {
+        `    if T != []u8 { compile_error!("changed the existing borrowing target") }
+        `    _ = left
+        `    _ = right
+        `}
+        `main proc() void {
+        `    left [1]u8 :: [1]
+        `    right [1;0]mut u8 := [1]
+        `    same(left[..], right[..;0])
+        `}
+        , .compile_error, 0,
+    )
+}

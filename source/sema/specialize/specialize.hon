@@ -48,6 +48,12 @@ Value :: struct {
 }
 
 @hide:file
+InferenceCandidate :: struct {
+    node ast.NodeId = no_node
+    string_storage bool = false
+}
+
+@hide:file
 Instance :: struct {
     function ast.NodeId
     arguments []mut Value
@@ -2841,14 +2847,7 @@ inference_contextual proc(state @State, id ast.NodeId) bool {
 @hide:file
 inference_phase proc(state @State, id ast.NodeId) usize {
     if (inference_contextual(state, id)) return 2
-    if (ast.expr_kind(&state.tree, id) == .call) {
-        callee :: binding(state, ast.call_expr(&state.tree, id).callee)
-        if (
-            callee.kind == .declaration and ast.node_class(&state.tree, callee.data.declaration) == .function
-            and template(state, callee.data.declaration)
-            and ast.call_arg_count(&state.tree, id) != ast.function_param_count(&state.tree, callee.data.declaration)
-        ) return 1
-    }
+    if (ast.expr_kind(&state.tree, id) == .call and !inference_independent(state, id, 0)) return 1
     return 0
 }
 
@@ -2889,6 +2888,174 @@ dependent_input proc(state @State, function, declaration ast.NodeId) bool {
         if (!candidate.comptime and annotation_mentions(state, candidate.type, declaration)) return false
     }
     return true
+}
+
+@hide:file
+inference_independent proc(state @State, id ast.NodeId, depth usize) bool {
+    if (depth >= 128 or inference_contextual(state, id)) return false
+    if (ast.expr_kind(&state.tree, id) != .call) return true
+    callee :: binding(state, ast.call_expr(&state.tree, id).callee)
+    if (callee.kind != .declaration or ast.node_class(&state.tree, callee.data.declaration) != .function)
+        return true
+    function :: callee.data.declaration
+    count :: ast.function_param_count(&state.tree, function)
+    supplied :: ast.call_arg_count(&state.tree, id)
+    if (!template(state, function) or supplied == count) return true
+    inputs := usize(0)
+    for (0..count) |i| {
+        parameter :: ast.function_param(&state.tree, function, i)
+        if (!ast.param(&state.tree, parameter).comptime or dependent_input(state, function, parameter)) inputs += 1
+    }
+    if (supplied < inputs or supplied > count) return false
+    prefix :: supplied - inputs
+    omitted := usize(0)
+    for (0..count) |i| {
+        parameter :: ast.function_param(&state.tree, function, i)
+        if (!ast.param(&state.tree, parameter).comptime or dependent_input(state, function, parameter)) continue
+        if (omitted < prefix) {
+            omitted += 1
+            continue
+        }
+        carried := false
+        position := usize(0)
+        comptime_position := usize(0)
+        for (0..count) |j| {
+            input :: ast.function_param(&state.tree, function, j)
+            view :: ast.param(&state.tree, input)
+            if (view.comptime and !dependent_input(state, function, input)) {
+                if (comptime_position >= prefix) continue
+                comptime_position += 1
+            }
+            argument :: ast.call_arg(&state.tree, id, position)
+            position += 1
+            if (annotation_mentions(state, view.type, parameter)
+                and inference_independent(state, argument, depth + 1)) carried = true
+        }
+        if (!carried) return false
+    }
+    return true
+}
+
+@hide:file
+inference_parameter proc(state @State, function, pattern ast.NodeId) usize {
+    resolved :: binding(state, pattern)
+    if (resolved.kind != .declaration) return no_index
+    index :: parameter_index(state, function, resolved.data.declaration)
+    if (index == no_index or !is_type(state, ast.param(&state.tree, resolved.data.declaration).type)) return no_index
+    return index
+}
+
+@hide:file
+inference_string_storage proc(state @State, id ast.NodeId, depth usize) bool {
+    if (depth >= 128) return false
+    kind :: ast.expr_kind(&state.tree, id)
+    if (kind == .literal_string) return true
+    if (kind == .builtin_call and ast.call_arg_count(&state.tree, id) == 1) {
+        return (mem.eql(ast.literal_text(&state.tree, ast.builtin_call(&state.tree, id).name), "some")
+            and inference_string_storage(state, ast.call_arg(&state.tree, id, 0), depth + 1))
+    }
+    if (kind != .call) return false
+    callee :: binding(state, ast.call_expr(&state.tree, id).callee)
+    if (callee.kind != .declaration or ast.node_class(&state.tree, callee.data.declaration) != .function) return false
+    function :: callee.data.declaration
+    result := ast.function_decl(&state.tree, function).return_type
+    while (ast.expr_kind(&state.tree, result) == .optional_type) result = ast.type_operand(&state.tree, result)
+    result_parameter :: inference_parameter(state, function, result)
+    if (result_parameter == no_index) return false
+    count :: ast.function_param_count(&state.tree, function)
+    supplied :: ast.call_arg_count(&state.tree, id)
+    inputs := usize(0)
+    for (0..count) |i| {
+        parameter :: ast.function_param(&state.tree, function, i)
+        if (!ast.param(&state.tree, parameter).comptime or dependent_input(state, function, parameter)) inputs += 1
+    }
+    if (supplied < inputs or supplied >= count) return false
+    prefix :: supplied - inputs
+    comptime_position := usize(0)
+    position := usize(0)
+    for (0..count) |i| {
+        parameter :: ast.function_param(&state.tree, function, i)
+        view :: ast.param(&state.tree, parameter)
+        if (view.comptime and !dependent_input(state, function, parameter)) {
+            if (comptime_position >= prefix) continue
+            comptime_position += 1
+            if (i == result_parameter) return false
+        }
+        argument :: ast.call_arg(&state.tree, id, position)
+        position += 1
+        annotation := view.type
+        while (ast.expr_kind(&state.tree, annotation) == .optional_type) annotation = ast.type_operand(&state.tree, annotation)
+        if (inference_parameter(state, function, annotation) == result_parameter
+            and inference_string_storage(state, argument, depth + 1)) return true
+    }
+    return false
+}
+
+@hide:file
+inference_slice proc(state @mut State, input ast.NodeId) ast.NodeId ! Error {
+    node := try canonical_type(state, input)
+    while (node != no_node and ast.expr_kind(&state.tree, node) == .optional_type)
+        node = try canonical_type(state, ast.type_operand(&state.tree, node))
+    return if (node != no_node and ast.expr_kind(&state.tree, node) == .slice_type) node else no_node
+}
+
+# string storage restricts write permission, but ordinary checking still owns
+# element conversions, optional promotion and sentinel compatibility.
+@hide:file
+inference_readonly_string proc(state @mut State, input ast.NodeId) ast.NodeId ! Error {
+    node :: try canonical_type(state, input)
+    if (node == no_node) return no_node
+    if (ast.expr_kind(&state.tree, node) == .optional_type) {
+        operand :: ast.type_operand(&state.tree, node)
+        child :: try inference_readonly_string(state, operand)
+        if (child == no_node) return no_node
+        if (child == try canonical_type(state, operand)) return node
+        result :: try ast.add_optional_type(state.builder, ast.node_span(&state.tree, node), child)
+        try refresh(state)
+        return result
+    }
+    if (ast.expr_kind(&state.tree, node) != .slice_type) return no_node
+    slice :: ast.slice_type(&state.tree, node)
+    element :: try canonical_type(state, slice.element)
+    if (element == no_node or binding(state, element).kind != .builtin
+        or binding(state, element).data.builtin != .u8) return no_node
+    if (!slice.mutable) return node
+    result :: try ast.add_slice_type(state.builder, ast.node_span(&state.tree, node), slice.element, false, slice.sentinel)
+    try refresh(state)
+    return result
+}
+
+@hide:file
+inference_common_type proc(state @mut State, left, right ast.NodeId) ast.NodeId ! Error {
+    a :: try canonical_type(state, left)
+    b :: try canonical_type(state, right)
+    if (a == no_node or b == no_node) return no_node
+    if (try same_type(state, a, b)) return a
+    ak :: ast.expr_kind(&state.tree, a)
+    bk :: ast.expr_kind(&state.tree, b)
+    if (ak == .optional_type and bk == .optional_type) {
+        child :: try inference_common_type(state, ast.type_operand(&state.tree, a), ast.type_operand(&state.tree, b))
+        if (child == no_node) return no_node
+        if (child == try canonical_type(state, ast.type_operand(&state.tree, a))) return a
+        if (child == try canonical_type(state, ast.type_operand(&state.tree, b))) return b
+        result :: try ast.add_optional_type(state.builder, ast.node_span(&state.tree, a), child)
+        try refresh(state)
+        return result
+    }
+    av :: binding(state, a)
+    bv :: binding(state, b)
+    if (av.kind == .builtin and av.data.builtin == .string)
+        return try inference_readonly_string(state, b)
+    if (bv.kind == .builtin and bv.data.builtin == .string)
+        return try inference_readonly_string(state, a)
+    if (ak != .slice_type or bk != .slice_type) return no_node
+    p :: ast.slice_type(&state.tree, a)
+    q :: ast.slice_type(&state.tree, b)
+    if ((p.sentinel == null) != (q.sentinel == null) or !try same_type(state, p.element, q.element)) return no_node
+    if (p.sentinel) |sentinel| {
+        if (!try value_equal(state, try evaluate(state, sentinel), try evaluate(state, q.sentinel?))) return no_node
+    }
+    return if (!p.mutable) a else b
 }
 
 @hide:file
@@ -2988,14 +3155,73 @@ specialize_call proc(state @mut State, call, function, expected ast.NodeId) void
         }
     }
     if (!explicit) {
+        # explicit bindings stay in arguments; whole-type candidates are collected
+        # independently before any argument consumes their contextual annotation.
+        candidates :: try mem.alloc(InferenceCandidate, state.allocator, count)
+        defer mem.free(state.allocator, candidates)
+        mem.set(candidates, InferenceCandidate{})
+        for (0..count) |i| {
+            parameter :: ast.function_param(&state.tree, function, i)
+            view :: ast.param(&state.tree, parameter)
+            if (view.comptime and !dependent_input(state, function, parameter)) continue
+            if (inference_parameter(state, function, view.type) != no_index) continue
+            argument :: parameter_arguments.items[i]
+            if (inference_phase(state, argument) != 0) continue
+            actual :: try expression_type(state, argument, 0)
+            if (actual == no_node) continue
+            if (!try infer(state, function, view.type, actual, arguments, false)) {
+                try reject(state, call, .cannot_infer_generic)
+                return
+            }
+        }
+        for (0..count) |i| {
+            parameter :: ast.function_param(&state.tree, function, i)
+            view :: ast.param(&state.tree, parameter)
+            if (view.comptime and !dependent_input(state, function, parameter)) continue
+            index :: inference_parameter(state, function, view.type)
+            if (index == no_index or arguments[index].kind != .invalid) continue
+            argument :: parameter_arguments.items[i]
+            if (inference_string_storage(state, argument, 0)) candidates[index].string_storage = true
+            if (inference_phase(state, argument) != 0) continue
+            actual :: try expression_type(state, argument, 0)
+            candidate := if (candidates[index].node == no_node) actual
+                else if (actual == no_node) no_node
+                else try inference_common_type(state, candidates[index].node, actual)
+            if (candidate == no_node and actual != no_node and candidates[index].node != no_node) {
+                fixed :: try canonical_type(state, candidates[index].node)
+                # retain existing fixed-slice borrowing conversions without
+                # extending the common-type rule to different sentinel shapes.
+                if (fixed != no_node and ast.expr_kind(&state.tree, fixed) == .slice_type) candidate = fixed
+            }
+            if (candidate == no_node) {
+                try reject(state, call, .cannot_infer_generic)
+                return
+            }
+            candidates[index].node = candidate
+        }
+        for (0..count) |i| {
+            if (candidates[i].node == no_node) continue
+            if (candidates[i].string_storage) {
+                readonly :: try inference_readonly_string(state, candidates[i].node)
+                if (readonly != no_node) candidates[i].node = readonly
+            }
+            arguments[i] = Value{ kind = .type, node = candidates[i].node }
+        }
         # rigid arguments constrain first; result context then types nested generic
         # calls before flexible literals choose their default widths.
         for (0..usize(3)) |phase| {
-            if (phase == 1 and expected != no_node) {
-                result :: ast.function_decl(&state.tree, function).return_type
-                if (!try infer_result(state, function, result, expected, arguments)) {
-                    try reject(state, call, .cannot_infer_generic)
-                    return
+            if (phase == 1) {
+                if (expected != no_node) {
+                    result :: ast.function_decl(&state.tree, function).return_type
+                    if (!try infer_result(state, function, result, expected, arguments)) {
+                        try reject(state, call, .cannot_infer_generic)
+                        return
+                    }
+                }
+                for (0..count) |i| {
+                    if (!candidates[i].string_storage or arguments[i].kind != .type) continue
+                    readonly :: try inference_readonly_string(state, arguments[i].node)
+                    if (readonly != no_node) arguments[i].node = readonly
                 }
             }
             for (0..count) |i| {
@@ -3005,6 +3231,8 @@ specialize_call proc(state @mut State, call, function, expected ast.NodeId) void
                 argument :: parameter_arguments.items[i]
                 contextual :: inference_contextual(state, argument)
                 if (inference_phase(state, argument) != phase) continue
+                index :: inference_parameter(state, function, view.type)
+                if (phase == 0 and index != no_index and candidates[index].node != no_node) continue
                 if (ast.expr_kind(&state.tree, argument) == .array_literal
                     and ast.expr_kind(&state.tree, view.type) == .array_type) {
                     if (ast.array_type(&state.tree, view.type).count) |length| {
@@ -3023,6 +3251,8 @@ specialize_call proc(state @mut State, call, function, expected ast.NodeId) void
                     annotation :: try argument_annotation(state, function, view.type, arguments)
                     try expand_expected(state, argument, annotation)
                 }
+                if (index != no_index and arguments[index].kind == .type
+                    and try inference_slice(state, arguments[index].node) != no_node) continue
                 actual :: try expression_type(state, argument, 0)
                 # contextual literals need not have an independent type; the rewritten
                 # call checks them against the substituted signature after inference.
