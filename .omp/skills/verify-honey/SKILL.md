@@ -31,7 +31,7 @@ Ready is the line `READY: isolated checkout compiler and matching templates`, af
 
 No service remains running. `finally` removes scratch on success and failure, including failures while printing startup paths or writing `run.json`. Timeout or keyboard interruption kills only the current action's process group and waits for it before cleanup. Do not force-kill the helper: that bypasses its cleanup.
 
-This is local development verification, **not** release acceptance. `build.hon` currently declares `0.0.0-dev` and `build/honey` as its install bootstrap. This skill neither establishes a published bootstrap pin nor replaces the required pinned-bootstrap stage-1/stage-2/self-hosting release checks.
+This is local development verification, **not** release acceptance. This skill neither establishes a bootstrap pin nor replaces the required pinned-bootstrap stage-1/stage-2/self-hosting release checks. The install bootstrap is configured in `build.hon`; it is separate from this helper's compiler discovery.
 
 ## Doctor
 

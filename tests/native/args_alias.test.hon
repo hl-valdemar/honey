@@ -5,18 +5,12 @@ native_startup_accepts_argument_slice_alias test {
     defer support.deinit(&context)
     project :: try support.path(&context, context.temporary, "project")
     _ = try support.put(&context, project, "build.hon", "# isolated alias fixture\n")
-    try support.copy_tree(&context,
+    try support.symlink(&context,
         try support.path(&context, context.root, "std"),
-        try support.path(&context, project, "std"), true)
+        try support.path(&context, project, "std"))
     try support.symlink(&context,
         try support.path(&context, context.root, "ffi"),
         try support.path(&context, project, "ffi"))
-    _ = try support.put(&context, project, "std/process/process.hon",
-        `import "@std/io"
-        `Init :: struct { io io.Io, args Args }
-        `Args :: alias [][;0]u8
-        `
-    )
     source :: try support.put(&context, project, "main.hon",
         `import "@std/process"
         `import "@std/io"
@@ -24,6 +18,7 @@ native_startup_accepts_argument_slice_alias test {
         `main proc(init process.Init) i32 ! (io.WriteError | Failure) {
         `    if (init.args.len != 4) return 80
         `    if (init.args[0].len == 0) return 81
+        `    if (init.args.ptr[1].ptr != init.args[1].ptr) return 83
         `    if (init.args[1][0] == '!') return .failed
         `    for (init.args[1..]) |argument| {
         `        if (argument.ptr[argument.len] != 0) return 82
@@ -45,4 +40,11 @@ native_startup_accepts_argument_slice_alias test {
         try support.expect_result(&context, failed, 1, "", "")
         try support.remove(&context, context.executable)
     }
+    try support.write(&context, source,
+        "import \"@std/process\"\nmain proc(init process.Init) i32 {\n    _ = init.args.values\n    return 0\n}\n")
+    deprecated :: try support.run(&context, [context.compiler, "build", source, "-o", context.executable], {})
+    try support.expect(&context, deprecated.status == 1 and deprecated.stdout.len == 0,
+        "the deprecated argument wrapper field is rejected")
+    try support.expect(&context, support.contains(deprecated.stderr, "field selection requires a record or tuple"),
+        "the argument alias has no values field")
 }

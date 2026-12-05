@@ -121,11 +121,11 @@ def main():
                 'import "@std/process"\nimport "@ffi/c"\n'
                 + "\n".join(procedures)
                 + "main proc(init process.Init) i32 {\n"
-                + "    if (init.args.values.len != 5) return 2\n"
-                + "    selector :: c.strtoull(ptrcast!(init.args.values.ptr[1].ptr), null, 10)\n"
-                + "    start :: usize(c.strtoull(ptrcast!(init.args.values.ptr[2].ptr), null, 10))\n"
-                + "    end :: usize(c.strtoull(ptrcast!(init.args.values.ptr[3].ptr), null, 10))\n"
-                + "    expected :: usize(c.strtoull(ptrcast!(init.args.values.ptr[4].ptr), null, 10))\n"
+                + "    if (init.args.len != 5) return 2\n"
+                + "    selector :: c.strtoull(ptrcast!(init.args.ptr[1].ptr), null, 10)\n"
+                + "    start :: usize(c.strtoull(ptrcast!(init.args.ptr[2].ptr), null, 10))\n"
+                + "    end :: usize(c.strtoull(ptrcast!(init.args.ptr[3].ptr), null, 10))\n"
+                + "    expected :: usize(c.strtoull(ptrcast!(init.args.ptr[4].ptr), null, 10))\n"
                 + "    match selector {\n"
                 + "".join(f"        {i}: return probe_{i}(start, end, expected)\n" for i in range(len(variants)))
                 + "        else: return 2\n    }\n}\n"

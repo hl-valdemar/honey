@@ -18,6 +18,8 @@ the example exits with status `120`, without printing. keep the bootstrap execut
 
 Honey was originally bootstrapped with [Bro](../brolang), which implements the same language. older Bro compilers cannot build the current checkout. compiler releases and source adoption must follow the [two-release bootstrap policy](AGENTS.md#bootstrap-compatibility-required).
 
+the local bootstrap is the retained `0.0.0-dev-install.18` distribution pinned in `build.hon`, including its matching libraries. keep that distribution when installing newer compilers; the active launcher is not the bootstrap pin.
+
 ## try the language
 
 [programs/factorial.hon](programs/factorial.hon):
@@ -41,6 +43,8 @@ echo $?  # 120
 ```
 
 `main` returns `i32` as the program exit status, or `void` for success; neither implicitly prints. either result may be fallible, with an uncaught error returning status `1`. parameterless entries work with `honey run` and native builds. native applications can use `main proc(init process.Init) i32` from `@std/process` to receive arguments and IO; print explicitly through `@std/io`.
+
+`init.args` is a `process.Args` alias for `[][;0]u8`. use `init.args.len`, `init.args[index]`, or iterate directly. index zero is the executable name; argument strings are borrowed until `main` returns. the former `.values` wrapper is no longer supported.
 
 Honey supports generics, compile-time type construction, records, tagged unions, optionals, explicit error channels, scoped cleanup, arrays, slices and pointers. `::` declares an immutable binding; `:=` declares a mutable binding. unused locals, parameters and captures are errors; use `_` for intentional discards.
 
