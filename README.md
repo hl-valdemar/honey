@@ -54,6 +54,8 @@ struct fields can share a type and default expression: `rows, cols usize = 0` de
 
 `name: construct` labels a value block, `if`/`match` expression, or loop. `yield :name [value]` exits the named value construct; `break :name` and `continue :name` target named loops. match arms and catch handlers accept labeled blocks. targets must enclose the exit, have the right kind, and have unique names among enclosing labels. named yields use the target's result type and preserve copy-before-cleanup behavior; bypassed inner blocks need no result. cleanup cannot transfer control to a target outside itself.
 
+`orelse` and `catch` accept an expression or a single statement without braces, such as `value orelse return null` or `operation() catch |err| return err`. fallbacks run only for null or error results. statements keep the same control-transfer targets as braced fallback bodies.
+
 compiler diagnostics show source excerpts and underline the affected span. passing read-only storage to a writable pointer labels the storage requirement; when an immutable binding causes it, a named note underlines that declaration and conditionally suggests `:=`. read-only pointer contents and unrelated type mismatches do not receive that suggestion. dynamic runtime traps retain compact location-based reporting.
 
 unaliased imports infer their namespace from the resolved package directory's final component, replacing hyphens with underscores: `import "@ffi/pine-window"` declares `pine_window`. paths keep their original spelling. other characters that cannot form an identifier require an explicit alias, such as `window :: import "@ffi/pine.window"`. inferred namespaces use the normal duplicate-name diagnostics; explicit aliases are unchanged.

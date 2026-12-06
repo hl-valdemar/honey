@@ -33,6 +33,7 @@ State :: struct {
     allow_record_literals bool = true
     allow_bit_or bool = true
     match_arm_body bool = false
+    fallback_body bool = false
     guard_depth usize = maxval!(usize)
     pattern_depth usize = maxval!(usize)
 }
@@ -42,6 +43,12 @@ ParameterName :: struct {
     token lexer.Token
     start u32
     comptime bool
+}
+
+@hide:file
+FallbackBody :: struct {
+    body ast.NodeId
+    expression bool
 }
 
 #! borrows `tokens` and `source` while parsing; the returned Tree borrows `source` until ast.deinit.
@@ -289,15 +296,18 @@ parse_block proc(state @mut State) ast.NodeId ! ParseError {
     previous_record_literals :: state.allow_record_literals
     previous_bit_or :: state.allow_bit_or
     previous_match_arm_body :: state.match_arm_body
+    previous_fallback_body :: state.fallback_body
     state.paren_depth = 0
     state.allow_record_literals = true
     state.allow_bit_or = true
     state.match_arm_body = false
+    state.fallback_body = false
     defer {
         state.paren_depth = previous_depth
         state.allow_record_literals = previous_record_literals
         state.allow_bit_or = previous_bit_or
         state.match_arm_body = previous_match_arm_body
+        state.fallback_body = previous_fallback_body
     }
     statements arraylist.ArrayList(ast.NodeId) := arraylist.init(state.allocator)
     defer arraylist.deinit(&statements)
@@ -402,17 +412,10 @@ parse_cleanup proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
 @hide:file
 parse_return proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
     keyword :: try consume(state, .return)
-    if (
-        next_is(state, .newline) or next_is(state, .close_curly) or next_is(state, .eof)
-        or (state.match_arm_body and next_is(state, .comma))
-        or (allow_else and next_is(state, .else))
-    ) return try ast.add_return_stmt(state.builder, keyword.span, null)
+    if (statement_ends(state, allow_else, false))
+        return try ast.add_return_stmt(state.builder, keyword.span, null)
     value :: try parse_expr(state)
-    if (
-        !next_is(state, .newline) and !next_is(state, .close_curly) and !next_is(state, .eof)
-        and !(allow_else and next_is(state, .else))
-        and !(state.match_arm_body and next_is(state, .comma))
-    ) return .unexpected_token
+    if (!statement_ends(state, allow_else, false)) return .unexpected_token
     # include consumed grouping punctuation, which has no separate expression node.
     end :: state.tokens[state.next_token - 1].span.end
     return try ast.add_return_stmt(
@@ -430,11 +433,7 @@ parse_return proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
 parse_yield proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
     keyword :: try consume(state, .yield)
     name :: try parse_control_label(state)
-    if (
-        next_is(state, .newline) or next_is(state, .close_curly) or next_is(state, .eof)
-        or (state.match_arm_body and next_is(state, .comma))
-        or (allow_else and next_is(state, .else))
-    ) {
+    if (statement_ends(state, allow_else, false)) {
         id :: try ast.add_yield_stmt(state.builder, ast.Span{
             start = keyword.span.start,
             end = state.tokens[state.next_token - 1].span.end,
@@ -444,11 +443,7 @@ parse_yield proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
         return id
     }
     value :: try parse_expr(state)
-    if (
-        !next_is(state, .newline) and !next_is(state, .close_curly) and !next_is(state, .eof)
-        and !(allow_else and next_is(state, .else))
-        and !(state.match_arm_body and next_is(state, .comma))
-    ) return .unexpected_token
+    if (!statement_ends(state, allow_else, false)) return .unexpected_token
     id :: try ast.add_yield_stmt(state.builder, ast.Span{
         start = keyword.span.start,
         end = state.tokens[state.next_token - 1].span.end,
@@ -463,13 +458,7 @@ parse_loop_control proc(state @mut State, allow_else bool) ast.NodeId ! ParseErr
     keyword :: current(state)
     state.next_token += 1
     name ?ast.NodeId :: if (keyword.kind == .unreachable) null else try parse_control_label(state)
-    if (
-        !next_is(state, .newline)
-        and !next_is(state, .close_curly)
-        and !next_is(state, .eof)
-        and !(allow_else and next_is(state, .else))
-        and !(state.match_arm_body and next_is(state, .comma))
-    ) return .unexpected_token
+    if (!statement_ends(state, allow_else, false)) return .unexpected_token
 
     span :: ast.Span{
         start = keyword.span.start,
@@ -490,14 +479,7 @@ parse_assignment proc(state @mut State, target ast.NodeId, allow_else bool, befo
     operator :: enummap.get(&assignment_operators, current(state).kind)
     state.next_token += 1
     value := try parse_expr(state)
-    if (
-        !next_is(state, .newline)
-        and !next_is(state, .close_curly)
-        and !next_is(state, .eof)
-        and !(allow_else and next_is(state, .else))
-        and !(state.match_arm_body and next_is(state, .comma))
-        and !(before_body and next_is(state, .open_curly))
-    ) return .unexpected_token
+    if (!statement_ends(state, allow_else, before_body)) return .unexpected_token
     target_span :: ast.builder_span(state.builder, target)
     if (
         operator == null and ast.builder_expr_kind(state.builder, target) == .identifier
@@ -512,6 +494,18 @@ parse_assignment proc(state @mut State, target ast.NodeId, allow_else bool, befo
     id :: try ast.add_assignment_stmt(state.builder, span, target, value)
     if (operator != null) ast.set_assignment_compound(state.builder, id)
     return id
+}
+
+@hide:file
+statement_ends proc(state @State, allow_else, before_body bool) bool {
+    kind :: current(state).kind
+    return (
+        kind == .newline or kind == .close_curly or kind == .eof
+        or (allow_else and kind == .else)
+        or (state.match_arm_body and kind == .comma)
+        or (state.fallback_body and (kind == .comma or kind == .close_paren or kind == .close_bracket or kind == .semicolon))
+        or (before_body and kind == .open_curly)
+    )
 }
 
 @hide:file
@@ -830,6 +824,53 @@ parse_arm proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
         ast.builder_span(state.builder, statement),
         statements[..],
     )
+}
+
+@hide:file
+parse_fallback proc(state @mut State, min_bp BindingPowerScalar) FallbackBody ! ParseError {
+    skip_newlines(state)
+    statement_body :: match current(state).kind {
+        .return, .yield, .break, .continue, .unreachable, .while, .for, .inline, .defer, .errdefer: true
+        else: false
+    }
+    previous :: state.fallback_body
+    state.fallback_body = true
+    defer state.fallback_body = previous
+    if (statement_body or named_binding_starts(state)
+        or (next_is(state, .ident) and next_n_is(state, 1, .colon)
+            and (next_n_is(state, 2, .while) or next_n_is(state, 2, .for) or next_n_is(state, 2, .inline)))) {
+        return FallbackBody{ body = try parse_arm(state, true), expression = false }
+    }
+    value ast.NodeId := undefined
+    if (next_is(state, .if)) {
+        start :: state.next_token
+        node_count :: state.builder.storage.nodes.items.len
+        extra_count :: state.builder.storage.extra.items.len
+        diagnostic_count :: state.diagnostics.list.items.len
+        candidate :: parse_expr_bp(state, min_bp) catch |err| {
+            match err {
+                .unexpected_token: {}
+                else: return err
+            }
+            yield maxval!(ast.NodeId)
+        }
+        if (candidate == maxval!(ast.NodeId) or state.diagnostics.list.items.len != diagnostic_count) {
+            state.next_token = start
+            state.builder.storage.nodes.items = state.builder.storage.nodes.items.ptr[..node_count]
+            state.builder.storage.spans.items = state.builder.storage.spans.items.ptr[..node_count]
+            state.builder.storage.extra.items = state.builder.storage.extra.items.ptr[..extra_count]
+            state.diagnostics.list.items = state.diagnostics.list.items.ptr[..diagnostic_count]
+            return FallbackBody{ body = try parse_arm(state, true), expression = false }
+        }
+        value = candidate
+    } else value = try parse_expr_bp(state, min_bp)
+    if (!is_assignment_operator(current(state).kind)) return FallbackBody{ body = value, expression = true }
+    statement :: try parse_assignment(state, value, true, false)
+    statements [1]ast.NodeId :: [statement]
+    return FallbackBody{
+        body = try ast.add_block(state.builder, ast.builder_span(state.builder, statement), statements[..]),
+        expression = false,
+    }
 }
 
 
@@ -1599,19 +1640,19 @@ parse_expr_bp proc(state @mut State, min_bp BindingPowerScalar) ast.NodeId ! Par
         if (token.kind == .orelse) {
             if (min_bp > BindingPowerScalar(1)) break
             state.next_token += 1
-            fallback :: try parse_expr_bp(state, BindingPowerScalar(2))
+            fallback :: try parse_fallback(state, BindingPowerScalar(2))
             # the reserved keyword supplies an inaccessible name for the unwrapped payload.
             capture :: try ast.add_param(state.builder, token.span, token.span, token.data.str_id, maxval!(ast.NodeId))
             payload :: try ast.add_identifier(state.builder, token.span, token.data.str_id)
             patterns [1]ast.NodeId :: [try ast.add_boolean(state.builder, token.span, true)]
             present :: try ast.add_match_arm(state.builder, token.span, patterns[..], capture, payload, true, false)
             absent :: try ast.add_match_arm(
-                state.builder, ast.builder_span(state.builder, fallback), &[], null, fallback, true, true,
+                state.builder, ast.builder_span(state.builder, fallback.body), &[], null, fallback.body, fallback.expression, true,
             )
             arms [2]ast.NodeId :: [present, absent]
             left = try ast.add_match(state.builder, ast.Span{
                 start = ast.builder_span(state.builder, left).start,
-                end = ast.builder_span(state.builder, fallback).end,
+                end = ast.builder_span(state.builder, fallback.body).end,
                 source = token.span.source,
             }, left, arms[..])
             ast.set_match_optional(state.builder, left)
@@ -1624,13 +1665,18 @@ parse_expr_bp proc(state @mut State, min_bp BindingPowerScalar) ast.NodeId ! Par
             capture :: try parse_error_capture(state)
             skip_operand_newlines(state)
             labeled_block :: next_is(state, .ident) and next_n_is(state, 1, .colon) and next_n_is(state, 2, .open_curly)
-            handler_is_block :: next_is(state, .open_curly) or labeled_block
+            handler_is_block := next_is(state, .open_curly) or labeled_block
             handler ast.NodeId := undefined
             if (labeled_block) {
                 name :: try parse_label_name(state)
                 handler = try parse_block(state)
                 ast.set_label(state.builder, handler, name)
-            } else handler = if (handler_is_block) try parse_block(state) else try parse_expr_bp(state, BindingPowerScalar(0))
+            } else if (handler_is_block) handler = try parse_block(state)
+            else {
+                fallback :: try parse_fallback(state, BindingPowerScalar(0))
+                handler = fallback.body
+                handler_is_block = !fallback.expression
+            }
             left = try ast.add_catch_expr(state.builder, ast.Span{
                 start = state.tokens[expression_start].span.start,
                 end = state.tokens[state.next_token - 1].span.end,

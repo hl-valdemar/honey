@@ -1,0 +1,296 @@
+import "@tests/support"
+
+fallback_returns_preserve_function_targets_and_laziness test {
+    context := try support.init("fallback_returns_preserve_function_targets_and_laziness")
+    defer support.deinit(&context)
+    try support.check_text(&context, "optional_returns",
+        `subject proc(present bool, calls @mut i16) ?i16 {
+        `    calls^ += 1
+        `    if (present) return some!(i16(7))
+        `    return null
+        `}
+        `forward proc(present bool, calls @mut i16) ?i16 {
+        `    value :: subject(present, calls) orelse return null
+        `    return some!(value + 1)
+        `}
+        `consume proc(_ i16, _ i16) void {}
+        `visit proc(present bool, calls @mut i16, trace @mut i16) void {
+        `    defer trace^ += 10
+        `    consume(subject(present, calls) orelse return, 2)
+        `    trace^ += 1
+        `}
+        `evaluate proc() i16 {
+        `    calls i16 := 0
+        `    trace i16 := 0
+        `    if ((forward(true, &calls) orelse 0) != 8) return -1
+        `    if ((forward(false, &calls) orelse 9) != 9) return -2
+        `    visit(true, &calls, &trace)
+        `    visit(false, &calls, &trace)
+        `    if (calls != 4 or trace != 21) return -3
+        `    _ = subject(true, &calls) orelse unreachable
+        `    return calls
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 5 or $(evaluate()) != 5) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+fallback_catch_captures_rethrows_and_returns test {
+    context := try support.init("fallback_catch_captures_rethrows_and_returns")
+    defer support.deinit(&context)
+    try support.check_text(&context, "catch_returns",
+        `Failure :: struct { code i16 }
+        `subject proc(ok bool, calls @mut i16) i16 ! Failure {
+        `    calls^ += 1
+        `    if (ok) return 7
+        `    return Failure{ code = 13 }
+        `}
+        `forward proc(ok bool, calls @mut i16, trace @mut i16) i16 ! Failure {
+        `    defer trace^ += 10
+        `    value :: subject(ok, calls) catch |err| return err
+        `    return value + 1
+        `}
+        `recover proc(ok bool, calls @mut i16) i16 {
+        `    value :: subject(ok, calls) catch |err| return err.code
+        `    return value
+        `}
+        `visit proc(ok bool, calls @mut i16, trace @mut i16) void {
+        `    _ = subject(ok, calls) catch |_|
+        `        return
+        `    trace^ += 1
+        `}
+        `evaluate proc() i16 {
+        `    calls i16 := 0
+        `    trace i16 := 0
+        `    if ((forward(true, &calls, &trace) catch 0) != 8) return -1
+        `    if ((forward(false, &calls, &trace) catch |err| err.code) != 13) return -2
+        `    if (recover(true, &calls) != 7 or recover(false, &calls) != 13) return -3
+        `    visit(true, &calls, &trace)
+        `    visit(false, &calls, &trace)
+        `    if (calls != 6 or trace != 21) return -4
+        `    _ = subject(true, &calls) catch unreachable
+        `    return calls
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 7 or $(evaluate()) != 7) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+fallback_loop_transfers_keep_enclosing_targets_and_cleanup test {
+    context := try support.init("fallback_loop_transfers_keep_enclosing_targets_and_cleanup")
+    defer support.deinit(&context)
+    try support.check_text(&context, "loop_transfers",
+        `Error :: enum { failed }
+        `missing proc() ?i16 { return null }
+        `fail proc() i16 ! Error { return .failed }
+        `evaluate proc() i16 {
+        `    trace i16 := 0
+        `    while true {
+        `        defer trace += 1
+        `        _ = missing() orelse
+        `            break
+        `        trace = -100
+        `    }
+        `    while true {
+        `        defer trace += 2
+        `        _ = fail() catch break
+        `        trace = -100
+        `    }
+        `    for (0..2) |_| {
+        `        defer trace += 3
+        `        _ = missing() orelse continue
+        `        trace = -100
+        `    }
+        `    for (0..2) |_| {
+        `        defer trace += 4
+        `        _ = fail() catch continue
+        `        trace = -100
+        `    }
+        `    index i16 := 0
+        `    outer: while index < 2 : index += 1 {
+        `        defer trace += 10
+        `        while true {
+        `            defer trace += 1
+        `            _ = missing() orelse continue :outer
+        `        }
+        `    }
+        `    outer: while true {
+        `        defer trace += 20
+        `        for (0..2) |_| {
+        `            defer trace += 2
+        `            _ = fail() catch break :outer
+        `        }
+        `    }
+        `    if (index != 2) return -1
+        `    return trace
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 61 or $(evaluate()) != 61) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+fallback_yields_and_nested_expression_terminators test {
+    context := try support.init("fallback_yields_and_nested_expression_terminators")
+    defer support.deinit(&context)
+    try support.check_text(&context, "yield_targets_and_delimiters",
+        `Error :: enum { failed }
+        `missing proc() ?i16 { return null }
+        `fail proc() i16 ! Error { return .failed }
+        `fail_void proc() void ! Error { return .failed }
+        `pair proc(left i16, right i16) i16 { return left + right }
+        `evaluate proc() i16 {
+        `    a :: missing() orelse yield i16(2)
+        `    b :: fail() catch |_| yield i16(3)
+        `    c :: pair(missing() orelse yield i16(4), fail() catch yield i16(5))
+        `    values :: [missing() orelse yield i16(6), fail() catch yield i16(7)]
+        `    d :: (missing() orelse yield i16(8))
+        `    trace i16 := 0
+        `    outer i16 :: result: {
+        `        defer trace += 10
+        `        _ = fail() catch yield :result i16(9)
+        `        yield -100
+        `    }
+        `    other i16 :: result: {
+        `        defer trace += 20
+        `        _ = missing() orelse yield :result i16(10)
+        `        yield -100
+        `    }
+        `    fail_void() catch yield
+        `    trace += 1
+        `    return a + b + c + values[0] + values[1] + d + outer + other + trace
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 85 or $(evaluate()) != 85) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+fallback_completing_statements_keep_lazy_and_sibling_boundaries test {
+    context := try support.init("fallback_completing_statements_keep_lazy_and_sibling_boundaries")
+    defer support.deinit(&context)
+    try support.check_text(&context, "statement_bodies",
+        `Error :: enum { failed }
+        `optional proc(ok bool, calls @mut i16) ?i16 {
+        `    calls^ += 1
+        `    if (ok) return 7
+        `    return null
+        `}
+        `fallible proc(ok bool, calls @mut i16) void ! Error {
+        `    calls^ += 1
+        `    if (ok) return
+        `    return .failed
+        `}
+        `branch proc(flag bool) i16 {
+        `    calls i16 := 0
+        `    if (flag) fallible(false, &calls) catch return 1 else return 2
+        `    return 3
+        `}
+        `optional_branch proc(flag bool) i16 {
+        `    calls i16 := 0
+        `    if (flag) optional(false, &calls) orelse return 4 else return 5
+        `    return 6
+        `}
+        `evaluate proc() i16 {
+        `    calls i16 := 0
+        `    trace i16 := 0
+        `    _ = optional(true, &calls) orelse yield i16(100)
+        `    trace = optional(false, &calls) orelse yield i16(2)
+        `    trace += 1
+        `    fallible(true, &calls) catch trace += 100
+        `    fallible(false, &calls) catch trace += 4
+        `    trace += 1
+        `    trace += optional(false, &calls) orelse if (trace == 8) yield i16(2) else yield i16(-100)
+        `    fallible(false, &calls) catch while (trace < 12) trace += 1
+        `    fallible(false, &calls) catch for (0..2) |_| trace += 1
+        `    fallible(false, &calls) catch match true { true: trace += 2, false: trace = -100 }
+        `    if (calls != 8 or trace != 16) return -1
+        `    return trace
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 16 or $(evaluate()) != 16) return 1
+        `    if (branch(true) != 1 or branch(false) != 2) return 2
+        `    if (optional_branch(true) != 4 or optional_branch(false) != 5) return 3
+        `    if ($(branch(true)) != 1 or $(optional_branch(false)) != 5) return 4
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+fallback_expression_precedence_chaining_and_records_stay_intact test {
+    context := try support.init("fallback_expression_precedence_chaining_and_records_stay_intact")
+    defer support.deinit(&context)
+    try support.check_text(&context, "expression_fallbacks",
+        `Error :: enum { failed }
+        `Item :: struct { value i16 }
+        `missing proc() ?i16 { return null }
+        `nested proc() ??i16 { return null }
+        `fail proc() i16 ! Error { return .failed }
+        `missing_item proc() ?Item { return null }
+        `fail_item proc() Item ! Error { return .failed }
+        `evaluate proc() i16 {
+        `    a i16 :: missing() orelse 2 + 3 * 4
+        `    b i16 :: fail() catch 2 + 3 * 4
+        `    c i16 :: missing() orelse if (true) 5 else 100
+        `    d i16 :: fail() catch if (false) 100 else 6
+        `    e i16 :: nested() orelse missing() orelse i16(7)
+        `    f i16 :: fail() catch fail() catch i16(8)
+        `    first Item :: missing_item() orelse { value = 9 }
+        `    second Item :: fail_item() catch Item{ value = 10 }
+        `    present ?i16 :: 11
+        `    if ((present orelse 100 + 2) != 11) return -1
+        `    return a + b + c + d + e + f + first.value + second.value
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 73 or $(evaluate()) != 73) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+fallback_invalid_targets_and_result_types_report_diagnostics test {
+    context := try support.init("fallback_invalid_targets_and_result_types_report_diagnostics")
+    defer support.deinit(&context)
+    try support.check_text(&context, "break_without_loop",
+        `main proc() i32 { value ?i32 :: null
+        `    return value orelse break }
+        , support.Expected{ stdout = "", diagnostic = "break requires an enclosing loop" })
+    try support.check_text(&context, "continue_without_loop",
+        `Error :: enum { failed }
+        `fail proc() i32 ! Error { return .failed }
+        `main proc() i32 { return fail() catch continue }
+        , support.Expected{ stdout = "", diagnostic = "continue requires an enclosing loop" })
+    try support.check_text(&context, "unknown_yield_target",
+        `main proc() i32 { value ?i32 :: null
+        `    return value orelse yield :missing 0 }
+        , support.Expected{ stdout = "", diagnostic = "label does not name an enclosing control-flow target" })
+    try support.check_text(&context, "bare_return_nonvoid",
+        `main proc() i32 { value ?i32 :: null
+        `    return value orelse return }
+        , support.Expected{ stdout = "", diagnostic = "return does not match the function result type" })
+    try support.check_text(&context, "bare_yield_nonvoid",
+        `Error :: enum { failed }
+        `fail proc() i32 ! Error { return .failed }
+        `main proc() i32 { return fail() catch yield }
+        , support.Expected{ stdout = "", diagnostic = "yield does not match the value block result type" })
+}
+
+fallback_taken_unreachable_traps test {
+    context := try support.init("fallback_taken_unreachable_traps")
+    defer support.deinit(&context)
+    try support.check_text(&context, "optional_unreachable",
+        `main proc() i32 { value ?i32 :: null
+        `    return value orelse unreachable }
+        , support.Expected{ stdout = "", diagnostic = "reached unreachable statement" })
+    try support.check_text(&context, "catch_unreachable",
+        `Error :: enum { failed }
+        `fail proc() i32 ! Error { return .failed }
+        `main proc() i32 { return fail() catch unreachable }
+        , support.Expected{ stdout = "", diagnostic = "reached unreachable statement" })
+}
