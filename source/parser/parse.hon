@@ -34,6 +34,7 @@ State :: struct {
     allow_bit_or bool = true
     match_arm_body bool = false
     guard_depth usize = maxval!(usize)
+    pattern_depth usize = maxval!(usize)
 }
 
 @hide:file
@@ -333,6 +334,13 @@ parse_block proc(state @mut State) ast.NodeId ! ParseError {
 
 @hide:file
 parse_statement proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
+    if (next_is(state, .ident) and next_n_is(state, 1, .colon)
+        and (next_n_is(state, 2, .while) or next_n_is(state, 2, .for) or next_n_is(state, 2, .inline))) {
+        name :: try parse_label_name(state)
+        loop :: if (next_is(state, .while)) try parse_while(state, allow_else) else try parse_for(state, allow_else)
+        ast.set_label(state.builder, loop, name)
+        return loop
+    }
     if (
         next_is(state, .ident)
         and (next_n_is(state, 1, .ident)
@@ -421,28 +429,40 @@ parse_return proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
 @hide:file
 parse_yield proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
     keyword :: try consume(state, .yield)
+    name :: try parse_control_label(state)
     if (
         next_is(state, .newline) or next_is(state, .close_curly) or next_is(state, .eof)
         or (state.match_arm_body and next_is(state, .comma))
         or (allow_else and next_is(state, .else))
-    ) return try ast.add_yield_stmt(state.builder, keyword.span, null)
+    ) {
+        id :: try ast.add_yield_stmt(state.builder, ast.Span{
+            start = keyword.span.start,
+            end = state.tokens[state.next_token - 1].span.end,
+            source = keyword.span.source,
+        }, null)
+        if (name) |label| ast.set_control_label(state.builder, id, label)
+        return id
+    }
     value :: try parse_expr(state)
     if (
         !next_is(state, .newline) and !next_is(state, .close_curly) and !next_is(state, .eof)
         and !(allow_else and next_is(state, .else))
         and !(state.match_arm_body and next_is(state, .comma))
     ) return .unexpected_token
-    return try ast.add_yield_stmt(state.builder, ast.Span{
+    id :: try ast.add_yield_stmt(state.builder, ast.Span{
         start = keyword.span.start,
         end = state.tokens[state.next_token - 1].span.end,
         source = keyword.span.source,
     }, value)
+    if (name) |label| ast.set_control_label(state.builder, id, label)
+    return id
 }
 
 @hide:file
 parse_loop_control proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
     keyword :: current(state)
     state.next_token += 1
+    name ?ast.NodeId :: if (keyword.kind == .unreachable) null else try parse_control_label(state)
     if (
         !next_is(state, .newline)
         and !next_is(state, .close_curly)
@@ -451,12 +471,18 @@ parse_loop_control proc(state @mut State, allow_else bool) ast.NodeId ! ParseErr
         and !(state.match_arm_body and next_is(state, .comma))
     ) return .unexpected_token
 
-    if (keyword.kind == .break)
-        return try ast.add_break_stmt(state.builder, keyword.span)
-    if (keyword.kind == .unreachable)
-        return try ast.add_unreachable_stmt(state.builder, keyword.span)
-
-    return try ast.add_continue_stmt(state.builder, keyword.span)
+    span :: ast.Span{
+        start = keyword.span.start,
+        end = state.tokens[state.next_token - 1].span.end,
+        source = keyword.span.source,
+    }
+    if (keyword.kind == .unreachable) return try ast.add_unreachable_stmt(state.builder, span)
+    id :: if (keyword.kind == .break)
+        try ast.add_break_stmt(state.builder, span)
+    else
+        try ast.add_continue_stmt(state.builder, span)
+    if (name) |label| ast.set_control_label(state.builder, id, label)
+    return id
 }
 
 @hide:file
@@ -1206,6 +1232,14 @@ parse_match proc(state @mut State) ast.NodeId ! ParseError {
 }
 
 @hide:file
+parse_match_pattern proc(state @mut State) ast.NodeId ! ParseError {
+    previous :: state.pattern_depth
+    state.pattern_depth = state.paren_depth
+    defer state.pattern_depth = previous
+    return try parse_guard_expr(state)
+}
+
+@hide:file
 parse_match_arm proc(state @mut State) ast.NodeId ! ParseError {
     start :: current(state).span
     patterns arraylist.ArrayList(ast.NodeId) := arraylist.init(state.allocator)
@@ -1219,7 +1253,7 @@ parse_match_arm proc(state @mut State) ast.NodeId ! ParseError {
     if (catch_all) state.next_token += 1
     else if (!is_inline) {
         while true {
-            try arraylist.append(&patterns, try parse_guard_expr(state))
+            try arraylist.append(&patterns, try parse_match_pattern(state))
             if (!next_is(state, .comma)) break
             state.next_token += 1
             skip_newlines(state)
@@ -1255,7 +1289,9 @@ parse_match_arm proc(state @mut State) ast.NodeId ! ParseError {
     }
     body ast.NodeId := undefined
     expression := false
-    if (statement_body or named_binding_starts(state)) {
+    if (statement_body or named_binding_starts(state)
+        or (next_is(state, .ident) and next_n_is(state, 1, .colon)
+            and (next_n_is(state, 2, .while) or next_n_is(state, 2, .for) or next_n_is(state, 2, .inline)))) {
         body = try parse_arm(state, false)
     } else {
         value :: try parse_expr(state)
@@ -1587,8 +1623,14 @@ parse_expr_bp proc(state @mut State, min_bp BindingPowerScalar) ast.NodeId ! Par
             state.next_token += 1
             capture :: try parse_error_capture(state)
             skip_operand_newlines(state)
-            handler_is_block :: next_is(state, .open_curly)
-            handler :: if (handler_is_block) try parse_block(state) else try parse_expr_bp(state, BindingPowerScalar(0))
+            labeled_block :: next_is(state, .ident) and next_n_is(state, 1, .colon) and next_n_is(state, 2, .open_curly)
+            handler_is_block :: next_is(state, .open_curly) or labeled_block
+            handler ast.NodeId := undefined
+            if (labeled_block) {
+                name :: try parse_label_name(state)
+                handler = try parse_block(state)
+                ast.set_label(state.builder, handler, name)
+            } else handler = if (handler_is_block) try parse_block(state) else try parse_expr_bp(state, BindingPowerScalar(0))
             left = try ast.add_catch_expr(state.builder, ast.Span{
                 start = state.tokens[expression_start].span.start,
                 end = state.tokens[state.next_token - 1].span.end,
@@ -1943,6 +1985,42 @@ decode_character proc(text []u8) ?u64 {
 }
 
 @hide:file
+parse_label_name proc(state @mut State) ast.NodeId ! ParseError {
+    token :: try consume(state, .ident)
+    _ = try consume(state, .colon)
+    return try ast.add_identifier(state.builder, token.span, token.data.str_id)
+}
+
+@hide:file
+parse_control_label proc(state @mut State) ?ast.NodeId ! ParseError {
+    if (!next_is(state, .colon)) return null
+    state.next_token += 1
+    token :: try consume(state, .ident)
+    return try ast.add_identifier(state.builder, token.span, token.data.str_id)
+}
+
+@hide:file
+parse_labeled_expr proc(state @mut State) ast.NodeId ! ParseError {
+    start :: current(state).span
+    name :: try parse_label_name(state)
+    body ast.NodeId := undefined
+    if (next_is(state, .open_curly)) body = try parse_block(state)
+    else {
+        if (!next_is(state, .match) and !next_is(state, .if)) return .unexpected_token
+        value :: try parse_primary(state)
+        statement :: try ast.add_yield_stmt(state.builder, ast.builder_span(state.builder, value), value)
+        statements [1]ast.NodeId :: [statement]
+        body = try ast.add_block(state.builder, ast.builder_span(state.builder, value), statements[..])
+    }
+    ast.set_label(state.builder, body, name)
+    return try ast.add_block_expr(state.builder, ast.Span{
+        start = start.start,
+        end = ast.builder_span(state.builder, body).end,
+        source = start.source,
+    }, body)
+}
+
+@hide:file
 parse_primary proc(state @mut State) ast.NodeId ! ParseError {
     token :: current(state)
     match token.kind {
@@ -2057,6 +2135,9 @@ parse_primary proc(state @mut State) ast.NodeId ! ParseError {
             return try ast.add_literal(state.builder, .undefined, token.span)
         }
         .ident: {
+            if (next_n_is(state, 1, .colon) and state.paren_depth != state.pattern_depth
+                and (next_n_is(state, 2, .open_curly) or next_n_is(state, 2, .match) or next_n_is(state, 2, .if)))
+                return try parse_labeled_expr(state)
             state.next_token += 1
             return try ast.add_identifier(state.builder, token.span, token.data.str_id)
         }

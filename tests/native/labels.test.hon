@@ -1,0 +1,459 @@
+import "@tests/support"
+
+named_yield_copies_before_cleanup_and_bypasses_inner_results test {
+    context := try support.init("named_yield_copies_before_cleanup_and_bypasses_inner_results")
+    defer support.deinit(&context)
+    try support.check_text(&context, "copy_and_bypass",
+        `Item :: struct { values [1]mut i16 }
+        `evaluate proc() i16 {
+        `    trace i16 := 0
+        `    source Item := { values = [42] }
+        `    saved Item :: result: {
+        `        defer trace = trace * 10 + 1
+        `        inner i32 :: {
+        `            defer trace = trace * 10 + 2
+        `            while true {
+        `                defer source.values[0] = 0
+        `                yield :result source
+        `            }
+        `        }
+        `        _ = inner
+        `        yield source
+        `    }
+        `    if (source.values[0] != 0 or trace != 21) return -1
+        `    return saved.values[0]
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 42 or $(evaluate()) != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_yield_targets_match_arms_and_catch_handlers test {
+    context := try support.init("named_yield_targets_match_arms_and_catch_handlers")
+    defer support.deinit(&context)
+    try support.check_text(&context, "match_and_catch",
+        `Error :: enum { failed }
+        `fail proc() i16 ! Error { return .failed }
+        `choose proc(flag bool) i16 {
+        `    return result: match flag {
+        `        true: arm: {
+        `            inner i32 :: { yield :result i16(40) }
+        `            _ = inner
+        `            yield :arm 1
+        `        },
+        `        false: 10,
+        `    }
+        `}
+        `evaluate proc() i16 {
+        `    value :: fail() catch recovery: {
+        `        inner i32 :: { yield :recovery i16(2) }
+        `        _ = inner
+        `        yield 1
+        `    }
+        `    return choose(true) + value + choose(false) - 10
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 42 or $(evaluate()) != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_bare_yield_and_sibling_label_reuse test {
+    context := try support.init("named_bare_yield_and_sibling_label_reuse")
+    defer support.deinit(&context)
+    try support.check_text(&context, "bare_and_siblings",
+        `evaluate proc() i16 {
+        `    trace i16 := 0
+        `    done: {
+        `        defer trace += 1
+        `        inner i32 :: { yield :done }
+        `        _ = inner
+        `        trace = -100
+        `    }
+        `    done: { trace += 2
+        `        yield :done }
+        `    value i16 :: done: if (trace == 3) 39 else 0
+        `    return trace + value
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 42 or $(evaluate()) != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_loop_transfers_run_cleanup_and_outer_updates test {
+    context := try support.init("named_loop_transfers_run_cleanup_and_outer_updates")
+    defer support.deinit(&context)
+    try support.check_text(&context, "loop_transfers",
+        `evaluate proc() i16 {
+        `    index i16 := 0
+        `    limit i16 :: 3
+        `    trace i16 := 0
+        `    outer: while index < limit : index += 1 {
+        `        defer trace += 10
+        `        for (0..2) |inner| {
+        `            defer trace += 1
+        `            if (inner == 0) continue :outer
+        `            trace = -100
+        `        }
+        `    }
+        `    if (index != 3 or trace != 33) return -1
+        `    count i16 := 0
+        `    outer: while true {
+        `        inner i16 :: { while true { break :outer } }
+        `        count += inner
+        `    }
+        `    outer: for (0..4) |i| {
+        `        for (0..4) |j| {
+        `            if (i == 2 and j == 1) break :outer
+        `            count += 1
+        `        }
+        `    }
+        `    if (count != 9) return -2
+        `    values [3]i16 :: [1, 2, 3]
+        `    outer: for (values) |value| {
+        `        while true {
+        `            count += value
+        `            continue :outer
+        `        }
+        `    }
+        `    return trace + count - 6
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 42 or $(evaluate()) != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_exits_preserve_generic_result_context test {
+    context := try support.init("named_exits_preserve_generic_result_context")
+    defer support.deinit(&context)
+    try support.check_text(&context, "generic_context",
+        `answer proc($T type) T { return 42 }
+        `choose proc($T type) T {
+        `    return result: {
+        `        inner bool :: { yield :result answer() }
+        `        _ = inner
+        `        yield answer()
+        `    }
+        `}
+        `main proc() i32 {
+        `    if (choose(i16) != 42 or $(choose(i16)) != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_type_and_metadata_transfers test {
+    context := try support.init("named_type_and_metadata_transfers")
+    defer support.deinit(&context)
+    try support.check_text(&context, "type_and_metadata",
+        `Config :: struct { child type, count usize }
+        `Selected proc() type {
+        `    chosen type :: result: {
+        `        inner i32 :: { yield :result i16 }
+        `        _ = inner
+        `        yield bool
+        `    }
+        `    config Config := { child = bool, count = 0 }
+        `    outer: while true {
+        `        for (0..3) |index| {
+        `            config.count += 1
+        `            if (index == 1) { config.child = chosen
+        `                break :outer }
+        `        }
+        `    }
+        `    if (config.count != 2) return bool
+        `    return config.child
+        `}
+        `main proc() i32 {
+        `    value Selected() :: 42
+        `    if (value != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_inline_loop_transfers test {
+    context := try support.init("named_inline_loop_transfers")
+    defer support.deinit(&context)
+    try support.check_text(&context, "inline_transfers",
+        `evaluate proc() i16 {
+        `    count i16 := 0
+        `    outer: inline for (0..4) |i| {
+        `        inline for (0..3) |j| {
+        `            if (i == 2 and j == 1) break :outer
+        `            count += 1
+        `        }
+        `    }
+        `    if (count != 7) return -1
+        `    outer: while true {
+        `        inline for (0..2) |i| {
+        `            count += i16(i)
+        `            if (i == 1) break :outer
+        `        }
+        `    }
+        `    outer: inline for (0..3) |_| {
+        `        inline for (0..2) |_| { continue :outer }
+        `        count = -100
+        `    }
+        `    return count + 34
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 42 or $(evaluate()) != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_exits_reject_unknown_non_enclosing_and_wrong_kinds test {
+    context := try support.init("named_exits_reject_unknown_non_enclosing_and_wrong_kinds")
+    defer support.deinit(&context)
+    unknown [][]u8 :: [
+        `main proc() i32 { return { yield :missing 0 } }
+        ,
+        `main proc() i32 { while true { break :missing }
+        `    return 0 }
+        ,
+        `main proc() i32 { while true { continue :missing }
+        `    return 0 }
+        ,
+        `main proc() i32 { done: { yield :done }
+        `    yield :done 0 }
+        ,
+    ]
+    for (unknown) |source| {
+        try support.check_text(&context, "unknown_target", source,
+            support.Expected{ stdout = "", diagnostic = "label does not name an enclosing control-flow target" })
+    }
+    wrong_kind [][]u8 :: [
+        `main proc() i32 { return { loop: while true { yield :loop 0 } } }
+        ,
+        `main proc() i32 { return result: { break :result
+        `    yield 0 } }
+        ,
+        `main proc() i32 { return result: { continue :result
+        `    yield 0 } }
+        ,
+    ]
+    for (wrong_kind) |source| {
+        try support.check_text(&context, "wrong_target_kind", source,
+            support.Expected{ stdout = "", diagnostic = "label names the wrong kind of control-flow target" })
+    }
+}
+
+named_exits_reject_duplicate_labels_and_incompatible_results test {
+    context := try support.init("named_exits_reject_duplicate_labels_and_incompatible_results")
+    defer support.deinit(&context)
+    try support.check_text(&context, "duplicate_label",
+        `main proc() i32 { return result: { result: while true { yield :result 0 } } }
+        , support.Expected{ stdout = "", diagnostic = "duplicate enclosing control-flow label" })
+    incompatible [][]u8 :: [
+        `main proc() i32 { return result: { inner bool :: { yield :result true }
+        `    _ = inner
+        `    yield 0 } }
+        ,
+        `main proc() i32 { return result: { inner bool :: { yield :result }
+        `    _ = inner
+        `    yield 0 } }
+        ,
+    ]
+    for (incompatible) |source| {
+        try support.check_text(&context, "incompatible_named_result", source,
+            support.Expected{ stdout = "", diagnostic = "yield does not match the value block result type" })
+    }
+    try support.check_text(&context, "missing_named_result",
+        `choose proc(flag bool) i32 { return result: { if (flag) yield :result 0 } }
+        `main proc() i32 { return choose(false) }
+        , support.Expected{ stdout = "", diagnostic = "nonvoid value block can finish without yielding a value" })
+}
+
+named_exits_cannot_escape_cleanup test {
+    context := try support.init("named_exits_cannot_escape_cleanup")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        `main proc() i32 { return result: { defer { yield :result 1 }
+        `    yield 0 } }
+        ,
+        `main proc() i32 { outer: while true { defer { break :outer }
+        `    break }
+        `    return 0 }
+        ,
+        `main proc() i32 { outer: while true { defer { continue :outer }
+        `    break }
+        `    return 0 }
+        ,
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "cleanup_escape", source,
+            support.Expected{ stdout = "", diagnostic = "label does not name an enclosing control-flow target" })
+    }
+}
+
+named_yields_preserve_optional_and_fallible_results test {
+    context := try support.init("named_yields_preserve_optional_and_fallible_results")
+    defer support.deinit(&context)
+    try support.check_text(&context, "wrapped_results",
+        `Error :: enum { failed }
+        `fallible proc(failed bool) i16 ! Error {
+        `    return result: {
+        `        inner bool :: {
+        `            if (failed) yield :result .failed
+        `            yield :result i16(42)
+        `        }
+        `        _ = inner
+        `        yield 0
+        `    }
+        `}
+        `optional proc(present bool) ?i16 {
+        `    return result: {
+        `        inner bool :: {
+        `            if (present) yield :result i16(42)
+        `            yield :result null
+        `        }
+        `        _ = inner
+        `        yield null
+        `    }
+        `}
+        `evaluate proc() i16 {
+        `    empty: {}
+        `    defer { local: { yield :local } }
+        `    if ((fallible(false) catch 0) != 42) return -1
+        `    if ((fallible(true) catch 7) != 7) return -2
+        `    if ((optional(true) orelse 0) != 42) return -3
+        `    if (optional(false) != null) return -4
+        `    return 42
+        `}
+        `main proc() i32 {
+        `    if (evaluate() != 42 or $(evaluate()) != 42) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_catch_blocks_preserve_trailing_operator_precedence test {
+    context := try support.init("named_catch_blocks_preserve_trailing_operator_precedence")
+    defer support.deinit(&context)
+    try support.check_text(&context, "catch_precedence",
+        `Error :: enum { failed }
+        `compute proc(failed bool) i32 ! Error {
+        `    if (failed) return .failed
+        `    return 1
+        `}
+        `main proc() i32 {
+        `    first :: compute(false) catch recovery: { yield :recovery 2 } - 1
+        `    second :: compute(true) catch recovery: { yield :recovery 2 } - 1
+        `    if (first != 0 or second != 1) return 1
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_result_flow_follows_assignment_evaluation_order test {
+    context := try support.init("named_result_flow_follows_assignment_evaluation_order")
+    defer support.deinit(&context)
+    try support.check_text(&context, "assignment_order",
+        `main proc() i32 {
+        `    values [1]mut i32 := [0]
+        `    return result: {
+        `        loop: while true {
+        `            values[{ yield :result 0 }] = { break :loop }
+        `        }
+        `    }
+        `}
+        , support.Expected{ stdout = "", diagnostic = "nonvoid value block can finish without yielding a value" })
+}
+
+named_runtime_exits_survive_inline_expansion test {
+    context := try support.init("named_runtime_exits_survive_inline_expansion")
+    defer support.deinit(&context)
+    try support.check_text(&context, "runtime_inline_exits",
+        `walk proc(stop bool) i32 {
+        `    outer: while true {
+        `        inline for (0..1) |_| { if (stop) break :outer }
+        `        return 1
+        `    }
+        `    return 0
+        `}
+        `skip proc(stop bool) i32 {
+        `    index i32 := 0
+        `    outer: while (index < 2): index += 1 {
+        `        inline for (0..1) |_| { if (stop) continue :outer }
+        `        return 1
+        `    }
+        `    return 0
+        `}
+        `main proc() i32 {
+        `    if (walk(true) != 0 or walk(false) != 1) return 1
+        `    if (skip(true) != 0 or skip(false) != 1) return 2
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+named_outer_yield_stops_inline_match_expansion test {
+    context := try support.init("named_outer_yield_stops_inline_match_expansion")
+    defer support.deinit(&context)
+    try support.check_text(&context, "inline_match_outer_yield",
+        `walk proc(stop bool) i32 {
+        `    return result: {
+        `        inline for (0..1) |_| {
+        `            match true { true: { yield :result 0 }, false: {} }
+        `            if (stop) break
+        `        }
+        `        yield 1
+        `    }
+        `}
+        `main proc() i32 { return walk(true) }
+        , support.Expected{ stdout = "" })
+}
+
+named_runtime_targets_survive_metadata_residualization test {
+    context := try support.init("named_runtime_targets_survive_metadata_residualization")
+    defer support.deinit(&context)
+    sources [][]u8 :: [
+        `main proc() i32 {
+        `    outer: while true {
+        `        T type := bool
+        `        for (0..1) |_| { T = i32
+        `            break :outer }
+        `        value T :: 1
+        `        return value
+        `    }
+        `    return 0
+        `}
+        ,
+        `main proc() i32 {
+        `    return result: {
+        `        T type := bool
+        `        for (0..1) |_| { T = i32
+        `            yield :result 0 }
+        `        value T :: 1
+        `        yield value
+        `    }
+        `}
+        ,
+    ]
+    for (sources) |source| {
+        try support.check_text(&context, "metadata_runtime_target", source, support.Expected{ stdout = "" })
+    }
+}
+
+named_type_yield_is_inferred_inside_another_yield_operand test {
+    context := try support.init("named_type_yield_is_inferred_inside_another_yield_operand")
+    defer support.deinit(&context)
+    try support.check_text(&context, "nested_type_yield",
+        `main proc() i32 {
+        `    T :: result: { yield { yield :result i32 } }
+        `    U :: { yield i32 }
+        `    status T :: 0
+        `    other U :: 0
+        `    return status + other
+        `}
+        , support.Expected{ stdout = "" })
+}

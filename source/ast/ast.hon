@@ -9,7 +9,8 @@
 #! bare '$' is a compile-time prefix with unary precedence; '$(' expr ')' retains primary precedence. 'orelse' canonicalizes to an optional match.
 #! value expressions also accept 'if' guard ['|' identifier '|'] expr 'else' expr, canonicalized to matches; else is required.
 #! bare braces containing statement syntax form a value block; contextual record literals keep their initializer grammar.
-#! 'yield' requires an expression on the same line and targets the nearest enclosing value construct, not a statement block.
+#! 'name: { statements }' is always a labeled value block; 'name: match ...' and 'name: if ...' canonicalize to labeled value blocks, and 'name: while ...' / 'name: for ...' label loops.
+#! 'yield' targets the nearest enclosing value construct, not a statement block; 'yield :name [expr]', 'break :name' and 'continue :name' select an enclosing labeled target.
 #! * block .... -> '{' {stmt} '}'
 #! * arm ...... -> block | stmt (single statements become canonical blocks)
 #! * match_arm -> (expr {',' expr} ['|' identifier '|'] | 'else') ':' (block | stmt | expr); arms are comma/newline separated.
@@ -1106,6 +1107,7 @@ add_while_stmt proc(
 ) NodeId ! mem.AllocError {
     extra :: try add_extra(builder, u32(no_node))
     _ = try add_extra(builder, u32(no_node))
+    _ = try add_extra(builder, u32(no_node))
     return try add_node(builder, Node{
         kind = .stmt_while,
         main = NodeData{ node_id = condition },
@@ -1141,6 +1143,7 @@ add_for_stmt proc(
     _ = try add_extra(builder, raw_index)
     _ = try add_extra(builder, pointer_flag)
     _ = try add_extra(builder, index_flag)
+    _ = try add_extra(builder, u32(no_node))
     return try add_node(builder, Node{
         kind = .stmt_for,
         main = NodeData{ node_id = iterable },
@@ -1482,6 +1485,43 @@ block_expr proc(tree @Tree, id NodeId) NodeId {
     node :: get_node(&tree.storage, id)
     debug.assert(node.kind == .expr_block)
     return node.main.node_id
+}
+
+#! returns target metadata, not a resolved variable or semantic child.
+label proc(tree @Tree, id NodeId) ?NodeId {
+    node :: get_node(&tree.storage, id)
+    return match node.kind {
+        .expr_block: label(tree, node.main.node_id)
+        .block: maybe_node_id(u32(node.main.node_id))
+        .stmt_while: maybe_node_id(tree.storage.extra.items[usize(node.data1.extra) + 2])
+        .stmt_for: maybe_node_id(tree.storage.extra.items[usize(node.data1.extra) + 4])
+        else: null
+    }
+}
+
+set_label proc(builder @mut Builder, id, name NodeId) void {
+    node :: get_node(&builder.storage, id)
+    match node.kind {
+        .expr_block: set_label(builder, node.main.node_id, name)
+        .block: builder.storage.nodes.items[usize(id)].main = NodeData{ node_id = name }
+        .stmt_while: builder.storage.extra.items[usize(node.data1.extra) + 2] = u32(name)
+        .stmt_for: builder.storage.extra.items[usize(node.data1.extra) + 4] = u32(name)
+        else: unreachable
+    }
+}
+
+control_label proc(tree @Tree, id NodeId) ?NodeId {
+    node :: get_node(&tree.storage, id)
+    return match node.kind {
+        .stmt_yield, .stmt_break, .stmt_continue: maybe_node_id(u32(node.data0.node_id))
+        else: null
+    }
+}
+
+set_control_label proc(builder @mut Builder, id, name NodeId) void {
+    node :: &builder.storage.nodes.items[usize(id)]
+    debug.assert(node.kind == .stmt_yield or node.kind == .stmt_break or node.kind == .stmt_continue)
+    node.data0 = NodeData{ node_id = name }
 }
 
 return_stmt proc(tree @Tree, id NodeId) ReturnView {
@@ -2197,7 +2237,7 @@ node_layout proc(node Node) NodeLayout {
             layout.direct_children = 3
             layout.extra_pointers = 4
             layout.extra_start = usize(node.data1.extra)
-            layout.extra_count = 2
+            layout.extra_count = 3
             layout.extra_children = 3
         }
         .stmt_if: {
@@ -2213,7 +2253,7 @@ node_layout proc(node Node) NodeLayout {
             layout.direct_children = 3
             layout.extra_pointers = 4
             layout.extra_start = usize(node.data1.extra)
-            layout.extra_count = 4
+            layout.extra_count = 5
             layout.extra_children = 3
         }
         .stmt_decl: {
@@ -2357,6 +2397,17 @@ clone_subtree proc(
         original_child :: NodeId(builder.storage.extra.items[layout.extra_start + i])
         value :: try clone_subtree(builder, original_child, mapping)
         builder.storage.extra.items[start + i] = u32(value)
+    }
+    if (original.kind == .block) {
+        name :: try clone_subtree(builder, original.main.node_id, mapping)
+        cloned.main = NodeData{ node_id = name }
+    } else if (original.kind == .stmt_yield or original.kind == .stmt_break or original.kind == .stmt_continue) {
+        name :: try clone_subtree(builder, original.data0.node_id, mapping)
+        cloned.data0 = NodeData{ node_id = name }
+    } else if (original.kind == .stmt_while or original.kind == .stmt_for) {
+        offset :: if (original.kind == .stmt_while) usize(2) else usize(4)
+        name :: NodeId(builder.storage.extra.items[layout.extra_start + offset])
+        builder.storage.extra.items[start + offset] = u32(try clone_subtree(builder, name, mapping))
     }
     result :: try add_node(builder, cloned, span)
     mapping[usize(root)] = result

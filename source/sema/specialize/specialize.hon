@@ -92,6 +92,36 @@ deinit proc(result @mut Result) void {
 }
 
 @hide:file
+ControlKind :: enum { value, loop }
+
+@hide:file
+ControlTarget :: struct {
+    owner ast.NodeId
+    kind ControlKind
+    annotation ast.NodeId = no_node
+    previous ?@mut ControlTarget = null
+    cleanup_depth usize = 0
+    value ast.NodeId = no_node
+    runtime bool = false
+}
+
+@hide:file
+find_control_target proc(
+    state @State, first ?@mut ControlTarget, name ?ast.NodeId, kind ControlKind,
+) ?@mut ControlTarget {
+    current := first
+    while (current) |target| {
+        if (name) |label| {
+            if (ast.label(&state.tree, target.owner)) |candidate| {
+                if (ast.name_id(&state.tree, label) == ast.name_id(&state.tree, candidate)) return target
+            }
+        } else if (target.kind == kind) return target
+        current = target.previous
+    }
+    return null
+}
+
+@hide:file
 State :: struct {
     allocator mem.Allocator
     builder @mut ast.Builder
@@ -117,6 +147,9 @@ State :: struct {
     value_expansion_depth usize = 0
     return_type ast.NodeId = no_node
     yield_type ast.NodeId = no_node
+    control_target ?@mut ControlTarget = null
+    inline_loop ast.NodeId = no_node
+    inline_yield_owner ast.NodeId = no_node
     demand_depth usize = 0
     snapshot_uninitialized bool = false
     undefined_initializer ast.NodeId = no_node
@@ -612,15 +645,18 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
     class :: ast.node_class(&state.tree, id)
     saved_return :: state.return_type
     saved_yield :: state.yield_type
+    saved_target :: state.control_target
     defer {
         state.return_type = saved_return
         state.yield_type = saved_yield
+        state.control_target = saved_target
     }
     if (class == .function) {
         # dependent annotations and reflection bodies belong to concrete instances.
         if (usize(id) < state.original_count and template(state, id)) return
         state.return_type = ast.function_decl(&state.tree, id).return_type
         state.yield_type = no_node
+        state.control_target = null
         if (!ast.function_external(&state.tree, id)
             and type_local_storage(&state.tree, state.bindings.items,
                 ast.function_decl(&state.tree, id).body, 0)
@@ -629,6 +665,15 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
             return
         }
     }
+    context := ControlTarget{
+        owner = id, kind = .value, annotation = expected, previous = state.control_target,
+    }
+    if (class == .statement) {
+        kind :: ast.stmt_kind(&state.tree, id)
+        if (kind == .while_stmt or kind == .for_stmt) context.kind = .loop
+        if (kind == .defer_stmt or kind == .errdefer_stmt) state.control_target = null
+    }
+    if (class != .block and ast.label(&state.tree, id) != null) state.control_target = &context
     if (class == .statement) {
         match ast.stmt_kind(&state.tree, id) {
             .declaration: {
@@ -650,7 +695,12 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
             .return_stmt, .yield_stmt: {
                 yielding :: ast.stmt_kind(&state.tree, id) == .yield_stmt
                 value :: if (yielding) ast.yield_stmt(&state.tree, id).value else ast.return_stmt(&state.tree, id).value
-                annotation :: if (yielding) state.yield_type else state.return_type
+                annotation := if (yielding) state.yield_type else state.return_type
+                if (yielding and ast.control_label(&state.tree, id) != null) {
+                    if (find_control_target(state, state.control_target, ast.control_label(&state.tree, id), .value)) |target|
+                        annotation = target.annotation
+                    else annotation = no_node
+                }
                 if (value) |operand| try expand_expected(state, operand, annotation)
                 return
             }
@@ -670,11 +720,16 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
     if (class == .expression and ast.expr_kind(&state.tree, id) == .block_expr) {
         body :: ast.block_expr(&state.tree, id)
         annotation :: if (expected != no_node) expected else try value_block_type(state, body, 0)
+        context.annotation = annotation
         if (is_type(state, annotation) or type_record_storage(state, annotation, 0)) {
-            selected :: try evaluate_type_value_block(state, id, annotation)
+            selected := try evaluate_type_value_block(state, id, annotation)
             if (selected == no_node) {
                 try reject_evaluation(state, id)
                 return
+            }
+            if (is_type(state, annotation)) {
+                selected = try ast.add_type_operand(state.builder, ast.node_span(&state.tree, id), selected, true)
+                try refresh(state)
             }
             try replace(state, id, selected)
             try refresh(state)
@@ -699,6 +754,7 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
         }
         if (statements.items.len != count) {
             replacement :: try ast.add_block(state.builder, ast.node_span(&state.tree, id), statements.items)
+            if (ast.label(&state.tree, id)) |name| ast.set_label(state.builder, replacement, name)
             try replace(state, id, replacement)
             try refresh(state)
         }
@@ -4898,12 +4954,9 @@ TypeExecution :: struct {
     view_identity ast.NodeId = no_node
     result_type ast.NodeId
     failed bool = false
-    yielded ast.NodeId = no_node
-    yield_type ast.NodeId = no_node
-    yield_depth usize = 0
-    cleanup_yield_depth usize = 0
+    control_target ?@mut ControlTarget = null
+    transfer_owner ast.NodeId = no_node
     cleanup_depth usize = 0
-    cleanup_loop_depth usize = 0
     evaluate_values bool = false
     # dispatch snapshots must retain match shape until ordinary arm validation.
     resolve_views bool = true
@@ -4915,6 +4968,45 @@ TypeExecution :: struct {
     residual_boundary usize = 0
     residual_body ast.NodeId = no_node
     residual_flow TypeFlow = .next
+}
+
+@hide:file
+execution_target proc(
+    state @mut State, execution @mut TypeExecution, statement ast.NodeId, kind ControlKind,
+) ?@mut ControlTarget ! Error {
+    name :: ast.control_label(&state.tree, statement)
+    if (find_control_target(state, execution.control_target, name, kind)) |target| {
+        if (target.cleanup_depth < execution.cleanup_depth) {
+            state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
+                .cleanup_control_flow, ast.node_span(&state.tree, statement))
+            return null
+        }
+        if (target.kind == kind) return target
+        state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
+            .invalid_label_target, ast.node_span(&state.tree, name?))
+        return null
+    }
+    code :: if (name != null) diagnostics.Code.unknown_label
+        else if (kind == .value) diagnostics.Code.yield_outside_block
+        else if (ast.stmt_kind(&state.tree, statement) == .break_stmt) diagnostics.Code.break_outside_loop
+        else diagnostics.Code.continue_outside_loop
+    state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
+        code, ast.node_span(&state.tree, statement))
+    return null
+}
+
+@hide:file
+execution_label_valid proc(state @mut State, execution @TypeExecution, owner ast.NodeId) bool ! Error {
+    name :: ast.label(&state.tree, owner)
+    if (name == null) return true
+    if (find_control_target(state, execution.control_target, name, .value)) |previous| {
+        if (previous.cleanup_depth == execution.cleanup_depth) {
+            state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
+                .duplicate_label, ast.node_span(&state.tree, name?))
+            return false
+        }
+    }
+    return true
 }
 
 # unique empty AST literals identify views in metadata_view_indices. owner teardown
@@ -5662,8 +5754,14 @@ residual_block proc(state @mut State, execution @mut TypeExecution, block ast.No
         if (!try type_control_step(state, statement)) return no_node
         kind :: ast.stmt_kind(&state.tree, statement)
         if ((kind == .break_stmt or kind == .continue_stmt) and execution.loop_depth > 0) {
-            execution.residual_flow = if (kind == .break_stmt) TypeFlow.break else TypeFlow.continue
-            break
+            selected :: find_control_target(state, execution.control_target, ast.control_label(&state.tree, statement), .loop)
+            if (selected != null and !selected?.runtime) {
+                target :: try execution_target(state, execution, statement, .loop)
+                if (target == null) return no_node
+                execution.transfer_owner = target?.owner
+                execution.residual_flow = if (kind == .break_stmt) TypeFlow.break else TypeFlow.continue
+                break
+            }
         }
         if (kind == .defer_stmt) {
             try arraylist.append(&cleanups, ResidualCleanup{ position = statements.items.len, statement = statement })
@@ -5733,11 +5831,20 @@ residual_block proc(state @mut State, execution @mut TypeExecution, block ast.No
                     if (snapshot == no_node) return no_node
                     try arraylist.append(&statements, try ast.add_expression_stmt(state.builder, snapshot))
                 } else {
+                    target := ControlTarget{
+                        owner = selected, kind = .value, previous = execution.control_target,
+                        cleanup_depth = execution.cleanup_depth, runtime = true,
+                    }
+                    execution.control_target = &target
+                    defer execution.control_target = target.previous
                     body :: try residual_block(state, execution, selected, boundary)
                     if (body == no_node) return no_node
                     value :: try ast.add_block_expr(state.builder, ast.node_span(&state.tree, expression), body)
                     try arraylist.append(&statements, try ast.add_expression_stmt(state.builder, value))
-                    if (execution.residual_flow == .yielded) execution.residual_flow = .next
+                    if (execution.residual_flow == .yielded and execution.transfer_owner == selected) {
+                        execution.residual_flow = .next
+                        execution.transfer_owner = no_node
+                    }
                 }
                 try refresh(state)
                 if (execution.residual_flow != .next) break
@@ -5786,8 +5893,18 @@ residual_block proc(state @mut State, execution @mut TypeExecution, block ast.No
         snapshot :: try type_snapshot(state, execution, statement)
         if (snapshot == no_node) return no_node
         try arraylist.append(&statements, snapshot)
-        if (kind == .return_stmt or kind == .yield_stmt) {
-            execution.residual_flow = if (kind == .return_stmt) TypeFlow.returned else TypeFlow.yielded
+        if (kind == .break_stmt or kind == .continue_stmt or kind == .yield_stmt) {
+            target_kind :: if (kind == .yield_stmt) ControlKind.value else ControlKind.loop
+            selected :: find_control_target(state, execution.control_target,
+                ast.control_label(&state.tree, statement), target_kind)
+            execution.transfer_owner = no_node
+            if (selected != null) execution.transfer_owner = selected?.owner
+            execution.residual_flow = if (kind == .yield_stmt) TypeFlow.yielded
+                else if (kind == .break_stmt) TypeFlow.break else TypeFlow.continue
+            break
+        }
+        if (kind == .return_stmt) {
+            execution.residual_flow = .returned
             break
         }
     }
@@ -5804,6 +5921,7 @@ residual_block proc(state @mut State, execution @mut TypeExecution, block ast.No
         execution.residual_flow = saved_flow
     }
     result :: try ast.add_block(state.builder, ast.node_span(&state.tree, block), statements.items)
+    if (ast.label(&state.tree, block)) |name| ast.set_label(state.builder, result, name)
     try refresh(state)
     return result
 }
@@ -5895,18 +6013,18 @@ evaluate_type_value_block proc(state @mut State, expression, annotation ast.Node
 execute_type_value_block proc(
     state @mut State, execution @mut TypeExecution, block, annotation ast.NodeId,
 ) ast.NodeId ! Error {
-    saved_value :: execution.yielded
-    saved_type :: execution.yield_type
-    execution.yielded = no_node
-    execution.yield_type = annotation
-    execution.yield_depth += 1
-    defer {
-        execution.yielded = saved_value
-        execution.yield_type = saved_type
-        execution.yield_depth -= 1
+    if (!try execution_label_valid(state, execution, block)) return no_node
+    target := ControlTarget{
+        owner = block, kind = .value, annotation = annotation,
+        previous = execution.control_target, cleanup_depth = execution.cleanup_depth,
     }
+    execution.control_target = &target
+    defer execution.control_target = target.previous
     flow :: try execute_type_block(state, execution, block)
-    if (flow == .yielded) return execution.yielded
+    if (flow == .yielded and execution.transfer_owner == block) {
+        execution.transfer_owner = no_node
+        return target.value
+    }
     if (flow != .next) execution.pending_flow = flow
     else {
         inferred :: if (annotation == no_node) try value_block_type(state, block, 0) else annotation
@@ -6177,8 +6295,45 @@ prepare_type_snapshot proc(state @mut State, execution @mut TypeExecution, id as
             return
         }
     }
-    for (0..ast.child_count(&state.tree, id)) |i|
-        try prepare_type_snapshot(state, execution, ast.child(&state.tree, id, i))
+    target := ControlTarget{
+        owner = id, kind = .value, previous = execution.control_target,
+        cleanup_depth = execution.cleanup_depth, runtime = true,
+    }
+    control_body := no_node
+    control_step := no_node
+    class :: ast.node_class(&state.tree, id)
+    if (execution.residual != null and !execution.evaluate_values) {
+        if (class == .statement) {
+            kind :: ast.stmt_kind(&state.tree, id)
+            if (kind == .while_stmt) {
+                loop :: ast.while_stmt(&state.tree, id)
+                target.kind = .loop
+                control_body = loop.body
+                if (loop.step) |step| control_step = step
+            } else if (kind == .for_stmt) {
+                target.kind = .loop
+                control_body = ast.for_stmt(&state.tree, id).body
+            }
+        } else if (class == .expression) {
+            kind :: ast.expr_kind(&state.tree, id)
+            if (kind == .block_expr) control_body = ast.block_expr(&state.tree, id)
+            else if (kind == .catch_expr and ast.catch_expr(&state.tree, id).handler_is_block) {
+                control_body = ast.catch_expr(&state.tree, id).handler
+                target.owner = control_body
+            }
+        } else if (class == .match_arm and !ast.match_arm_view(&state.tree, id).expression) {
+            control_body = ast.match_arm_view(&state.tree, id).body
+            target.owner = control_body
+        }
+    }
+    defer execution.control_target = target.previous
+    for (0..ast.child_count(&state.tree, id)) |i| {
+        child :: ast.child(&state.tree, id, i)
+        execution.control_target = target.previous
+        if (child == control_body or child == control_step) execution.control_target = &target
+        try prepare_type_snapshot(state, execution, child)
+    }
+    execution.control_target = target.previous
     if (ast.node_class(&state.tree, id) == .expression and ast.expr_kind(&state.tree, id) == .call) {
         function :: storage_schema(&state.tree, state.bindings.items, ast.call_expr(&state.tree, id).callee, 0)
         if (function != no_node and ast.node_class(&state.tree, function) == .function
@@ -6533,8 +6688,6 @@ nominal_type_value proc(state @State, id ast.NodeId) bool {
     return kind == .record_type or kind == .union_type or kind == .enum_type or kind == .distinct_type
 }
 
-# transfers targeting an inline loop must be selected before checking runtime
-# bodies. nested loops own their transfers and are elaborated independently.
 @hide:file
 inline_has_transfer proc(state @State, id ast.NodeId) bool {
     class :: ast.node_class(&state.tree, id)
@@ -6542,7 +6695,12 @@ inline_has_transfer proc(state @State, id ast.NodeId) bool {
     if (class == .statement) {
         kind :: ast.stmt_kind(&state.tree, id)
         if (kind == .for_stmt or kind == .while_stmt) return false
-        if (kind == .break_stmt or kind == .continue_stmt) return true
+        if (kind == .break_stmt or kind == .continue_stmt) {
+            name :: ast.control_label(&state.tree, id)
+            if (name == null) return true
+            target :: if (state.inline_loop != no_node) ast.label(&state.tree, state.inline_loop) else null
+            return target != null and ast.name_id(&state.tree, target?) == ast.name_id(&state.tree, name?)
+        }
     }
     for (0..ast.child_count(&state.tree, id)) |i| {
         if (inline_has_transfer(state, ast.child(&state.tree, id, i))) return true
@@ -6553,11 +6711,22 @@ inline_has_transfer proc(state @State, id ast.NodeId) bool {
 @hide:file
 inline_statement proc(state @mut State, id ast.NodeId) TypeFlow ! Error {
     kind :: ast.stmt_kind(&state.tree, id)
-    if (kind == .break_stmt) return .break
-    if (kind == .continue_stmt) return .continue
+    if (kind == .break_stmt or kind == .continue_stmt) {
+        if (ast.control_label(&state.tree, id)) |name| {
+            target :: if (state.inline_loop != no_node) ast.label(&state.tree, state.inline_loop) else null
+            if (target == null or ast.name_id(&state.tree, target?) != ast.name_id(&state.tree, name))
+                return .returned
+        }
+        return if (kind == .break_stmt) TypeFlow.break else TypeFlow.continue
+    }
     if (kind == .unreachable_stmt) return .returned
     if (kind == .yield_stmt or kind == .return_stmt) {
         try expand(state, id)
+        if (kind == .yield_stmt) {
+            target :: find_control_target(state, state.control_target, ast.control_label(&state.tree, id), .value)
+            state.inline_yield_owner = no_node
+            if (target != null) state.inline_yield_owner = target?.owner
+        }
         return if (kind == .yield_stmt) TypeFlow.yielded else TypeFlow.returned
     }
     if (kind == .block_stmt)
@@ -6602,12 +6771,15 @@ inline_statement proc(state @mut State, id ast.NodeId) TypeFlow ! Error {
     }
     if (selected != no_node) {
         try refresh(state)
+        target := ControlTarget{ owner = selected, kind = .value, previous = state.control_target }
+        if (value_source) state.control_target = &target
+        defer state.control_target = target.previous
         flow := try inline_block(state, selected)
         replacement := no_node
         if (value_source) {
             value :: try ast.add_block_expr(state.builder, ast.node_span(&state.tree, selected), selected)
             replacement = try ast.add_expression_stmt(state.builder, value)
-            if (flow == .yielded) flow = .next
+            if (flow == .yielded and state.inline_yield_owner == selected) flow = .next
         } else replacement = try ast.add_block_stmt(state.builder, selected)
         try replace(state, id, replacement)
         try refresh(state)
@@ -6619,6 +6791,9 @@ inline_statement proc(state @mut State, id ast.NodeId) TypeFlow ! Error {
         return .invalid
     }
     try expand(state, id)
+    if ((kind == .for_stmt or kind == .while_stmt)
+        and ast.stmt_kind(&state.tree, id) == .block_stmt)
+        return try inline_block(state, ast.statement_block(&state.tree, id))
     return .next
 }
 
@@ -6633,10 +6808,12 @@ inline_block proc(state @mut State, block ast.NodeId) TypeFlow ! Error {
         flow = try inline_statement(state, statement)
         if (flow == .invalid) return flow
         kind :: ast.stmt_kind(&state.tree, statement)
-        if (kind != .break_stmt and kind != .continue_stmt) try arraylist.append(&statements, statement)
+        if ((kind != .break_stmt and kind != .continue_stmt) or (flow != .break and flow != .continue))
+            try arraylist.append(&statements, statement)
         if (flow != .next) break
     }
     replacement :: try ast.add_block(state.builder, ast.node_span(&state.tree, block), statements.items)
+    if (ast.label(&state.tree, block)) |name| ast.set_label(state.builder, replacement, name)
     try replace(state, block, replacement)
     try refresh(state)
     return flow
@@ -6647,6 +6824,16 @@ expand_inline_for proc(state @mut State, id ast.NodeId) void ! Error {
     state.demand_depth += 1
     defer state.demand_depth -= 1
     loop :: ast.for_stmt(&state.tree, id)
+    if (ast.label(&state.tree, id)) |name| {
+        enclosing :: if (state.control_target) |target| target.previous else null
+        if (find_control_target(state, enclosing, name, .loop) != null) {
+            try reject(state, id, .duplicate_label)
+            return
+        }
+    }
+    saved_inline :: state.inline_loop
+    state.inline_loop = id
+    defer state.inline_loop = saved_inline
     begin_type_execution(state)
     defer state.type_execution_depth -= 1
     state.evaluation_diagnostic = diagnostics.no_diagnostic
@@ -8502,6 +8689,8 @@ execute_type_block proc(state @mut State, execution @mut TypeExecution, block as
         snapshot :: try type_snapshot(state, execution, block)
         if (snapshot == no_node) return .invalid
         flow :: try inline_block(state, snapshot)
+        if (flow == .yielded) execution.transfer_owner = state.inline_yield_owner
+        if (flow == .break or flow == .continue) execution.transfer_owner = execution.control_target?.owner
         if (flow == .invalid) return flow
         try arraylist.append(execution.inline_blocks?, snapshot)
         return flow
@@ -8524,10 +8713,7 @@ execute_type_block proc(state @mut State, execution @mut TypeExecution, block as
         statement :: ast.block_statement(&state.tree, block, reached)
         kind :: ast.stmt_kind(&state.tree, statement)
         if (kind != .defer_stmt and !(kind == .errdefer_stmt and execution.failed)) continue
-        saved_depth :: execution.cleanup_yield_depth
-        saved_loop :: execution.cleanup_loop_depth
-        execution.cleanup_loop_depth = execution.loop_depth
-        execution.cleanup_yield_depth = execution.yield_depth
+        saved_transfer :: execution.transfer_owner
         execution.cleanup_depth += 1
         cleanup_view :: ast.cleanup_stmt(&state.tree, statement)
         if (kind == .errdefer_stmt and cleanup_view.capture != null) {
@@ -8541,8 +8727,7 @@ execute_type_block proc(state @mut State, execution @mut TypeExecution, block as
         if (kind == .errdefer_stmt and cleanup_view.capture != null)
             execution.locals.items = execution.locals.items[..execution.locals.items.len - 1]
         execution.cleanup_depth -= 1
-        execution.cleanup_yield_depth = saved_depth
-        execution.cleanup_loop_depth = saved_loop
+        execution.transfer_owner = saved_transfer
         if (cleanup != .next) return .invalid
     }
     return flow
@@ -8588,8 +8773,7 @@ type_assignment_target proc(state @mut State, execution @mut TypeExecution, id a
 execute_type_statement proc(state @mut State, execution @mut TypeExecution, statement ast.NodeId) TypeFlow ! Error {
     if (execution.cleanup_depth > 0) {
         kind :: ast.stmt_kind(&state.tree, statement)
-        if (kind == .return_stmt
-            or ((kind == .break_stmt or kind == .continue_stmt) and execution.loop_depth <= execution.cleanup_loop_depth)) {
+        if (kind == .return_stmt) {
             state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
                 .cleanup_control_flow, ast.node_span(&state.tree, statement))
             return .invalid
@@ -8620,34 +8804,28 @@ execute_type_statement_body proc(state @mut State, execution @mut TypeExecution,
             }
         }
         .yield_stmt: {
-            if (execution.yield_depth == 0) {
-                state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
-                    .yield_outside_block, ast.node_span(&state.tree, statement))
-                return .invalid
-            }
-            if (execution.cleanup_depth > 0 and execution.yield_depth <= execution.cleanup_yield_depth) {
-                state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
-                    .cleanup_control_flow, ast.node_span(&state.tree, statement))
-                return .invalid
-            }
+            selected :: try execution_target(state, execution, statement, .value)
+            if (selected == null) return .invalid
+            target :: selected?
             if (ast.yield_stmt(&state.tree, statement).value) |value| {
-                expression :: try type_snapshot_expected(state, execution, value, execution.yield_type)
+                expression :: try type_snapshot_expected(state, execution, value, target.annotation)
                 if (expression == no_node) return .invalid
-                annotation := execution.yield_type
+                annotation := target.annotation
                 if (annotation == no_node) annotation = try expression_type(state, expression, 0)
-                execution.yielded = try type_execution_value(state, expression, annotation)
-                if (execution.yielded == no_node
-                    or !try type_array_initialized(state, execution.yielded, value)) return .invalid
+                target.value = try type_execution_value(state, expression, annotation)
+                if (target.value == no_node
+                    or !try type_array_initialized(state, target.value, value)) return .invalid
             } else {
-                annotation := execution.yield_type
+                annotation := target.annotation
                 if (annotation == no_node) annotation = try builtin(state, statement, .void)
-                execution.yielded = try type_void_completion(state, annotation, statement)
-                if (execution.yielded == no_node) {
+                target.value = try type_void_completion(state, annotation, statement)
+                if (target.value == no_node) {
                     state.evaluation_diagnostic = try diagnostics.add(state.diagnostics,
                         .yield_type_mismatch, ast.node_span(&state.tree, statement))
                     return .invalid
                 }
             }
+            execution.transfer_owner = target.owner
             return .yielded
         }
         .return_stmt: {
@@ -8821,6 +8999,14 @@ execute_type_statement_body proc(state @mut State, execution @mut TypeExecution,
                 body = view.then_block
                 if (view.else_block) |branch| other = branch
             }
+            target := ControlTarget{
+                owner = statement, kind = .loop, previous = execution.control_target,
+                cleanup_depth = execution.cleanup_depth,
+            }
+            if (looping) {
+                if (!try execution_label_valid(state, execution, statement)) return .invalid
+            }
+            defer if (looping) execution.control_target = target.previous
             if (looping) execution.loop_depth += 1
             defer if (looping) execution.loop_depth -= 1
             saved :: execution.locals.items.len
@@ -8828,6 +9014,7 @@ execute_type_statement_body proc(state @mut State, execution @mut TypeExecution,
             invariant :: branch_constant(state, condition, 0)
             value := Value{}
             while (true) {
+                if (looping) execution.control_target = target.previous
                 if (!try type_control_step(state, condition)) return .invalid
                 if (!invariant or value.kind == .invalid) {
                     expression :: try type_snapshot(state, execution, condition)
@@ -8857,12 +9044,18 @@ execute_type_statement_body proc(state @mut State, execution @mut TypeExecution,
                         declaration = name, value = payload, annotation = annotation,
                     })
                 }
+                if (looping) execution.control_target = &target
                 flow :: try execute_type_block(state, execution, body)
                 if (!looping or flow == .returned or flow == .yielded or flow == .invalid) return flow
+                if ((flow == .break or flow == .continue) and execution.transfer_owner != statement) return flow
+                execution.transfer_owner = no_node
                 if (flow == .break) return .next
                 if (step) |block| {
                     step_flow :: try execute_type_block(state, execution, block)
                     if (step_flow == .returned or step_flow == .yielded or step_flow == .invalid) return step_flow
+                    if ((step_flow == .break or step_flow == .continue)
+                        and execution.transfer_owner != statement) return step_flow
+                    execution.transfer_owner = no_node
                     if (step_flow == .break) return .next
                 }
             }
@@ -8922,12 +9115,10 @@ execute_type_statement_body proc(state @mut State, execution @mut TypeExecution,
         .for_stmt: return try execute_type_for(state, execution, statement)
         .block_stmt: return try execute_type_block(state, execution, ast.statement_block(&state.tree, statement))
         .break_stmt, .continue_stmt: {
-            if (execution.loop_depth == 0) {
-                code :: if (ast.stmt_kind(&state.tree, statement) == .break_stmt)
-                    diagnostics.Code.break_outside_loop else diagnostics.Code.continue_outside_loop
-                state.evaluation_diagnostic = try diagnostics.add(state.diagnostics, code, ast.node_span(&state.tree, statement))
-                return .invalid
-            }
+            selected :: try execution_target(state, execution, statement, .loop)
+            if (selected == null) return .invalid
+            target :: selected?
+            execution.transfer_owner = target.owner
             return if (ast.stmt_kind(&state.tree, statement) == .break_stmt) TypeFlow.break else TypeFlow.continue
         }
         else: return .invalid
@@ -9084,6 +9275,13 @@ execute_type_collection proc(state @mut State, execution @mut TypeExecution, sta
     defer execution.locals.items = execution.locals.items[..saved]
     execution.loop_depth += 1
     defer execution.loop_depth -= 1
+    if (!try execution_label_valid(state, execution, statement)) return .invalid
+    target := ControlTarget{
+        owner = statement, kind = .loop, previous = execution.control_target,
+        cleanup_depth = execution.cleanup_depth,
+    }
+    execution.control_target = &target
+    defer execution.control_target = target.previous
     for (0..usize(count.magnitude)) |i| {
         if (!try type_control_step(state, statement)) return .invalid
         execution.locals.items = execution.locals.items[..saved]
@@ -9131,6 +9329,8 @@ execute_type_collection proc(state @mut State, execution @mut TypeExecution, sta
         }
         flow :: try execute_type_block(state, execution, loop.body)
         if (flow == .returned or flow == .yielded or flow == .invalid) return flow
+        if ((flow == .break or flow == .continue) and execution.transfer_owner != statement) return flow
+        execution.transfer_owner = no_node
         if (flow == .break) return .next
     }
     return .next
@@ -9159,6 +9359,13 @@ execute_type_for proc(state @mut State, execution @mut TypeExecution, statement 
     })
     execution.loop_depth += 1
     defer execution.loop_depth -= 1
+    if (!try execution_label_valid(state, execution, statement)) return .invalid
+    target := ControlTarget{
+        owner = statement, kind = .loop, previous = execution.control_target,
+        cleanup_depth = execution.cleanup_depth,
+    }
+    execution.control_target = &target
+    defer execution.control_target = target.previous
     while (true) {
         if (!try type_control_step(state, statement)) return .invalid
         span :: ast.node_span(&state.tree, statement)
@@ -9171,6 +9378,8 @@ execute_type_for proc(state @mut State, execution @mut TypeExecution, statement 
         if (loop.capture != null) execution.locals.items[saved].value = current
         flow :: try execute_type_block(state, execution, loop.body)
         if (flow == .returned or flow == .yielded or flow == .invalid) return flow
+        if ((flow == .break or flow == .continue) and execution.transfer_owner != statement) return flow
+        execution.transfer_owner = no_node
         if (flow == .break) return .next
         if (try value_equal(state, try evaluate(state, current), try evaluate(state, limit))) return .next
         one :: try ast.add_integer(state.builder, span, 1)
@@ -9662,25 +9871,40 @@ type_hash_context proc(state @mut State, id ast.NodeId, metadata bool) usize ! E
 }
 
 @hide:file
-value_block_yield proc(state @mut State, id ast.NodeId, depth usize) ast.NodeId ! Error {
+value_block_yield proc(
+    state @mut State, id, owner ast.NodeId, local bool, depth usize,
+) ast.NodeId ! Error {
     if (depth >= 128) return no_node
     class :: ast.node_class(&state.tree, id)
-    if (class != .block and class != .statement) return no_node
+    if (class == .function) return no_node
     if (class == .statement) {
         kind :: ast.stmt_kind(&state.tree, id)
         if (kind == .yield_stmt) {
+            if (ast.yield_stmt(&state.tree, id).value) |operand| {
+                nested :: try value_block_yield(state, operand, owner, local, depth + 1)
+                if (nested != no_node) return nested
+            }
+            if (ast.control_label(&state.tree, id)) |name| {
+                target :: ast.label(&state.tree, owner)
+                if (target == null or ast.name_id(&state.tree, name) != ast.name_id(&state.tree, target?))
+                    return no_node
+            } else if (!local) return no_node
             if (ast.yield_stmt(&state.tree, id).value) |value| return value
             value :: try ast.add_literal(state.builder, .void, ast.node_span(&state.tree, id))
             try refresh(state)
             return value
         }
-        if (kind != .block_stmt and kind != .if_stmt and kind != .while_stmt and kind != .for_stmt)
-            return no_node
+        if (kind == .defer_stmt or kind == .errdefer_stmt) return no_node
+    }
+    nested := local
+    if (class == .expression) {
+        kind :: ast.expr_kind(&state.tree, id)
+        if (kind == .block_expr or kind == .match_expr or kind == .catch_expr) nested = false
     }
     result := no_node
     for (0..ast.child_count(&state.tree, id)) |i| {
         child :: ast.child(&state.tree, id, i)
-        value :: try value_block_yield(state, child, depth + 1)
+        value :: try value_block_yield(state, child, owner, nested, depth + 1)
         if (value == no_node or try expression_type(state, value, depth + 1) == no_node) continue
         result = value
         if (!flexible(state, value)) return result
@@ -9690,7 +9914,7 @@ value_block_yield proc(state @mut State, id ast.NodeId, depth usize) ast.NodeId 
 
 @hide:file
 value_block_type proc(state @mut State, block ast.NodeId, depth usize) ast.NodeId ! Error {
-    value :: try value_block_yield(state, block, depth)
+    value :: try value_block_yield(state, block, block, true, depth)
     return if (value != no_node) try expression_type(state, value, depth + 1)
         else try builtin(state, block, .void)
 }

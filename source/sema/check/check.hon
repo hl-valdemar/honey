@@ -202,6 +202,7 @@ Cell :: struct {
     yield_owner ast.NodeId = ast.NodeId(maxval!(u32))
     first_yield ast.NodeId = ast.NodeId(maxval!(u32))
     next_yield ast.NodeId = ast.NodeId(maxval!(u32))
+    loop_owner ast.NodeId = ast.NodeId(maxval!(u32))
 }
 
 @hide:file
@@ -214,6 +215,13 @@ Edge :: struct {
 Variant :: struct {
     name ast.NodeId
     payload Type
+}
+
+@hide:file
+ControlTarget :: struct {
+    owner ast.NodeId
+    loop bool = false
+    previous ?@ControlTarget = null
 }
 
 @hide:file
@@ -236,14 +244,13 @@ State :: struct {
     exhaustive []mut bool
     variant_slots []mut usize
     return_annotation ast.NodeId = ast.NodeId(maxval!(u32))
-    in_loop bool = false
     in_cleanup bool = false
     narrowing_arm ast.NodeId = ast.NodeId(maxval!(u32))
     slots []mut usize
     collecting_assignment bool = false
     has_assignments bool = false
     pointer_depth usize = 0
-    yield_owner ast.NodeId = ast.NodeId(maxval!(u32))
+    control_target ?@ControlTarget = null
 }
 
 @hide:file
@@ -1148,6 +1155,14 @@ allow_undefined_initializer proc(state @mut State, id ast.NodeId) void {
 @hide:file
 collect_function proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
     if (state.cells[usize(id)].role == .function) return
+    saved_target :: state.control_target
+    saved_cleanup :: state.in_cleanup
+    state.control_target = null
+    state.in_cleanup = false
+    defer {
+        state.control_target = saved_target
+        state.in_cleanup = saved_cleanup
+    }
     tree :: state.tree
     function :: ast.function_decl(tree, id)
     state.cells[usize(id)].role = .function
@@ -1183,7 +1198,7 @@ collect_function proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | 
         state.cells[usize(id)].type = invalid_type(binding.data.diagnostic)
         state.cells[usize(id)].type.function = id
     }
-    if (!ast.function_external(tree, id)) try collect_block(state, function.body, function.return_type, false)
+    if (!ast.function_external(tree, id)) try collect_block(state, function.body, function.return_type)
     else {
         if (mem.eql(ast.source_text(tree, function.name), "main")) try fail(state, id, .invalid_entry, function.name)
         if (!c_abi_type(state, state.types[usize(function.return_type)])) try fail(state, id, .unsupported_c_abi_type, function.span)
@@ -1221,26 +1236,65 @@ collect_capture proc(state @mut State, id, body ast.NodeId) void ! mem.AllocErro
 }
 
 @hide:file
-collect_value_block proc(state @mut State, body, owner ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
-    saved_owner :: state.yield_owner
-    state.yield_owner = owner
-    defer state.yield_owner = saved_owner
-    # both explicit and implicit bodies preserve errors on their executed paths.
-    state.cells[usize(body)].role = .value_body
-    state.cells[usize(body)].assignment_value = state.collecting_assignment
-    try collect_block(state, body, state.return_annotation, state.in_loop)
+validate_control_target proc(state @mut State, owner ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
+    label :: ast.label(state.tree, owner)
+    if (label == null) return
+    target := state.control_target
+    while (target) |enclosing| {
+        if (ast.label(state.tree, enclosing.owner)) |other| {
+            if (ast.name_id(state.tree, label?) == ast.name_id(state.tree, other)) {
+                try fail(state, owner, .duplicate_label, ast.node_span(state.tree, label?))
+                return
+            }
+        }
+        target = enclosing.previous
+    }
 }
 
 @hide:file
-collect_block proc(state @mut State, id, return_annotation ast.NodeId, in_loop bool) void ! (mem.AllocError | diagnostics.CapacityError) {
-    saved_annotation :: state.return_annotation
-    saved_loop :: state.in_loop
-    state.return_annotation = return_annotation
-    state.in_loop = in_loop
-    defer {
-        state.return_annotation = saved_annotation
-        state.in_loop = saved_loop
+control_owner proc(state @mut State, id ast.NodeId, loop bool) ast.NodeId ! (mem.AllocError | diagnostics.CapacityError) {
+    label :: ast.control_label(state.tree, id)
+    target := state.control_target
+    while (target) |enclosing| {
+        matches :: if (loop) enclosing.loop else !enclosing.loop
+        if (label) |name| {
+            if (ast.label(state.tree, enclosing.owner)) |other| {
+                if (ast.name_id(state.tree, name) == ast.name_id(state.tree, other)) {
+                    if (matches) return enclosing.owner
+                    try fail(state, id, .invalid_label_target, ast.node_span(state.tree, name))
+                    return ast.NodeId(maxval!(u32))
+                }
+            }
+        } else if (matches) return enclosing.owner
+        target = enclosing.previous
     }
+    code :: if (label != null) diagnostics.Code.unknown_label
+        else if (state.in_cleanup) diagnostics.Code.cleanup_control_flow
+        else if (!loop) diagnostics.Code.yield_outside_block
+        else if (ast.stmt_kind(state.tree, id) == .break_stmt) diagnostics.Code.break_outside_loop
+        else diagnostics.Code.continue_outside_loop
+    span :: if (label) |name| ast.node_span(state.tree, name) else ast.node_span(state.tree, id)
+    try fail(state, id, code, span)
+    return ast.NodeId(maxval!(u32))
+}
+
+@hide:file
+collect_value_block proc(state @mut State, body, owner ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
+    try validate_control_target(state, owner)
+    target :: ControlTarget{ owner = owner, previous = state.control_target }
+    state.control_target = &target
+    defer state.control_target = target.previous
+    # both explicit and implicit bodies preserve errors on their executed paths.
+    state.cells[usize(body)].role = .value_body
+    state.cells[usize(body)].assignment_value = state.collecting_assignment
+    try collect_block(state, body, state.return_annotation)
+}
+
+@hide:file
+collect_block proc(state @mut State, id, return_annotation ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
+    saved_annotation :: state.return_annotation
+    state.return_annotation = return_annotation
+    defer state.return_annotation = saved_annotation
     tree :: state.tree
     if (state.cells[usize(id)].role == .none) state.cells[usize(id)].role = .body
     for (0..ast.block_statement_count(tree, id)) |i| {
@@ -1267,12 +1321,9 @@ collect_block proc(state @mut State, id, return_annotation ast.NodeId, in_loop b
             .yield_stmt: {
                 state.cells[usize(statement)].role = .yield_stmt
                 state.cells[usize(statement)].type = Type{ kind = .void }
-                owner :: state.yield_owner
+                owner :: try control_owner(state, statement, false)
                 state.cells[usize(statement)].yield_owner = owner
-                if (owner == ast.NodeId(maxval!(u32))) {
-                    code :: if (state.in_cleanup) diagnostics.Code.cleanup_control_flow else diagnostics.Code.yield_outside_block
-                    try fail(state, statement, code, ast.node_span(tree, statement))
-                } else {
+                if (owner != ast.NodeId(maxval!(u32))) {
                     state.cells[usize(statement)].next_yield = state.cells[usize(owner)].first_yield
                     state.cells[usize(owner)].first_yield = statement
                 }
@@ -1292,10 +1343,10 @@ collect_block proc(state @mut State, id, return_annotation ast.NodeId, in_loop b
                     state.cells[usize(capture)].type = Type{}
                     state.cells[usize(conditional.condition)].capture = capture
                 }
-                try collect_block(state, conditional.then_block, return_annotation, in_loop)
+                try collect_block(state, conditional.then_block, return_annotation)
                 try depend(state, conditional.then_block, id)
                 if (conditional.else_block) |other| {
-                    try collect_block(state, other, return_annotation, in_loop)
+                    try collect_block(state, other, return_annotation)
                     try depend(state, other, id)
                 }
             }
@@ -1330,10 +1381,14 @@ collect_block proc(state @mut State, id, return_annotation ast.NodeId, in_loop b
                     state.cells[usize(capture)].type = Type{}
                     state.cells[usize(loop.condition)].capture = capture
                 }
-                try collect_block(state, loop.body, return_annotation, true)
+                try validate_control_target(state, statement)
+                target :: ControlTarget{ owner = statement, loop = true, previous = state.control_target }
+                state.control_target = &target
+                defer state.control_target = target.previous
+                try collect_block(state, loop.body, return_annotation)
                 try depend(state, loop.body, id)
                 if (loop.step) |step| {
-                    try collect_block(state, step, return_annotation, true)
+                    try collect_block(state, step, return_annotation)
                     try depend(state, step, id)
                 }
             }
@@ -1369,13 +1424,17 @@ collect_block proc(state @mut State, id, return_annotation ast.NodeId, in_loop b
                         state.cells[usize(index)].type = Type{ kind = .usize }
                     }
                 }
-                try collect_block(state, loop.body, return_annotation, true)
+                try validate_control_target(state, statement)
+                target :: ControlTarget{ owner = statement, loop = true, previous = state.control_target }
+                state.control_target = &target
+                defer state.control_target = target.previous
+                try collect_block(state, loop.body, return_annotation)
                 try depend(state, loop.body, id)
             }
             .block_stmt: {
                 body :: ast.statement_block(tree, statement)
                 state.cells[usize(statement)].role = .body
-                try collect_block(state, body, return_annotation, in_loop)
+                try collect_block(state, body, return_annotation)
                 try depend(state, body, statement)
             }
             .defer_stmt, .errdefer_stmt: {
@@ -1394,26 +1453,17 @@ collect_block proc(state @mut State, id, return_annotation ast.NodeId, in_loop b
                         state.arrays.items[usize(result.array_type)].error_type else result
                 }
                 saved_cleanup :: state.in_cleanup
-                saved_owner :: state.yield_owner
-                state.yield_owner = ast.NodeId(maxval!(u32))
+                saved_target :: state.control_target
+                state.control_target = null
                 state.in_cleanup = true
-                try collect_block(state, cleanup.body, return_annotation, false)
+                try collect_block(state, cleanup.body, return_annotation)
                 state.in_cleanup = saved_cleanup
-                state.yield_owner = saved_owner
+                state.control_target = saved_target
             }
             .break_stmt, .continue_stmt: {
                 state.cells[usize(statement)].role = .loop_control
                 state.cells[usize(statement)].type = Type{ kind = .void }
-                if (!in_loop) {
-                    code :: if (state.in_cleanup) diagnostics.Code.cleanup_control_flow
-                    else if (ast.stmt_kind(tree, statement) == .break_stmt)
-                        diagnostics.Code.break_outside_loop
-                    else
-                        diagnostics.Code.continue_outside_loop
-                    state.cells[usize(statement)].type = invalid_type(try diagnostics.add(
-                        state.diagnostics, code, ast.node_span(tree, statement),
-                    ))
-                }
+                state.cells[usize(statement)].loop_owner = try control_owner(state, statement, true)
             }
             .invalid: collect_invalid(state, statement)
         }
@@ -2733,153 +2783,155 @@ validate_call proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | dia
 
 
 @hide:file
-BlockFlow :: struct {
-    falls bool = true
-    yields bool = false
-    breaks bool = false
+FlowTarget :: struct {
+    owner ast.NodeId
+    previous ?@mut FlowTarget = null
+    reached bool = false
     continues bool = false
 }
 
 @hide:file
 block_falls_through proc(state @State, id ast.NodeId) bool {
-    return block_flow(state, id).falls
+    return block_flow(state, id, null)
 }
 
 @hide:file
-value_block_completes proc(state @State, id ast.NodeId) bool {
-    flow :: block_flow(state, id)
-    return flow.falls or flow.yields
+flow_transfer proc(targets ?@mut FlowTarget, owner ast.NodeId, continuing bool) void {
+    target := targets
+    while (target) |enclosing| {
+        if (enclosing.owner == owner) {
+            if (continuing) enclosing.continues = true
+            else enclosing.reached = true
+            return
+        }
+        target = enclosing.previous
+    }
+}
+
+@hide:file
+value_body_flow proc(state @State, body, owner ast.NodeId, targets ?@mut FlowTarget) bool {
+    target := FlowTarget{ owner = owner, previous = targets }
+    falls :: block_flow(state, body, &target)
+    return falls or target.reached
 }
 
 @hide:file
 expression_falls_through proc(state @State, id ast.NodeId) bool {
+    return expression_flow(state, id, null)
+}
+
+@hide:file
+expression_flow proc(state @State, id ast.NodeId, targets ?@mut FlowTarget) bool {
     tree :: state.tree
-    if (state.types[usize(id)].kind == .noreturn) return false
-    match ast.expr_kind(tree, id) {
-        .block_expr: return value_block_completes(state, ast.block_expr(tree, id))
+    if (state.types[usize(id)].kind == .invalid) return false
+    kind :: if (ast.node_class(tree, id) == .expression) ast.expr_kind(tree, id) else ast.ExprKind.invalid
+    match kind {
+        .block_expr: return value_body_flow(state, ast.block_expr(tree, id), id, targets)
         .match_expr: {
-            if (!state.exhaustive[usize(id)]) return true
+            if (!expression_flow(state, ast.match_expr(tree, id).subject, targets)) return false
+            falls := !state.exhaustive[usize(id)]
             for 0..ast.match_arm_count(tree, id) |i| {
                 arm :: ast.match_arm_view(tree, ast.match_arm(tree, id, i))
-                if (arm.expression) {
-                    if (expression_falls_through(state, arm.body)) return true
-                } else if (value_block_completes(state, arm.body)) return true
+                completes :: if (arm.expression) expression_flow(state, arm.body, targets)
+                    else value_body_flow(state, arm.body, arm.body, targets)
+                falls = falls or completes
             }
-            return false
+            return falls
         }
-        else: return true
-    }
-}
-
-@hide:file
-expression_transfers proc(state @State, id ast.NodeId, continuing bool) bool {
-    tree :: state.tree
-    if (ast.node_class(tree, id) == .block) {
-        flow :: block_flow(state, id)
-        return if (continuing) flow.continues else flow.breaks
+        .catch_expr: {
+            expression :: ast.catch_expr(tree, id)
+            if (!expression_flow(state, expression.operand, targets)) return false
+            if (expression.handler_is_block)
+                _ = value_body_flow(state, expression.handler, expression.handler, targets)
+            else _ = expression_flow(state, expression.handler, targets)
+            return true
+        }
+        .binary: {
+            expression :: ast.binary_expr(tree, id)
+            if (!expression_flow(state, expression.left, targets)) return false
+            right :: expression_flow(state, expression.right, targets)
+            return right or expression.operator == .logical_and or expression.operator == .logical_or
+        }
+        else: {}
     }
     for 0..ast.child_count(tree, id) |i| {
-        if (expression_transfers(state, ast.child(tree, id, i), continuing)) return true
+        if (!expression_flow(state, ast.child(tree, id, i), targets)) return false
     }
-    return false
+    return state.types[usize(id)].kind != .noreturn
 }
 
 @hide:file
-block_flow proc(state @State, id ast.NodeId) BlockFlow {
+block_flow proc(state @State, id ast.NodeId, targets ?@mut FlowTarget) bool {
     tree :: state.tree
-    result := BlockFlow{}
     for (0..ast.block_statement_count(tree, id)) |i| {
         statement :: ast.block_statement(tree, id, i)
         kind :: ast.stmt_kind(tree, statement)
         source :: if (kind == .expression) ast.statement_expr(tree, statement) else statement
-        if (state.types[usize(source)].kind == .invalid) {
-            result.falls = false
-            return result
-        }
+        if (state.types[usize(source)].kind == .invalid) return false
         match kind {
             .yield_stmt: {
                 if (ast.yield_stmt(tree, statement).value) |value| {
-                    result.breaks = result.breaks or expression_transfers(state, value, false)
-                    result.continues = result.continues or expression_transfers(state, value, true)
+                    if (!expression_flow(state, value, targets)) return false
                 }
-                result.yields = true
-                result.falls = false
+                flow_transfer(targets, state.cells[usize(statement)].yield_owner, false)
+                return false
             }
             .return_stmt: {
-                if (ast.return_stmt(tree, statement).value) |value| {
-                    result.breaks = result.breaks or expression_transfers(state, value, false)
-                    result.continues = result.continues or expression_transfers(state, value, true)
-                }
-                result.falls = false
+                if (ast.return_stmt(tree, statement).value) |value|
+                    _ = expression_flow(state, value, targets)
+                return false
             }
-            .break_stmt: {
-                result.breaks = true
-                result.falls = false
+            .break_stmt, .continue_stmt: {
+                flow_transfer(targets, state.cells[usize(statement)].loop_owner, kind == .continue_stmt)
+                return false
             }
-            .continue_stmt: {
-                result.continues = true
-                result.falls = false
-            }
-            .unreachable_stmt, .invalid: result.falls = false
+            .unreachable_stmt, .invalid: return false
             .block_stmt: {
-                nested :: block_flow(state, ast.statement_block(tree, statement))
-                result.yields = result.yields or nested.yields
-                result.breaks = result.breaks or nested.breaks
-                result.continues = result.continues or nested.continues
-                result.falls = nested.falls
+                if (!block_flow(state, ast.statement_block(tree, statement), targets)) return false
             }
             .if_stmt: {
                 conditional :: ast.if_stmt(tree, statement)
-                then_flow :: block_flow(state, conditional.then_block)
-                result.yields = result.yields or then_flow.yields
-                result.breaks = result.breaks or then_flow.breaks or expression_transfers(state, conditional.condition, false)
-                result.continues = result.continues or then_flow.continues or expression_transfers(state, conditional.condition, true)
+                if (!expression_flow(state, conditional.condition, targets)) return false
+                then_falls :: block_flow(state, conditional.then_block, targets)
                 if (conditional.else_block) |other| {
-                    else_flow :: block_flow(state, other)
-                    result.yields = result.yields or else_flow.yields
-                    result.breaks = result.breaks or else_flow.breaks
-                    result.continues = result.continues or else_flow.continues
-                    result.falls = then_flow.falls or else_flow.falls
+                    else_falls :: block_flow(state, other, targets)
+                    if (!then_falls and !else_falls) return false
                 }
             }
             .while_stmt: {
                 loop :: ast.while_stmt(tree, statement)
-                body :: block_flow(state, loop.body)
-                result.yields = result.yields or body.yields
-                result.breaks = result.breaks or expression_transfers(state, loop.condition, false)
-                result.continues = result.continues or expression_transfers(state, loop.condition, true)
-                step := BlockFlow{}
-                if (body.falls or body.continues) {
-                    if (loop.step) |update| step = block_flow(state, update)
-                    result.yields = result.yields or step.yields
+                if (!expression_flow(state, loop.condition, targets)) return false
+                target := FlowTarget{ owner = statement, previous = targets }
+                body_falls :: block_flow(state, loop.body, &target)
+                if (body_falls or target.continues) {
+                    if (loop.step) |update| _ = block_flow(state, update, &target)
                 }
                 if (loop.capture == null and ast.expr_kind(tree, loop.condition) == .literal_bool
-                    and mem.eql(ast.literal_text(tree, loop.condition), "true"))
-                    result.falls = body.breaks or step.breaks
+                    and mem.eql(ast.literal_text(tree, loop.condition), "true") and !target.reached)
+                    return false
             }
             .for_stmt: {
                 loop :: ast.for_stmt(tree, statement)
-                result.yields = result.yields or block_flow(state, loop.body).yields
-                result.breaks = result.breaks or expression_transfers(state, loop.iterable, false)
-                result.continues = result.continues or expression_transfers(state, loop.iterable, true)
+                if (!expression_flow(state, loop.iterable, targets)) return false
+                target := FlowTarget{ owner = statement, previous = targets }
+                _ = block_flow(state, loop.body, &target)
             }
             .expression, .declaration, .assignment_stmt: {
+                if (kind == .assignment_stmt and ast.assignment_stmt(tree, statement).compound) {
+                    if (!expression_flow(state, ast.assignment_stmt(tree, statement).target, targets)) return false
+                }
                 value :: if (kind == .expression) source
                     else if (kind == .declaration) ast.statement_decl(tree, statement).initializer
                     else ast.assignment_stmt(tree, statement).value
-                result.breaks = result.breaks or expression_transfers(state, value, false)
-                result.continues = result.continues or expression_transfers(state, value, true)
-                if (kind == .assignment_stmt) {
-                    result.breaks = result.breaks or expression_transfers(state, ast.assignment_stmt(tree, statement).target, false)
-                    result.continues = result.continues or expression_transfers(state, ast.assignment_stmt(tree, statement).target, true)
+                if (!expression_flow(state, value, targets)) return false
+                if (kind == .assignment_stmt and !ast.assignment_stmt(tree, statement).compound) {
+                    if (!expression_flow(state, ast.assignment_stmt(tree, statement).target, targets)) return false
                 }
-                result.falls = expression_falls_through(state, value)
             }
             else: {}
         }
-        if (!result.falls) return result
     }
-    return result
+    return true
 }
 
 @hide:file

@@ -20,6 +20,8 @@ Storage :: struct {
 
 @hide:file
 LoopTargets :: struct {
+    owner ast.NodeId
+    previous ?@mut LoopTargets = null
     continue_target ir.BlockId
     exit ir.BlockId
     cleanup_depth usize
@@ -28,6 +30,8 @@ LoopTargets :: struct {
 
 @hide:file
 ValueTarget :: struct {
+    owner ast.NodeId
+    previous ?@mut ValueTarget = null
     join ir.BlockId
     slot u32
     type typecheck.Type
@@ -53,7 +57,7 @@ State :: struct {
     function usize = 0
     block ir.BlockId = ir.BlockId(0)
     terminated bool = false
-    loop ?LoopTargets = null
+    loop ?@mut LoopTargets = null
     value_target ?@mut ValueTarget = null
     return_type typecheck.Type = typecheck.Type{}
     fallthrough_block ?ast.NodeId = null
@@ -812,7 +816,7 @@ lower_value_block proc(state @mut State, block, owner ast.NodeId, type typecheck
 @hide:file
 lower_value_body proc(state @mut State, block, owner ast.NodeId, type typecheck.Type, slot u32, join ir.BlockId) bool ! (mem.AllocError | diagnostics.CapacityError) {
     if (trap_type(state, block)) return false
-    target := ValueTarget{ join = join, slot = slot, type = type, cleanup_depth = state.cleanups.items.len }
+    target := ValueTarget{ owner = owner, previous = state.value_target, join = join, slot = slot, type = type, cleanup_depth = state.cleanups.items.len }
     previous_target :: state.value_target
     state.value_target = &target
     defer state.value_target = previous_target
@@ -845,6 +849,9 @@ lower_cleanups proc(state @mut State, depth usize, error_value ir.ValueId) void 
     previous_target :: state.value_target
     state.value_target = null
     defer state.value_target = previous_target
+    previous_loop :: state.loop
+    state.loop = null
+    defer state.loop = previous_loop
     index := state.cleanups.items.len
     while (index > depth) {
         index -= 1
@@ -979,7 +986,8 @@ lower_while proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagn
         span = ast.node_span(state.tree, loop.condition),
     }
     previous_loop :: state.loop
-    state.loop = LoopTargets{ continue_target = update, exit = exit, cleanup_depth = state.cleanups.items.len }
+    targets := LoopTargets{ owner = id, previous = previous_loop, continue_target = update, exit = exit, cleanup_depth = state.cleanups.items.len }
+    state.loop = &targets
     defer state.loop = previous_loop
     state.block = body
     if (loop.capture) |capture| try store_capture(state, capture, value, typecheck.type_of(state.checked, loop.condition), loop.span)
@@ -992,9 +1000,7 @@ lower_while proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagn
     if (loop.step) |step| {
         state.block = update
         state.terminated = false
-        targets := state.loop?
         targets.continue_target = guard
-        state.loop = targets
         try lower_block(state, step, true)
         if (!state.terminated) {
             state.module.functions.items[state.function].blocks.items[usize(state.block)].terminator = ir.Terminator{
@@ -1007,7 +1013,7 @@ lower_while proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagn
         loop.capture == null
         and ast.expr_kind(state.tree, loop.condition) == .literal_bool
         and mem.eql(ast.literal_text(state.tree, loop.condition), "true")
-        and !state.loop?.break_reached
+        and !targets.break_reached
     )
     if (state.terminated)
         state.module.functions.items[state.function].blocks.items[usize(exit)].terminator = ir.Terminator{ kind = .unreachable, span = loop.span }
@@ -1045,7 +1051,8 @@ lower_for proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnos
         kind = .branch, value = condition_value, target = body, alternative = exit, span = interval.span,
     }
     previous_loop :: state.loop
-    state.loop = LoopTargets{ continue_target = update, exit = exit, cleanup_depth = state.cleanups.items.len }
+    targets := LoopTargets{ owner = id, previous = previous_loop, continue_target = update, exit = exit, cleanup_depth = state.cleanups.items.len }
+    state.loop = &targets
     defer state.loop = previous_loop
     state.block = body
     if (loop.capture) |capture| _ = trap_binding(state, capture)
@@ -1099,7 +1106,8 @@ lower_collection_for proc(state @mut State, id ast.NodeId) void ! (mem.AllocErro
         kind = .branch, value = condition_value, target = body, alternative = exit, span = loop.span,
     }
     previous_loop :: state.loop
-    state.loop = LoopTargets{ continue_target = update, exit = exit, cleanup_depth = state.cleanups.items.len }
+    targets := LoopTargets{ owner = id, previous = previous_loop, continue_target = update, exit = exit, cleanup_depth = state.cleanups.items.len }
+    state.loop = &targets
     defer state.loop = previous_loop
     state.block = body
     if (loop.capture) |capture| {
@@ -1149,6 +1157,35 @@ lower_collection_for proc(state @mut State, id ast.NodeId) void ! (mem.AllocErro
 }
 
 @hide:file
+label_matches proc(state @State, id, owner ast.NodeId) bool {
+    name :: ast.control_label(state.tree, id)
+    if (name == null) return true
+    label :: ast.label(state.tree, owner)
+    if (label == null) return false
+    return ast.name_id(state.tree, name?) == ast.name_id(state.tree, label?)
+}
+
+@hide:file
+loop_target proc(state @State, id ast.NodeId) ?@mut LoopTargets {
+    target := state.loop
+    while (target) |enclosing| {
+        if (label_matches(state, id, enclosing.owner)) return enclosing
+        target = enclosing.previous
+    }
+    return null
+}
+
+@hide:file
+value_target proc(state @State, id ast.NodeId) ?@mut ValueTarget {
+    target := state.value_target
+    while (target) |enclosing| {
+        if (label_matches(state, id, enclosing.owner)) return enclosing
+        target = enclosing.previous
+    }
+    return null
+}
+
+@hide:file
 lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
     tree :: state.tree
     match ast.stmt_kind(tree, id) {
@@ -1168,17 +1205,13 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
         }
         .break_stmt, .continue_stmt: {
             if (trap_type(state, id)) return
-            if (state.loop) |targets| {
+            if (loop_target(state, id)) |targets| {
                 target := targets.exit
                 # each loop supplies its own guard or guarded-update entry.
                 if (ast.stmt_kind(tree, id) == .continue_stmt) target = targets.continue_target
                 try lower_cleanups(state, targets.cleanup_depth, ir.no_value)
                 if (state.terminated) return
-                if (ast.stmt_kind(tree, id) == .break_stmt) {
-                    reached := targets
-                    reached.break_reached = true
-                    state.loop = reached
-                }
+                if (ast.stmt_kind(tree, id) == .break_stmt) targets.break_reached = true
                 state.module.functions.items[state.function].blocks.items[usize(state.block)].terminator = ir.Terminator{
                     kind = .jump, target = target, span = ast.node_span(tree, id),
                 }
@@ -1280,7 +1313,7 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
         }
         .yield_stmt: {
             statement :: ast.yield_stmt(tree, id)
-            if (state.value_target) |target| {
+            if (value_target(state, id)) |target| {
                 value := ir.no_value
                 if (statement.value) |expression| value = try lower_as(state, expression, target.type)
                 if (state.terminated or trap_type(state, id)) return

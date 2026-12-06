@@ -2796,3 +2796,119 @@ parses_tests_as_functions_with_source_spans_and_independent_flags test {
     try testing.expect_equal(ast.StmtKind.defer_stmt, ast.stmt_kind(&tree, ast.block_statement(&tree, function.body, 0)))
     try testing.expect(!ast.function_test(&tree, ast.package_decl(&tree, 1)))
 }
+
+parses_and_clones_named_control_metadata test {
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    diagnostic_store := diagnostics.init(mem.c_allocator)
+    defer diagnostics.deinit(&diagnostic_store)
+    source ::
+        `run proc(flag bool) void {
+        `    empty: {}
+        `    value :: result: { yield :result 42 }
+        `    outer: while (flag) {
+        `        inner: for (0..2) |i| {
+        `            if (flag) continue :outer else break :inner
+        `        }
+        `        break :outer
+        `    }
+        `    selected :: choice: match flag { true: arm: { yield :arm 1 }, else: 2 }
+        `    recovered :: failing() catch handler: { yield :handler 3 }
+        `    conditional :: branch: if (flag) 4 else 5
+        `    sum :: 1 + operand: { yield :operand 2 } * 3
+        `    match flag { flag: yield :result, else: yield :result }
+        `}
+    scan_state := lexer.init(mem.c_allocator)
+    defer lexer.deinit(&scan_state)
+    try lexer.scan(&scan_state, source, &strings, &diagnostic_store)
+    builder := ast.init_builder(mem.c_allocator, source)
+    defer ast.deinit_builder(&builder)
+    root :: try parse_source(&builder, scan_state.tokens.items, &diagnostic_store)
+    original :: ast.view(&builder, root)
+    mapping :: try mem.alloc(ast.NodeId, mem.c_allocator, ast.node_count(&original))
+    defer mem.free(mem.c_allocator, mapping)
+    mem.set(mapping, maxval!(ast.NodeId))
+    cloned :: try ast.clone_subtree(&builder, root, mapping)
+    tree :: ast.view(&builder, root)
+    try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+    roots [2]ast.NodeId :: [root, cloned]
+    for (roots) |package| {
+        body :: ast.function_decl(&tree, ast.child(&tree, package, 0)).body
+        empty :: ast.statement_expr(&tree, ast.block_statement(&tree, body, 0))
+        try testing.expect_equal(0, ast.child_count(&tree, ast.block_expr(&tree, empty)))
+        try testing.expect_equal("empty", ast.source_text(&tree, ast.node_span(&tree, ast.label(&tree, empty)?)))
+        value :: ast.statement_decl(&tree, ast.block_statement(&tree, body, 1)).initializer
+        block :: ast.block_expr(&tree, value)
+        try testing.expect_equal(ast.label(&tree, value)?, ast.label(&tree, block)?)
+        exit :: ast.block_statement(&tree, block, 0)
+        try testing.expect_equal(1, ast.child_count(&tree, exit))
+        try testing.expect_equal("result", ast.source_text(&tree, ast.node_span(&tree, ast.control_label(&tree, exit)?)))
+        outer_id :: ast.block_statement(&tree, body, 2)
+        outer :: ast.while_stmt(&tree, outer_id)
+        try testing.expect_equal("outer", ast.source_text(&tree, ast.node_span(&tree, ast.label(&tree, outer_id)?)))
+        inner_id :: ast.block_statement(&tree, outer.body, 0)
+        inner :: ast.for_stmt(&tree, inner_id)
+        try testing.expect_equal("inner", ast.source_text(&tree, ast.node_span(&tree, ast.label(&tree, inner_id)?)))
+        branch :: ast.if_stmt(&tree, ast.block_statement(&tree, inner.body, 0))
+        continued :: ast.block_statement(&tree, branch.then_block, 0)
+        broken :: ast.block_statement(&tree, branch.else_block?, 0)
+        try testing.expect_equal("outer", ast.source_text(&tree, ast.node_span(&tree, ast.control_label(&tree, continued)?)))
+        try testing.expect_equal("inner", ast.source_text(&tree, ast.node_span(&tree, ast.control_label(&tree, broken)?)))
+        selected :: ast.statement_decl(&tree, ast.block_statement(&tree, body, 3)).initializer
+        synthetic :: ast.block_statement(&tree, ast.block_expr(&tree, selected), 0)
+        try testing.expect(ast.control_label(&tree, synthetic) == null)
+        matched :: ast.yield_stmt(&tree, synthetic).value?
+        arm :: ast.match_arm_view(&tree, ast.match_arm(&tree, matched, 0))
+        try testing.expect_equal("arm", ast.source_text(&tree, ast.node_span(&tree, ast.label(&tree, arm.body)?)))
+        recovered :: ast.statement_decl(&tree, ast.block_statement(&tree, body, 4)).initializer
+        handler :: ast.catch_expr(&tree, recovered)
+        try testing.expect(handler.handler_is_block)
+        try testing.expect_equal("handler", ast.source_text(&tree, ast.node_span(&tree, ast.label(&tree, handler.handler)?)))
+        conditional :: ast.statement_decl(&tree, ast.block_statement(&tree, body, 5)).initializer
+        try testing.expect_equal("branch", ast.source_text(&tree, ast.node_span(&tree, ast.label(&tree, conditional)?)))
+        sum :: ast.statement_decl(&tree, ast.block_statement(&tree, body, 6)).initializer
+        product :: ast.binary_expr(&tree, ast.binary_expr(&tree, sum).right)
+        try testing.expect_equal(ast.ExprKind.block_expr, ast.expr_kind(&tree, product.left))
+        final_match :: ast.statement_expr(&tree, ast.block_statement(&tree, body, 7))
+        first :: ast.match_arm_view(&tree, ast.match_arm(&tree, final_match, 0))
+        final_exit :: ast.block_statement(&tree, first.body, 0)
+        try testing.expect(ast.yield_stmt(&tree, final_exit).value == null)
+        try testing.expect_equal("result", ast.source_text(&tree, ast.node_span(&tree, ast.control_label(&tree, final_exit)?)))
+    }
+    original_body :: ast.function_decl(&tree, ast.child(&tree, root, 0)).body
+    original_value :: ast.statement_expr(&tree, ast.block_statement(&tree, original_body, 0))
+    original_name :: ast.label(&tree, original_value)?
+    try testing.expect(mapping[usize(original_name)] != original_name)
+    try testing.expect_equal(mapping[usize(original_name)], ast.label(&tree, mapping[usize(original_value)])?)
+}
+
+keeps_named_metadata_on_shallow_copy_and_replacement test {
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    builder := ast.init_builder(mem.c_allocator, "target")
+    defer ast.deinit_builder(&builder)
+    span :: ast.Span{ start = 0, end = 6 }
+    name :: try ast.add_identifier(&builder, span, try strpool.intern(&strings, "target"))
+    block :: try ast.add_block(&builder, span, &[])
+    value :: try ast.add_block_expr(&builder, span, block)
+    ast.set_label(&builder, value, name)
+    copied_value :: try ast.copy_node(&builder, value)
+    replacement :: try ast.add_block_expr(&builder, span, try ast.add_block(&builder, span, &[]))
+    ast.replace_node(&builder, replacement, value)
+    exit :: try ast.add_yield_stmt(&builder, span, null)
+    ast.set_control_label(&builder, exit, name)
+    copied_exit :: try ast.copy_node(&builder, exit)
+    replaced_exit :: try ast.add_continue_stmt(&builder, span)
+    ast.replace_node_from_source(&builder, replaced_exit, exit)
+    loop :: try ast.add_while_stmt(&builder, span, name, block)
+    ast.set_label(&builder, loop, name)
+    copied_loop :: try ast.copy_node(&builder, loop)
+    tree :: ast.view(&builder, value)
+    try testing.expect_equal(name, ast.label(&tree, copied_value)?)
+    try testing.expect_equal(name, ast.label(&tree, replacement)?)
+    try testing.expect_equal(name, ast.control_label(&tree, copied_exit)?)
+    try testing.expect_equal(name, ast.control_label(&tree, replaced_exit)?)
+    try testing.expect_equal(name, ast.label(&tree, copied_loop)?)
+    try testing.expect(ast.label(&tree, name) == null)
+    try testing.expect(ast.control_label(&tree, value) == null)
+}
