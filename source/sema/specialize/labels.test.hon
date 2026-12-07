@@ -1,0 +1,111 @@
+import "@std/mem"
+import "@std/arraylist"
+import "@std/testing"
+import "@source/ast"
+import "@source/diagnostics"
+import "@source/strpool"
+import "@source/lexer"
+import "@source/parser"
+import "@source/lower"
+import "@source/ir"
+import "@source/interpreter"
+sema :: import "@source/sema"
+typecheck :: import "@source/sema/check"
+
+@hide:file
+RetiredAllocation :: struct { bytes []mut u8, alignment usize }
+
+@hide:file
+moving_realloc proc(
+    context ?@mut anyopaque, memory ?*mut u8, old_size, new_size, alignment usize,
+) ?*mut u8 {
+    allocation :: mem.raw_alloc(mem.c_allocator, new_size, alignment)
+    if (allocation == null) return null
+    replacement :: allocation?
+    if (memory) |previous| {
+        retired @mut arraylist.ArrayList(RetiredAllocation) :: ptrcast!(context?)
+        arraylist.append(retired, RetiredAllocation{ bytes = previous[..old_size], alignment = alignment }) catch |_| {
+            mem.raw_free(mem.c_allocator, replacement, new_size, alignment)
+            return null
+        }
+        count :: if (old_size < new_size) old_size else new_size
+        memcopy!(replacement[..count], previous[..count])
+        # retain cleared storage until teardown so stale AST views lose their labels deterministically.
+        mem.set(previous[..old_size], u8(0))
+    }
+    return replacement
+}
+
+@hide:file
+expect_moving_block_result proc(source []u8) void ! (
+    mem.AllocError | diagnostics.CapacityError | strpool.InternError | lexer.SourceError | testing.Error
+) {
+    # vary arena occupancy to exercise growth at different points in each block rewrite.
+    for (0..32) |padding| {
+        retired := arraylist.init(RetiredAllocation, mem.c_allocator)
+        defer {
+            for (retired.items) |allocation|
+                mem.raw_free(mem.c_allocator, allocation.bytes.ptr, allocation.bytes.len, allocation.alignment)
+            arraylist.deinit(&retired)
+        }
+        vtable :: mem.AllocatorVTable{
+            alloc = mem.c_allocator.vtable.alloc,
+            realloc = moving_realloc,
+            free = mem.c_allocator.vtable.free,
+        }
+        allocator :: mem.Allocator{ context = &retired, vtable = &vtable }
+        strings := strpool.init(mem.c_allocator)
+        defer strpool.deinit(&strings)
+        store := diagnostics.init(mem.c_allocator)
+        defer diagnostics.deinit(&store)
+        scan := lexer.init(mem.c_allocator)
+        defer lexer.deinit(&scan)
+        try lexer.scan(&scan, source, &strings, &store)
+        builder := ast.init_builder(allocator, source)
+        defer ast.deinit_builder(&builder)
+        root :: try parser.parse_source(&builder, scan.tokens.items, &store)
+        for (0..padding) |_| _ = try ast.add_literal(&builder, .void, diagnostics.Span{ start = 0, end = 0 })
+        tree := ast.view(&builder, root)
+        resolution := try sema.resolve(mem.c_allocator, &tree, &strings, &store)
+        defer sema.deinit(&resolution)
+        elaborated := try elaborate(mem.c_allocator, &builder, root, &resolution, &strings, &store)
+        defer deinit(&elaborated)
+        tree = ast.view(&builder, root)
+        checked := try typecheck.check_elaborated(mem.c_allocator, &tree, &resolution, elaborated.constraints.items, &store)
+        defer typecheck.deinit(&checked)
+        try testing.expect_equal(0, diagnostics.count(&store))
+        module := try lower.lower(mem.c_allocator, &tree, &resolution, &checked, &store)
+        defer ir.deinit(&module)
+        outcome := try interpreter.run(mem.c_allocator, &module, &store)
+        defer interpreter.deinit(&outcome)
+        try testing.expect(outcome.trap == null)
+        try testing.expect_equal(0, diagnostics.count(&store))
+        try testing.expect_equal(i64(42), outcome.value.data.integer)
+    }
+}
+
+value_block_pruning_preserves_labels_across_ast_growth test {
+    try expect_moving_block_result(
+        `main proc() i32 {
+        `    return selected: {
+        `        yield :selected 42
+        `        unreachable
+        `    }
+        `}
+        ,
+    )
+}
+
+residual_blocks_preserve_labels_across_ast_growth test {
+    try expect_moving_block_result(
+        `choose proc(flag bool) i32 {
+        `    T type := i32
+        `    return selected: {
+        `        if (flag) yield :selected T(40)
+        `        yield :selected T(42)
+        `    }
+        `}
+        `main proc() i32 { return choose(false) }
+        ,
+    )
+}
