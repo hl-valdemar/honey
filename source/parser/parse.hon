@@ -692,22 +692,33 @@ parse_for proc(state @mut State, allow_else bool) ast.NodeId ! ParseError {
     }
     after_captures :: state.next_token
     skip_newlines(state)
-    if (
+    needs_grouping := (
         !next_is(state, .open_curly) and !grouped
         and ast.builder_expr_kind(state.builder, iterable) != .call
         and ast.builder_expr_kind(state.builder, iterable) != .invalid
-    ) {
-        diagnostic :: try diagnostics.add(state.diagnostics, .unexpected_token, current(state).span)
-        iterable = try ast.add_invalid_expr(
-            state.builder, ast.builder_span(state.builder, iterable), diagnostic,
-        )
-    }
+    )
+    body_start :: current(state).span
     # a malformed capture list must not swallow the next line's sibling.
     if (
         ast.builder_expr_kind(state.builder, iterable) == .invalid
         and !next_is(state, .open_curly)
     ) state.next_token = after_captures
     body :: try parse_arm(state, allow_else)
+    if (needs_grouping and captures.item != null and !captures.pointer) {
+        needs_grouping = false
+        for (state.builder.source[usize(keyword.span.start)..usize(state.tokens[state.next_token - 1].span.end)]) |byte| {
+            if (byte == '\n') {
+                needs_grouping = true
+                break
+            }
+        }
+    }
+    if (needs_grouping) {
+        diagnostic :: try diagnostics.add(state.diagnostics, .unexpected_token, body_start)
+        iterable = try ast.add_invalid_expr(
+            state.builder, ast.builder_span(state.builder, iterable), diagnostic,
+        )
+    }
     id :: try ast.add_for_stmt(
         state.builder,
         ast.Span{

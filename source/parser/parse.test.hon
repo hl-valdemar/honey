@@ -1623,15 +1623,58 @@ rejects_malformed_inline_forms_without_losing_siblings test {
     }
 }
 
-rejects_bro_invalid_range_headers_without_losing_siblings test {
+parses_single_line_for_value_captures_without_iterable_parentheses test {
     strings := strpool.init(mem.c_allocator)
     defer strpool.deinit(&strings)
-    cases [13][]u8 :: [
+    cases :: [
+        "for items |item| use(item | 1)",
+        "for (items) |item| use(item | 1)",
+        "for 0..10 |item| use(item | 1)",
+        "for (0)..10 |item| use(item | 1)",
+        "for holder.items |item| use(item | 1)",
+        "for rows[a | b] |item| use(item | 1)",
+        "for items[(a | b)..] |item| use(item | 1)",
+        "for [a | b, c] |item| use(item | 1)",
+        "for items |item, index| use(item | 1)",
+        "inline for items |item| use(item | 1)",
+        "outer: for items |item| use(item | 1)",
+        "for (\nitems\n) |item|\nuse(item | 1)",
+        "for values(a | b) |item|\nuse(item | 1)",
+        "for (items) |@item| use(item | 1)",
+    ]
+    for (cases) |header| {
+        diagnostic_store := diagnostics.init(mem.c_allocator)
+        defer diagnostics.deinit(&diagnostic_store)
+        source arraylist.ArrayList(u8) := arraylist.init(mem.c_allocator)
+        defer arraylist.deinit(&source)
+        for ("run proc() void {\n") |byte| try arraylist.append(&source, byte)
+        for (header) |byte| try arraylist.append(&source, byte)
+        for ("\nreturn\n}\n") |byte| try arraylist.append(&source, byte)
+        scan_state := lexer.init(mem.c_allocator)
+        defer lexer.deinit(&scan_state)
+        try lexer.scan(&scan_state, source.items, &strings, &diagnostic_store)
+        tree := try parse(mem.c_allocator, scan_state.tokens.items, source.items, &diagnostic_store)
+        defer ast.deinit(&tree)
+        try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+        body :: ast.function_decl(&tree, ast.package_decl(&tree, 0)).body
+        try testing.expect_equal(2, ast.block_statement_count(&tree, body))
+        loop :: ast.for_stmt(&tree, ast.block_statement(&tree, body, 0))
+        try testing.expect_equal("item", ast.source_text(&tree, ast.node_span(&tree, loop.capture?)))
+        try testing.expect_equal(1, ast.block_statement_count(&tree, loop.body))
+        call :: ast.statement_expr(&tree, ast.block_statement(&tree, loop.body, 0))
+        argument :: ast.call_arg(&tree, call, 0)
+        try testing.expect_equal(ast.BinaryOperator.bit_or, ast.binary_expr(&tree, argument).operator)
+        try testing.expect_equal(ast.StmtKind.return_stmt, ast.stmt_kind(&tree, ast.block_statement(&tree, body, 1)))
+    }
+}
+
+rejects_invalid_range_headers_without_losing_siblings test {
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    cases :: [
         "for -2..1 |i| {}",
         "for 0..limit+1 |i| {}",
         "for (0..limit+1) |i| {}",
-        "for 0..10 |i| continue",
-        "for (0)..10 |i| continue",
         "for 0..10 {}",
         "for 0..10 || {}",
         "for 0..10 |i int| {}",
@@ -1663,6 +1706,48 @@ rejects_bro_invalid_range_headers_without_losing_siblings test {
         last :: ast.block_statement(&tree, body, ast.block_statement_count(&tree, body) - 1)
         try testing.expect_equal(ast.StmtKind.declaration, ast.stmt_kind(&tree, last))
         try testing.expect_equal("kept", ast.source_text(&tree, ast.statement_decl(&tree, last).name))
+    }
+}
+
+rejects_unbraced_control_headers_outside_the_single_line_value_capture_form test {
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    cases :: [
+        "for items |item|\nuse(item)",
+        "for items\n|item| use(item)",
+        "for\nitems |item| use(item)",
+        "for items |item| use(\nitem\n)",
+        "for items[\n0\n] |item| use(item)",
+        "for [\n1, 2\n] |item| use(item)",
+        "for items |@item| use(item)",
+        "for items |_| use(0)",
+        "for items |_, index| use(index)",
+        "for items use(items)",
+        "for items || use(items)",
+        "for items |item,| use(item)",
+        "for items |item\n| use(item)",
+        "for items |item, index, extra| use(item)",
+        "if condition do_something()",
+        "while condition do_something()",
+    ]
+    for (cases) |header| {
+        diagnostic_store := diagnostics.init(mem.c_allocator)
+        defer diagnostics.deinit(&diagnostic_store)
+        source arraylist.ArrayList(u8) := arraylist.init(mem.c_allocator)
+        defer arraylist.deinit(&source)
+        for ("run proc() void {\n") |byte| try arraylist.append(&source, byte)
+        for (header) |byte| try arraylist.append(&source, byte)
+        for ("\n}\nafter :: 9\n") |byte| try arraylist.append(&source, byte)
+        scan_state := lexer.init(mem.c_allocator)
+        defer lexer.deinit(&scan_state)
+        try lexer.scan(&scan_state, source.items, &strings, &diagnostic_store)
+        tree := try parse(mem.c_allocator, scan_state.tokens.items, source.items, &diagnostic_store)
+        defer ast.deinit(&tree)
+        try testing.expect(diagnostics.count(&diagnostic_store) > 0)
+        try testing.expect_equal(2, ast.package_decl_count(&tree))
+        try testing.expect_equal("after", ast.source_text(
+            &tree, ast.statement_decl(&tree, ast.package_decl(&tree, 1)).name,
+        ))
     }
 }
 
