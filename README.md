@@ -18,7 +18,7 @@ the example exits with status `120`, without printing. keep the bootstrap execut
 
 Honey was originally bootstrapped with [Bro](../brolang), which implements the same language. older Bro compilers cannot build the current checkout. compiler releases and source adoption must follow the [two-release bootstrap policy](AGENTS.md#bootstrap-compatibility-required).
 
-the local bootstrap is the retained `0.0.0-dev-install.18` distribution pinned in `build.hon`, including its matching libraries. keep that distribution when installing newer compilers; the active launcher is not the bootstrap pin.
+the local bootstrap is the retained `0.0.0-dev-install.22` distribution pinned in `build.hon`, including its matching libraries. keep that distribution when installing newer compilers; the active launcher is not the bootstrap pin. this local development pin does not imply a published release.
 
 ## try the language
 
