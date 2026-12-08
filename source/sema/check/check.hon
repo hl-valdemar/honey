@@ -3037,32 +3037,27 @@ evaluate_integer proc(state @mut State, id ast.NodeId, allow_local bool) ?Consta
             if (ast.call_arg_count(state.tree, id) != 1) return null
             destination :: state.cells[usize(id)].type
             if (!integer_kind(destination.kind)) return null
-            if (evaluate_integer(state, ast.call_arg(state.tree, id, 0), allow_local)) |value| {
-                if integer_fits(value, destination.kind) return value
-            }
+            value ConstantInteger :: evaluate_integer(state, ast.call_arg(state.tree, id, 0), allow_local) orelse return null
+            if integer_fits(value, destination.kind) return value
             return null
         }
         .unary: {
             view :: ast.unary_expr(state.tree, id)
             if (view.operator != .negate and view.operator != .bit_not) return null
-            if (evaluate_integer(state, view.operand, allow_local)) |value| {
-                if (view.operator == .bit_not) {
-                    family :: bound_family(state, id)
-                    kind :: if (family == .none) TypeKind.int else family
-                    if (!integer_kind(kind) or !integer_fits(value, kind)) return null
-                    mask :: maxval!(u64) >> u64(64 - integer_width(kind))
-                    return constant_from_bits(constant_bits(value, mask) xor mask, kind)
-                }
-                return ConstantInteger{ magnitude = value.magnitude, negative = value.magnitude != 0 and !value.negative }
+            value :: evaluate_integer(state, view.operand, allow_local) orelse return null
+            if (view.operator == .bit_not) {
+                family :: bound_family(state, id)
+                kind :: if (family == .none) TypeKind.int else family
+                if (!integer_kind(kind) or !integer_fits(value, kind)) return null
+                mask :: maxval!(u64) >> u64(64 - integer_width(kind))
+                return constant_from_bits(constant_bits(value, mask) xor mask, kind)
             }
-            return null
+            return ConstantInteger{ magnitude = value.magnitude, negative = value.magnitude != 0 and !value.negative }
         }
         .binary: {
             view :: ast.binary_expr(state.tree, id)
-            left := ConstantInteger{ magnitude = 0 }
-            right := ConstantInteger{ magnitude = 0 }
-            if evaluate_integer(state, view.left, allow_local) |value| left = value else return null
-            if evaluate_integer(state, view.right, allow_local) |value| right = value else return null
+            left :: evaluate_integer(state, view.left, allow_local) orelse return null
+            right := evaluate_integer(state, view.right, allow_local) orelse return null
             if bitwise(view.operator) return constant_bitwise(state, id, left, right)
             if (view.operator == .multiply) {
                 if (right.magnitude != 0 and left.magnitude > divtrunc!(maxval!(u64), right.magnitude)) return null
@@ -3505,10 +3500,8 @@ array_cells proc(state @State, type Type) ?usize {
     if (type.kind == .void) return usize(0)
     if (type.kind == .fallible) {
         descriptor :: state.arrays.items[usize(type.array_type)]
-        success := usize(0)
-        failure := usize(0)
-        if array_cells(state, descriptor.element) |count| success = count else return null
-        if array_cells(state, descriptor.error_type) |count| failure = count else return null
+        success :: array_cells(state, descriptor.element) orelse return null
+        failure :: array_cells(state, descriptor.error_type) orelse return null
         payload :: if (success > failure) success else failure
         if (payload == maxval!(usize)) return null
         return payload + 1
@@ -3517,17 +3510,15 @@ array_cells proc(state @State, type Type) ?usize {
     if (type.kind == .optional) {
         child :: state.arrays.items[usize(type.array_type)].element
         if (child.kind == .pointer or child.kind == .function) return usize(1)
-        if (array_cells(state, child)) |count| {
-            if (count < maxval!(usize)) return count + 1
-        }
+        count :: array_cells(state, child) orelse return null
+        if (count < maxval!(usize)) return count + 1
         return null
     }
     if (type.kind == .record) {
         total := usize(0)
         descriptor :: state.records.items[usize(type.record_type)]
         for state.records.items[usize(type.record_type)].fields |field| {
-            child := usize(0)
-            if array_cells(state, field.type) |value| child = value else return null
+            child :: array_cells(state, field.type) orelse return null
             if (descriptor.is_union) {
                 if (child > total) total = child
             } else {
@@ -3544,8 +3535,7 @@ array_cells proc(state @State, type Type) ?usize {
     if (type.kind != .array) return usize(1)
     view :: state.arrays.items[usize(type.array_type)]
     if (view.len == no_index) return null
-    child := usize(0)
-    if array_cells(state, view.element) |value| child = value else return null
+    child :: array_cells(state, view.element) orelse return null
     extra :: if (view.sentinel != null) usize(1) else usize(0)
     count :: view.len + extra
     if (child != 0 and count > divtrunc!(maxval!(usize), child)) return null
