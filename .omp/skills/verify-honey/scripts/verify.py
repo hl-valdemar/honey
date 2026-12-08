@@ -89,6 +89,31 @@ def main():
                 for label, entry in (("file", source), ("directory", package)):
                     stdout, stderr = run("execution-" + label, 120, compiler, "run", entry)
                     assert stdout == stderr == b"", (stdout, stderr)
+                argument_project = scratch / "argument project"
+                run("execution-project-new", 0, compiler, "new", argument_project)
+                source = argument_project / "source/main.hon"
+                package = source.parent
+                source.write_text(
+                    'import "@std/process"\nimport "@std/mem"\n'
+                    'main proc(init process.Init) i32 {\n'
+                    '    if (init.args.len != 6) return 80\n'
+                    '    if (!mem.eql(u8, init.args[0], init.args[1])) return 81\n'
+                    '    if (!mem.eql(u8, init.args[2], "a b")) return 82\n'
+                    '    if (init.args[3].len != 0) return 83\n'
+                    '    if (!mem.eql(u8, init.args[4], "héllø 世界")) return 84\n'
+                    '    if (!mem.eql(u8, init.args[5], "--release")) return 85\n'
+                    '    for init.args |argument| {\n'
+                    '        if (argument.ptr[argument.len] != 0) return 86\n'
+                    '    }\n'
+                    '    return 23\n}\n'
+                )
+                save(source, "arguments.hon")
+                for label, entry in (("file", source), ("directory", package)):
+                    stdout, stderr = run("execution-arguments-" + label, 23, compiler, "run",
+                                         entry, entry, "a b", "", "héllø 世界", "--release")
+                    assert stdout == stderr == b"", (stdout, stderr)
+                    stdout, stderr = run("execution-no-arguments-" + label, 80, compiler, "run", entry)
+                    assert stdout == stderr == b"", (stdout, stderr)
             else:
                 for entry_label, entry in (("file", source), ("directory", package)):
                     for mode in ("--debug", "--release"):

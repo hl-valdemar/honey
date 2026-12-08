@@ -104,6 +104,8 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! Dr
         verb :: args[1]
         if (mem.eql(verb, "new") or mem.eql(verb, "init")) return project.command(allocator, runtime, args)
         if mem.eql(verb, "translate-c") return cimport.command(allocator, runtime, args)
+        if (mem.eql(verb, "run") and args.len >= 3)
+            return try run_file(allocator, runtime, args[2], args[2..])
         if mem.eql(verb, "lint") return try lint_path(allocator, runtime, args[2..])
         if (mem.eql(verb, "build") and args.len <= 4) return try build_project(allocator, runtime, args)
         if (mem.eql(verb, "install") and args.len <= 4) {
@@ -114,7 +116,6 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! Dr
         }
     }
     if (args.len == 3) {
-        if mem.eql(args[1], "run") return try run_file(allocator, runtime, args[2])
         if mem.eql(args[1], "emit-llvm") return try emit_file(allocator, runtime, args[2])
         if mem.eql(args[1], "test") return try test_path(allocator, runtime, args[2], false)
     }
@@ -179,7 +180,7 @@ build_project proc(allocator mem.Allocator, runtime io.Io, args process.Args) i3
 
 @hide:file
 usage proc(output io.Writer) void ! io.WriteError {
-    try io.write_all(output, "usage: honey run <file-or-directory>\n")
+    try io.write_all(output, "usage: honey run <file-or-directory> [arguments...]\n")
     try io.write_all(output, "       honey emit-llvm <file-or-directory>\n")
     try io.write_all(output, "       honey build <file-or-directory> -o <executable> [--debug|--release]\n")
     try io.write_all(output, "       honey build [project-directory] [--debug|--release]\n")
@@ -403,7 +404,7 @@ test_path proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, configured_p
 }
 
 @hide:file
-run_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8) i32 ! DriverError {
+run_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, arguments process.Args) i32 ! DriverError {
     session := compilation.init(allocator)
     defer compilation.deinit(&session)
     diagnostic_store := diagnostics.init(allocator)
@@ -412,7 +413,7 @@ run_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8) i32 ! DriverE
     module := try compilation.compile(&session, root, &diagnostic_store)
     defer ir.deinit(&module)
     runtime_start :: diagnostics.count(&diagnostic_store)
-    outcome := try interpreter.run(allocator, &module, &diagnostic_store)
+    outcome := try interpreter.run(allocator, &module, &diagnostic_store, arguments)
     defer interpreter.deinit(&outcome)
     value := outcome.value
     failed := false

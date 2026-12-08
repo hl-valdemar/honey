@@ -1,6 +1,6 @@
 import "@tests/support"
 
-native_startup_accepts_argument_slice_alias test {
+startup_accepts_argument_slice_alias test {
     context := try support.init("argument slice alias")
     defer support.deinit(&context)
     project :: try support.path(&context, context.temporary, "project")
@@ -14,16 +14,18 @@ native_startup_accepts_argument_slice_alias test {
     source :: try support.put(&context, project, "main.hon",
         `import "@std/process"
         `import "@std/io"
+        `import "@std/mem"
         `Failure :: enum { failed }
         `main proc(init process.Init) i32 ! (io.WriteError | Failure) {
         `    if (init.args.len != 4) return 80
         `    if (init.args[0].len == 0) return 81
         `    if (init.args.ptr[1].ptr != init.args[1].ptr) return 83
         `    if (init.args[1][0] == '!') return .failed
+        `    if (!mem.eql(u8, init.args[1], "a b")) return 84
+        `    if (init.args[2].len != 0) return 85
+        `    if (!mem.eql(u8, init.args[3], "héllø 世界")) return 86
         `    for (init.args[1..]) |argument| {
         `        if (argument.ptr[argument.len] != 0) return 82
-        `        try io.write_all(io.stdout(init.io), argument)
-        `        try io.write_all(io.stdout(init.io), "\n")
         `    }
         `    return 23
         `}
@@ -33,13 +35,50 @@ native_startup_accepts_argument_slice_alias test {
         built :: try support.run(&context, [context.compiler, "build", source, "-o", context.executable, mode], {})
         try support.expect_result(&context, built, 0, "", "")
         native :: try support.run(&context, [context.executable, "a b", "", "héllø 世界"], {})
-        try support.expect_result(&context, native, 23, "a b\n\nhéllø 世界\n", "")
+        try support.expect_result(&context, native, 23, "", "")
         absent :: try support.run(&context, [context.executable], {})
         try support.expect_result(&context, absent, 80, "", "")
         failed :: try support.run(&context, [context.executable, "!fail", "", ""], {})
         try support.expect_result(&context, failed, 1, "", "")
         try support.remove(&context, context.executable)
     }
+    for [source, project] |entry| {
+        interpreted :: try support.run(&context, [context.compiler, "run", entry, "a b", "", "héllø 世界"], {})
+        try support.expect_result(&context, interpreted, 23, "", "")
+        absent :: try support.run(&context, [context.compiler, "run", entry], {})
+        try support.expect_result(&context, absent, 80, "", "")
+        failed :: try support.run(&context, [context.compiler, "run", entry, "!fail", "", ""], {})
+        try support.expect_result(&context, failed, 1, "", "")
+    }
+    try support.write(&context, source,
+        `import "@std/process"
+        `import "@std/mem"
+        `main proc(init process.Init) i32 {
+        `    if (init.args.len != 6) return 80
+        `    if (!mem.eql(u8, init.args[0], init.args[1])) return 81
+        `    if (!mem.eql(u8, init.args[2], "--release")) return 82
+        `    if (!mem.eql(u8, init.args[3], "--")) return 83
+        `    if (!mem.eql(u8, init.args[4], " \t\n")) return 84
+        `    if (!mem.eql(u8, init.args[5], "'\";$()&|<>*?")) return 85
+        `    return 17
+        `}
+        `
+    )
+    for [source, project] |entry| {
+        interpreted :: try support.run(&context,
+            [context.compiler, "run", entry, entry, "--release", "--", " \t\n", "'\";$()&|<>*?"], {})
+        try support.expect_result(&context, interpreted, 17, "", "")
+    }
+    try support.write(&context, source, "main proc() i32 { return 23 }\n")
+    parameterless :: try support.run(&context, [context.compiler, "run", source, "--release", ""], {})
+    try support.expect_result(&context, parameterless, 23, "", "")
+    try support.write(&context, source,
+        "import \"@std/process\"\nimport \"@std/io\"\nmain proc(init process.Init) void ! io.WriteError {\n    try io.write_all(io.stdout(init.io), \"foreign IO\")\n}\n")
+    foreign_io :: try support.run(&context, [context.compiler, "run", source], {})
+    try support.expect(&context, foreign_io.status == 1 and foreign_io.stdout.len == 0,
+        "interpreted startup preserves the foreign call boundary")
+    try support.expect(&context, support.contains(foreign_io.stderr, "foreign function calls are unsupported by the interpreter"),
+        "system IO reports the foreign call diagnostic")
     try support.write(&context, source,
         "import \"@std/process\"\nmain proc(init process.Init) i32 {\n    _ = init.args.values\n    return 0\n}\n")
     deprecated :: try support.run(&context, [context.compiler, "build", source, "-o", context.executable], {})

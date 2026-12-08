@@ -1,6 +1,7 @@
 import "@std/mem"
 import "@std/arraylist"
 import "@std/enummap"
+import "@std/process"
 import "@source/ir"
 import "@source/diagnostics"
 
@@ -95,6 +96,7 @@ Frame :: struct {
     values []mut ir.Value
     aggregate []mut ir.Value
     addresses []mut Address
+    entry_io bool = false
 }
 
 @hide:file
@@ -193,12 +195,14 @@ evaluation_byte proc(outcome @Outcome, module @ir.Module, pointer ir.Value, inde
 
 #! executes typed IR with invocation/global storage released on every exit.
 #! aggregate results own flat storage released by `deinit`; string IDs and shapes resolve through `module`.
+#! `arguments` supplies process.Init args; strings are copied into invocation-owned, readonly storage.
 run proc(
     allocator mem.Allocator,
     module @ir.Module,
     diagnostic_store @mut diagnostics.Store,
+    arguments process.Args,
 ) Outcome ! (mem.AllocError | diagnostics.CapacityError) {
-    return try execute(false, allocator, module, diagnostic_store, null)
+    return try execute(false, allocator, module, diagnostic_store, null, arguments)
 }
 
 #! executes an isolated compile-time module with bounded work and stack depth.
@@ -209,7 +213,7 @@ run_evaluation proc(
     diagnostic_store @mut diagnostics.Store,
 ) Outcome ! (mem.AllocError | diagnostics.CapacityError) {
     remaining := usize(100000)
-    return try execute(true, allocator, module, diagnostic_store, &remaining)
+    return try execute(true, allocator, module, diagnostic_store, &remaining, &[])
 }
 
 @hide:file
@@ -219,10 +223,9 @@ execute proc(
     module @ir.Module,
     diagnostic_store @mut diagnostics.Store,
     remaining ?@mut usize,
+    arguments process.Args,
 ) Outcome ! (mem.AllocError | diagnostics.CapacityError) {
     entry :: module.entry orelse return Outcome{ trap = module.entry_diagnostic }
-    if (module.entry_init_io != null)
-        return try runtime_trap(diagnostic_store, .unsupported_process_entry, module.functions.items[usize(entry)].span)
 
     transferred := false
     globals :: try mem.alloc(GlobalState, allocator, module.globals.items.len)
@@ -259,9 +262,15 @@ execute proc(
         if (string.len == maxval!(usize) or string.len + 1 > maxval!(usize) - string_size) return .storage_limit_reached
         string_size += string.len + 1
     }
+    startup_arguments process.Args :: if (module.entry_init_io != null) arguments else &[]
+    if (startup_arguments.len > divtrunc!(maxval!(usize), 16) - 1) return .storage_limit_reached
+    for startup_arguments |argument| {
+        if (argument.len == maxval!(usize) or argument.len + 1 > maxval!(usize) - string_size) return .storage_limit_reached
+        string_size += argument.len + 1
+    }
     string_cells :: try mem.alloc(ir.Value, allocator, string_size)
     defer if (!transferred) mem.free(allocator, string_cells)
-    strings :: try mem.alloc(StringView, allocator, module.strings.items.len)
+    strings :: try mem.alloc(StringView, allocator, module.strings.items.len + startup_arguments.len)
     defer if (!transferred) mem.free(allocator, strings)
     string_offset usize := 0
     for (module.strings.items) |string, index| {
@@ -271,6 +280,17 @@ execute proc(
         strings[index] = StringView{ cells = cells }
         string_offset += cells.len
     }
+    for startup_arguments |argument, index| {
+        cells :: string_cells[string_offset..string_offset + argument.len + 1]
+        for argument |byte, i| cells[i] = ir.Value{ type = .u8, data = ir.ValueData{ unsigned = u64(byte) } }
+        cells[argument.len] = ir.Value{ type = .u8, data = ir.ValueData{ unsigned = 0 } }
+        strings[module.strings.items.len + index] = StringView{ cells = cells }
+        string_offset += cells.len
+    }
+    descriptor_count :: if (module.entry_init_io != null) startup_arguments.len + 1 else usize(0)
+    descriptors :: try mem.alloc(ir.Value, allocator, descriptor_count * 16)
+    defer mem.free(allocator, descriptors)
+    descriptor_root := ir.Value{ type = .u8 }
     pointers := arraylist.init(Pointer, allocator)
     defer if (!transferred) arraylist.deinit(&pointers)
     retained := arraylist.init(Frame, allocator)
@@ -285,6 +305,26 @@ execute proc(
     }
     if (module.functions.items[usize(entry)].external_name.len != 0) return try runtime_trap(diagnostic_store, .unsupported_foreign_call, module.functions.items[usize(entry)].span)
     try push_frame(allocator, module, &frames, entry, ir.no_value, null)
+    if module.entry_init_io |system| {
+        for startup_arguments |argument, index| {
+            view :: &strings[module.strings.items.len + index]
+            pointer :: try pointer_value(&pointers, Pointer{
+                root = &view.root, root_type = .u8, root_array = ir.no_array,
+                byte_offset = 0, bytes = view.cells, readonly = true,
+            })
+            ir.write_storage(module, descriptors[index * 16..], pointer)
+            ir.write_storage(module, descriptors[index * 16 + 8..],
+                ir.Value{ type = .usize, data = ir.ValueData{ unsigned = u64(argument.len) } })
+        }
+        args :: ir.aggregate_item(module, frames.items[0].locals[0].value, 1)
+        args.data.elements[0] = try pointer_value(&pointers, Pointer{
+            root = &descriptor_root, root_type = .u8, root_array = ir.no_array,
+            byte_offset = 0, bytes = descriptors[..startup_arguments.len * 16], readonly = true,
+        })
+        args.data.elements[1] = ir.Value{ type = .usize, data = ir.ValueData{ unsigned = u64(startup_arguments.len) } }
+        try push_frame(allocator, module, &frames, system, ir.no_value, null)
+        frames.items[1].entry_io = true
+    }
 
     while frames.items.len != 0 {
         frame_index :: frames.items.len - 1
@@ -317,6 +357,11 @@ execute proc(
             value := ir.Value{}
             if (terminator.value != ir.no_value) value = frames.items[frame_index].values[usize(terminator.value)]
             completed :: frames.items[frame_index]
+            if (completed.entry_io) {
+                local :: &frames.items[0].locals[0]
+                ir.copy_aggregate(module, ir.aggregate_item(module, local.value, 0), value)
+                local.initialized = true
+            }
             # transfer leaves while the completed frame still owns its backing.
             if completed.global |global_index| {
                 copy_value(module, &globals[global_index].value, value)

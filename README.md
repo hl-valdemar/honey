@@ -42,9 +42,9 @@ echo $?  # 120
 ./build/honey emit-llvm programs/factorial.hon
 ```
 
-`main` returns `i32` as the program exit status, or `void` for success; neither implicitly prints. either result may be fallible, with an uncaught error returning status `1`. parameterless entries work with `honey run` and native builds. native applications can use `main proc(init process.Init) i32` from `@std/process` to receive arguments and IO; print explicitly through `@std/io`.
+`main` returns `i32` as the program exit status, or `void` for success; neither implicitly prints. either result may be fallible, with an uncaught error returning status `1`. both `honey run` and native builds accept parameterless entries or `main proc(init process.Init) i32` from `@std/process`. pass interpreter arguments with `honey run <file-or-directory> [arguments...]`. system IO through `@std/io` still requires native execution.
 
-`init.args` is a `process.Args` alias for `[][;0]u8`. use `init.args.len`, `init.args[index]`, or iterate directly. index zero is the executable name; argument strings are borrowed until `main` returns. the former `.values` wrapper is no longer supported.
+`init.args` is a `process.Args` alias for `[][;0]u8`. use `init.args.len`, `init.args[index]`, or iterate directly. index zero is the executable name in native programs or the source path passed to `honey run`; argument strings are borrowed until `main` returns. the former `.values` wrapper is no longer supported.
 
 Honey supports generics, compile-time type construction, records, tagged unions, optionals, explicit error channels, scoped cleanup, arrays, slices and pointers. `::` declares an immutable binding; `:=` declares a mutable binding. unused locals, parameters and captures are errors; use `_` for intentional discards.
 
@@ -203,7 +203,7 @@ shared language behavior belongs in differential acceptance: each feature or sem
 | packages, globals and interpreter-compatible stdlib operations | `tests/native/packages.hon`, `libraries.hon`, `import_names.test.hon` |
 | entry statuses, source diagnostics and defined runtime traps | `tests/native/entry.test.hon`, `unused_locals.test.hon`, `cases_01.test.hon` through `cases_08.test.hon` |
 
-run both `./build/honey test tests/native` and `./build/honey test tests/abi` for this coverage. foreign calls and `process.Init` are native-only and tested separately within those suites, not compared for parity. interpreter execution limits are implementation bounds, not shared language behavior. this is regression coverage, not a proof of equivalence for every possible program.
+run both `./build/honey test tests/native` and `./build/honey test tests/abi` for this coverage. `process.Init` argument access works in both engines; foreign calls, including system IO, remain native-only. interpreter execution limits are implementation bounds, not shared language behavior. this is regression coverage, not a proof of equivalence for every possible program.
 
 write tests in `.test.hon` files using `name test { ... }` and `@std/testing` assertions such as `try testing.expect_equal(expected, actual)`. each test runs in a separate native child process, so a trap does not prevent later tests from running. `test import "@package"` explicitly includes another package's tests.
 
