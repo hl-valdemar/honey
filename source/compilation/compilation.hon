@@ -365,11 +365,12 @@ load_imports proc(
             imported :: ast.import_decl(&tree, node)
             if (imported.test_only != test_only) continue
             path :: ast.source_text(&tree, imported.path)
-            target ?PackageId := null
-            if (path.len == 0 or path[0] == '/' or (path.len == 1 and path[0] == '@')) {
-                _ = try diagnostics.add(diagnostic_store, .invalid_import_path, imported.path)
-            } else {
-                resolved := loader.resolve(
+            target ?PackageId :: import_target: {
+                if (path.len == 0 or path[0] == '/' or (path.len == 1 and path[0] == '@')) {
+                    _ = try diagnostics.add(diagnostic_store, .invalid_import_path, imported.path)
+                    yield :import_target null
+                }
+                resolved :: loader.resolve(
                     compilation.allocator,
                     project_root,
                     compilation.packages.items[usize(id)].path,
@@ -377,29 +378,23 @@ load_imports proc(
                 ) catch |err| {
                     match err {
                         .out_of_memory: return err
-                        .invalid_path: {
-                            _ = try diagnostics.add(diagnostic_store, .invalid_import_path, imported.path)
-                            try arraylist.append(&compilation.imports, Import{ node = node, target = null })
-                            continue
-                        }
-                        else: {
-                            _ = try diagnostics.add(diagnostic_store, .package_unavailable, imported.path)
-                            try arraylist.append(&compilation.imports, Import{ node = node, target = null })
-                            continue
-                        }
+                        .invalid_path: _ = try diagnostics.add(diagnostic_store, .invalid_import_path, imported.path)
+                        else: _ = try diagnostics.add(diagnostic_store, .package_unavailable, imported.path)
                     }
+                    yield :import_target null
                 }
                 owned := true
                 defer { if (owned) mem.free(compilation.allocator, resolved) }
-                if (try fs.kind(compilation.allocator, resolved) == .directory) {
-                    owned = false
-                    target = try load_package(compilation, runtime, project_root, resolved, null, imported.path, imported.test_only, diagnostic_store)
-                    if (imported.test_only) {
-                        try enable_tests(compilation, runtime, project_root, target?, true, diagnostic_store)
-                    }
-                } else {
+                if (try fs.kind(compilation.allocator, resolved) != .directory) {
                     _ = try diagnostics.add(diagnostic_store, .package_unavailable, imported.path)
+                    yield :import_target null
                 }
+                owned = false
+                package :: try load_package(compilation, runtime, project_root, resolved, null, imported.path, imported.test_only, diagnostic_store)
+                if (imported.test_only) {
+                    try enable_tests(compilation, runtime, project_root, package, true, diagnostic_store)
+                }
+                yield :import_target package
             }
             try arraylist.append(&compilation.imports, Import{ node = node, target = target })
         }
