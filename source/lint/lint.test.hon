@@ -1,0 +1,202 @@
+import "@std/mem"
+import "@std/io"
+import "@std/testing"
+import "@std/arraylist"
+
+import "@source/ast"
+import "@source/diagnostics"
+import "@source/lexer"
+import "@source/parser"
+import "@source/strpool"
+
+@hide:file
+expect_guards proc(source []u8, expected [][]u8, enabled bool) void ! (Error | testing.Error) {
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    diagnostic_store := diagnostics.init(mem.c_allocator)
+    defer diagnostics.deinit(&diagnostic_store)
+    scanner := lexer.init(mem.c_allocator)
+    defer lexer.deinit(&scanner)
+    builder := ast.init_builder(mem.c_allocator, "")
+    defer ast.deinit_builder(&builder)
+
+    other :: "other proc() void { if (other) |value| use(value) }"
+    _ = try ast.set_source(&builder, "other.hon", other)
+    try lexer.scan(&scanner, other, &strings, &diagnostic_store)
+    _ = try parser.parse_source(&builder, scanner.tokens.items, &diagnostic_store)
+    source_id :: try ast.set_source(&builder, "capture.hon", source)
+    scanner.source_id = source_id
+    arraylist.clear(&scanner.tokens)
+    try lexer.scan(&scanner, source, &strings, &diagnostic_store)
+    root :: try parser.parse_source(&builder, scanner.tokens.items, &diagnostic_store)
+    tree :: ast.view(&builder, root)
+    try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+    findings := try check(mem.c_allocator, &tree, enabled)
+    defer arraylist.deinit(&findings)
+    try testing.expect_equal(expected.len, findings.items.len)
+    for (findings.items) |finding, index| {
+        try testing.expect_equal(source_id, finding.span.source)
+        try testing.expect_equal(expected[index], ast.source_text(&tree, finding.span))
+    }
+}
+
+flags_only_parenthesized_single_line_captures test {
+    try expect_guards(
+        `run proc() void {
+        `    if (first) |value| use(value)
+        `    if second |value| use(value)
+        `    while (next()) |value| use(value)
+        `    while next() |value| use(value)
+        `    if (third) |value| { use(value) }
+        `    while (fourth) |value| { use(value) }
+        `    if (flag) use(flag)
+        `    while (flag) { use(flag) }
+        `    for (items) |value| use(value)
+        `    if (fifth) |value| use(value)
+        `    else {
+        `        use(fallback)
+        `    }
+        `    if (sixth) |value| (use(value))
+        `    while (seventh) |value| : next() { use(value) }
+        `}
+        , &["(first)", "(next())", "(third)", "(fourth)", "(fifth)", "(sixth)", "(seventh)"], true)
+}
+
+keeps_multiline_and_multiple_statement_captures test {
+    try expect_guards(
+        `run proc() void {
+        `    if (
+        `        first
+        `    ) |value| use(value)
+        `    while (second) |value|
+        `        use(value)
+        `    if (third) |value| {
+        `        use(value)
+        `    }
+        `    while (fourth) |value| { use(value) use(value) }
+        `    if (fifth) |value| {}
+        `    if (sixth) |value| { use(value) use(value) }
+        `    if (seventh) |value| (use(value)
+        `    )
+        `}
+        , &[], true)
+}
+
+preserves_required_grouping_and_flags_redundant_outer_layers test {
+    try expect_guards(
+        `run proc() void {
+        `    if (left | right) |value| use(value)
+        `    while (Record{ value = 1 }) |value| use(value)
+        `    if ((left | right)) |value| use(value)
+        `    while ((Record{ value = 1 })) |value| use(value)
+        `    if (left + (right | extra)) |value| use(value)
+        `    while (lookup(Record{ value = 1 }, left | right)) |value| use(value)
+        `    if ((left) | (right)) |value| use(value)
+        `    if ((first) + (second)) |value| use(value)
+        `    if (left) + right |value| use(value)
+        `}
+        , &["((left | right))", "((Record{ value = 1 }))", "(left + (right | extra))", "(lookup(Record{ value = 1 }, left | right))", "((first) + (second))"], true)
+}
+
+ignores_punctuation_inside_literals_and_honey_comments test {
+    try expect_guards(
+        `run proc() void {
+        `    if (lookup("| ) ( { } #", ')', '|', '{')) |value| use(value)
+        `    while (@"if"("# | ) {")) |value| use(value)
+        `    if (first) |value| use(value) # ) | { ignored
+        `    if (second # ) | { ignored
+        `    ) |value| use(value)
+        `    if (third) |value| # body follows a line comment
+        `        use(value)
+        `}
+        , &["(lookup(\"| ) ( { } #\", ')', '|', '{'))", "(@\"if\"(\"# | ) {\"))", "(first)"], true)
+}
+
+handles_crlf_without_treating_comments_as_block_comments test {
+    try expect_guards(
+        "run proc() void {\r\n    if (first) |value| use(value) # comment\r\n    while (second) |value| { use(value) }\r\n    if (third) |value|\r\n        use(value)\r\n    if (\r\n        fourth\r\n    ) |value| use(value)\r\n}",
+        &["(first)", "(second)"],
+        true,
+    )
+}
+
+checks_optional_if_expressions_without_linting_other_optional_matches test {
+    try expect_guards(
+        `first :: if (value) |payload| payload else null
+        `second :: if value |payload| payload else null
+        `third :: if (left | right) |payload| payload else null
+        `fourth :: if ((left | right)) |payload| payload else null
+        `fifth :: if (Record{ value = 1 }) |payload| payload else null
+        `sixth :: if ((Record{ value = 1 })) |payload| payload else null
+        `seventh :: value orelse fallback
+        `eighth :: if (flag) true else false
+        `ninth :: if (
+        `    value
+        `) |payload| payload else null
+        , &["(value)", "((left | right))", "((Record{ value = 1 }))"], true)
+}
+
+disabled_rule_returns_no_findings test {
+    try expect_guards("run proc() void { if (value) |payload| use(payload) }", &[], false)
+}
+
+@hide:file
+RenderOutput :: struct {
+    bytes []mut u8
+    len usize = 0
+    fail bool = false
+}
+
+@hide:file
+render_write proc(context ?@mut anyopaque, _ io.Handle, bytes []u8) usize ! io.WriteError {
+    output @mut RenderOutput :: ptrcast!(context?)
+    if (output.fail or output.len == output.bytes.len) return .write_failed
+    length :: if (bytes.len > 3) usize(3) else bytes.len
+    if (length > output.bytes.len - output.len) return .write_failed
+    memcopy!(output.bytes[output.len..output.len + length], bytes[..length])
+    output.len += length
+    return length
+}
+
+renders_exact_source_location_and_propagates_writer_failure test {
+    source :: "run proc() void {\n    if (value) |answer| return answer\n}"
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    diagnostic_store := diagnostics.init(mem.c_allocator)
+    defer diagnostics.deinit(&diagnostic_store)
+    scanner := lexer.init(mem.c_allocator)
+    defer lexer.deinit(&scanner)
+    builder := ast.init_builder(mem.c_allocator, "")
+    defer ast.deinit_builder(&builder)
+    _ = try ast.set_source(&builder, "unrelated.hon", "")
+    source_id :: try ast.set_source(&builder, "capture.hon", source)
+    scanner.source_id = source_id
+    try lexer.scan(&scanner, source, &strings, &diagnostic_store)
+    root :: try parser.parse_source(&builder, scanner.tokens.items, &diagnostic_store)
+    tree :: ast.view(&builder, root)
+    try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+    findings := try check(mem.c_allocator, &tree, true)
+    defer arraylist.deinit(&findings)
+    try testing.expect_equal(1, findings.items.len)
+    try testing.expect_equal(u32(25), findings.items[0].span.start)
+    try testing.expect_equal(u32(32), findings.items[0].span.end)
+    try testing.expect_equal(source_id, findings.items[0].span.source)
+    storage [1024]mut u8 := undefined
+    output := RenderOutput{ bytes = storage[..] }
+    writer :: io.Writer{ context = &output, handle = io.Handle{ file_desc = -1 }, write = render_write }
+    try render(writer, ast.source_files(&tree), findings.items[0])
+    try testing.expect_equal(
+        `lint[redundant_capture_parens]: redundant outer parentheses around value capture
+        ` --> capture.hon:2:8
+        `  |
+        `2 |     if (value) |answer| return answer
+        `  |        ^^^^^^^
+        `
+        , output.bytes[..output.len])
+    output.fail = true
+    render(writer, ast.source_files(&tree), findings.items[0]) catch |err| {
+        try testing.expect_equal(io.WriteError.write_failed, err)
+        return
+    }
+    try testing.expect(false)
+}

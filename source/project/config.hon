@@ -14,6 +14,12 @@ TranslateCConfig :: struct {
     omit_prefix []mut []u8
 }
 
+LintConfig :: struct {
+    on_build bool = false
+    fail_on_violation bool = true
+    redundant_capture_parens bool = true
+}
+
 #! owns paths, target, linker arguments and translate-c rule strings; release exactly once with deinit_config.
 #! source/output are absolute; target is a validated Darwin arm64 Clang/LLVM triple.
 #! arguments are ready to append after the LLVM input.
@@ -27,6 +33,7 @@ Config :: struct {
     install_self_hosted bool = false
     install_bootstrap [;0]u8 = ""
     target [;0]u8 = "arm64-apple-macosx11.0.0"
+    lint LintConfig = LintConfig{}
     arguments arraylist.ArrayList([;0]u8)
     translate_c arraylist.ArrayList(TranslateCConfig)
     owned arraylist.ArrayList([]mut u8)
@@ -77,7 +84,7 @@ pair proc(config @mut Config, option, value []u8) void ! Error {
 }
 
 #! discovers build.hon from a directory or its ancestors, type-checks its BuildConfig
-#! and optional InstallConfig/translate_c rules, then evaluates them with Honey's bounded constant interpreter.
+#! and optional installation, translate-c and lint settings with Honey's bounded constant interpreter.
 #! optional reads return name == "" and no arguments when no config is declared.
 #! library selection is skipped for metadata-only callers when `resolve_libraries` is false.
 #! no output directories are created. diagnostics are local; return status 2 on failure.
@@ -97,7 +104,7 @@ load_config proc(allocator mem.Allocator, runtime io.Io, input []u8, required, r
     }
     declarations :: try config_declarations(allocator, runtime, build_path)
     if (!declarations.config) {
-        if (!required and !declarations.translate_c) return config
+        if (!required and !declarations.translate_c and !declarations.lint) return config
         try io.print("{s}: build config: missing top-level config declaration\n", io.stderr(runtime), {build_path})
         return .invalid_config
     }
@@ -110,13 +117,14 @@ load_config proc(allocator mem.Allocator, runtime io.Io, input []u8, required, r
     # the typed snapshot keeps field extraction independent of BuildConfig declaration order.
     # imported package identities are wired exactly like the compiler's native test runner.
     runner_rule :: if (declarations.translate_c) "TranslateCConfig :: alias __honey_build.TranslateCConfig\n" else "TranslateCConfig :: struct { name []u8\n omit_prefix [][]u8 }\n"
-    runner_text :: "__honey_build :: import \"build\"\n__honey_project :: import \"project\"\nSnapshot :: struct {\n name []u8\n source []u8\n libraries [][]u8\n lib_paths [][]u8\n includes [][]u8\n defines [][]u8\n links [][]u8\n frameworks [][]u8\n rpaths [][]u8\n linkage u8\n macos_deployment_target []u8\n install_version []u8 = \"0.0.0-dev\"\n install_self_hosted u8 = 0\n install_bootstrap []u8 = \"\"\n translate_c []TranslateCConfig = &[]\n}\nsnapshot proc(value __honey_build.BuildConfig) Snapshot {\n return Snapshot{ name = value.name, source = value.source, libraries = value.libraries, lib_paths = value.lib_paths, includes = value.includes, defines = value.defines, links = value.links, frameworks = value.frameworks, rpaths = value.rpaths, linkage = match value.linkage { .automatic: u8(0), .static: u8(1), .shared: u8(2) }, macos_deployment_target = value.macos_deployment_target }\n}\n"
+    runner_text :: "__honey_build :: import \"build\"\n__honey_project :: import \"project\"\nSnapshot :: struct {\n name []u8\n source []u8\n libraries [][]u8\n lib_paths [][]u8\n includes [][]u8\n defines [][]u8\n links [][]u8\n frameworks [][]u8\n rpaths [][]u8\n linkage u8\n macos_deployment_target []u8\n install_version []u8 = \"0.0.0-dev\"\n install_self_hosted u8 = 0\n install_bootstrap []u8 = \"\"\n translate_c []TranslateCConfig = &[]\n lint_on_build u8 = 0\n lint_fail_on_violation u8 = 1\n lint_redundant_capture_parens u8 = 1\n}\nsnapshot proc(value __honey_build.BuildConfig) Snapshot {\n return Snapshot{ name = value.name, source = value.source, libraries = value.libraries, lib_paths = value.lib_paths, includes = value.includes, defines = value.defines, links = value.links, frameworks = value.frameworks, rpaths = value.rpaths, linkage = match value.linkage { .automatic: u8(0), .static: u8(1), .shared: u8(2) }, macos_deployment_target = value.macos_deployment_target }\n}\n"
     # absent optional settings never reference their build types, preserving older vendored std/build.
     runner_installation :: if (declarations.installation) "installation_snapshot proc(value __honey_build.InstallConfig) Snapshot {\n result := snapshot(__honey_project.config)\n result.install_version = value.version\n result.install_self_hosted = if (value.self_hosted) u8(1) else u8(0)\n result.install_bootstrap = value.bootstrap\n return result\n}\nbase_snapshot proc() Snapshot { return installation_snapshot(__honey_project.installation) }\n" else "base_snapshot proc() Snapshot { return snapshot(__honey_project.config) }\n"
-    runner_main :: if (declarations.translate_c) "translate_c_snapshot proc(value []__honey_build.TranslateCConfig) Snapshot {\n result := base_snapshot()\n result.translate_c = value\n return result\n}\nsnapshot_entry proc() Snapshot { return translate_c_snapshot(__honey_project.translate_c) }\n" else "snapshot_entry proc() Snapshot { return base_snapshot() }\n"
+    runner_translation :: if (declarations.translate_c) "translate_c_snapshot proc(value []__honey_build.TranslateCConfig) Snapshot {\n result := base_snapshot()\n result.translate_c = value\n return result\n}\nconfigured_snapshot proc() Snapshot { return translate_c_snapshot(__honey_project.translate_c) }\n" else "configured_snapshot proc() Snapshot { return base_snapshot() }\n"
+    runner_lint :: if (declarations.lint) "lint_snapshot proc(value __honey_build.LintConfig) Snapshot {\n result := configured_snapshot()\n result.lint_on_build = if (value.on_build) u8(1) else u8(0)\n result.lint_fail_on_violation = if (value.fail_on_violation) u8(1) else u8(0)\n result.lint_redundant_capture_parens = if (value.rules.redundant_capture_parens) u8(1) else u8(0)\n return result\n}\nsnapshot_entry proc() Snapshot { return lint_snapshot(__honey_project.lint) }\n" else "snapshot_entry proc() Snapshot { return configured_snapshot() }\n"
     bytes := arraylist.init(u8, allocator)
     defer arraylist.deinit(&bytes)
-    runner_parts [4][]u8 :: [runner_text, runner_rule, runner_installation, runner_main]
+    runner_parts [5][]u8 :: [runner_text, runner_rule, runner_installation, runner_translation, runner_lint]
     for (runner_parts) |part| {
         for part |byte| try arraylist.append(&bytes, byte)
     }
@@ -142,7 +150,16 @@ load_config proc(allocator mem.Allocator, runtime io.Io, input []u8, required, r
         return .invalid_config
     }
     value :: outcome.value
-    if (value.type != .record or module.arrays.items[usize(value.array_type)].fields.len != 15) return .invalid_config
+    if (value.type != .record or module.arrays.items[usize(value.array_type)].fields.len != 18) return .invalid_config
+    lint_on_build :: ir.aggregate_item(&module, value, 15).data.unsigned
+    lint_fail_on_violation :: ir.aggregate_item(&module, value, 16).data.unsigned
+    lint_redundant_capture_parens :: ir.aggregate_item(&module, value, 17).data.unsigned
+    if (lint_on_build > 1 or lint_fail_on_violation > 1 or lint_redundant_capture_parens > 1) return .invalid_config
+    config.lint = LintConfig{
+        on_build = lint_on_build == 1,
+        fail_on_violation = lint_fail_on_violation == 1,
+        redundant_capture_parens = lint_redundant_capture_parens == 1,
+    }
     try read_translate_c(&config, runtime, &module, &outcome, ir.aggregate_item(&module, value, 14))
     config.install_version = try read_text(&config, &module, &outcome, ir.aggregate_item(&module, value, 11))
     self_hosted :: ir.aggregate_item(&module, value, 12).data.unsigned
@@ -418,6 +435,7 @@ ConfigDeclarations :: struct {
     config bool = false
     installation bool = false
     translate_c bool = false
+    lint bool = false
 }
 
 @hide:file
@@ -447,6 +465,7 @@ config_declarations proc(allocator mem.Allocator, runtime io.Io, build_path []u8
         if mem.eql(declaration_name, "config") result.config = true
         if mem.eql(declaration_name, "installation") result.installation = true
         if mem.eql(declaration_name, "translate_c") result.translate_c = true
+        if mem.eql(declaration_name, "lint") result.lint = true
     }
     return result
 }

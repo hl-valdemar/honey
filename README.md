@@ -117,6 +117,32 @@ honey install --rollback app
 
 `run`, `build`, `emit-llvm` and `test` accept a file or package directory. a file selects only that file; a directory loads its source files together. production commands exclude test files and test-only imports. imports have file-local namespaces: `import "@std/io"` makes `io` available, while `helpers :: import "../helpers"` assigns an explicit alias. `@` paths start at the project root.
 
+## lint
+
+```sh
+honey lint                  # lint config.source from build.hon
+honey lint source           # lint an explicit package or file
+honey lint source --nonfatal # report violations without failing for lint alone
+```
+
+the first rule, `redundant_capture_parens`, reports optional outer parentheses on single-line `if` and `while` value captures with one body statement, including a one-statement braced body. it also checks optional `if` expressions. keep parentheses required by the grammar, such as bitwise OR before a capture. multiline forms and non-capture guards are unchanged. lint does not rewrite files or run the program.
+
+add an optional top-level setting beside `config` in `build.hon`:
+
+```hon
+lint :: build.LintConfig{
+    on_build = true,
+    fail_on_violation = false,
+    rules = build.LintRules{ redundant_capture_parens = true },
+}
+```
+
+omitting `lint` leaves the automatic build pass off. explicit `honey lint` still checks the enabled rule and fails for violations by default. `on_build` enables the same rule as a separate pass for project builds and explicit `-o` builds, before native code generation. it does not enable automatic linting for `run`, `test` or `emit-llvm`. imported dependencies are not lint targets.
+
+`fail_on_violation = false` and `--nonfatal` keep lint diagnostics visible without making them failures. syntax/import errors still fail standalone lint; compilation and infrastructure errors still fail builds. standalone lint checks syntax, not semantic types, and needs no `main`.
+
+existing projects without lint settings retain their vendored `std/build`. explicitly update that package from a matching compiler distribution before using `build.LintConfig`; builds never refresh vendored files.
+
 ## native libraries and C bindings
 
 configure native dependencies in `build.hon` using `libraries`, `lib_paths`, `includes`, `defines`, `links`, `frameworks` and `rpaths`. paths are project-relative unless absolute. `linkage = .static` or `.shared` selects dependency libraries, not the executable's output kind. see [BuildConfig](std/build/build.hon) for the complete configuration interface.

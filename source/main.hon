@@ -6,6 +6,8 @@ import "@std/io"
 import "@std/process"
 
 import "@source/diagnostics"
+import "@source/ast"
+import "@source/lint"
 import "@source/compilation"
 import "@source/ir"
 import "@source/interpreter"
@@ -31,6 +33,7 @@ test import "@source/strpool"
 test import "@source/lexer"
 test import "@source/ast"
 test import "@source/parser"
+test import "@source/lint"
 test import "@source/sema"
 test import "@source/sema/check"
 test import "@source/sema/specialize"
@@ -101,6 +104,7 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! Dr
         verb :: args[1]
         if (mem.eql(verb, "new") or mem.eql(verb, "init")) return project.command(allocator, runtime, args)
         if mem.eql(verb, "translate-c") return cimport.command(allocator, runtime, args)
+        if mem.eql(verb, "lint") return try lint_path(allocator, runtime, args[2..])
         if (mem.eql(verb, "build") and args.len <= 4) return try build_project(allocator, runtime, args)
         if (mem.eql(verb, "install") and args.len <= 4) {
             if (args.len == 4 and mem.eql(args[2], "--rollback")) {
@@ -132,7 +136,7 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! Dr
                 return 2
             }
             defer project.deinit_config(&config)
-            return try build_file(allocator, runtime, args[2], args[4], mode, config.arguments.items, config.target)
+            return try build_file(allocator, runtime, args[2], args[4], mode, config.arguments.items, config.target, config.lint)
         }
     }
     try usage(io.stderr(runtime))
@@ -170,7 +174,7 @@ build_project proc(allocator mem.Allocator, runtime io.Io, args process.Args) i3
         try io.write_all(io.stderr(runtime), "\n")
         return 2
     }
-    return try build_file(allocator, runtime, config.source, config.output, mode, config.arguments.items, config.target)
+    return try build_file(allocator, runtime, config.source, config.output, mode, config.arguments.items, config.target, config.lint)
 }
 
 @hide:file
@@ -182,6 +186,7 @@ usage proc(output io.Writer) void ! io.WriteError {
     try io.write_all(output, "       honey install [project-directory] [--debug|--release]\n")
     try io.write_all(output, "       honey install --rollback <name>\n")
     try io.write_all(output, "       honey test [file-or-directory]\n")
+    try io.write_all(output, "       honey lint [file-or-directory] [--nonfatal]\n")
     try io.write_all(output, "       honey new <project-path>\n")
     try io.write_all(output, "       honey init\n")
     try io.write_all(output, "       honey translate-c <name> --header <header> (--all | --symbol <name>) [--target <target>] [options]\n")
@@ -210,6 +215,63 @@ emit_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8) i32 ! Driver
 }
 
 @hide:file
+lint_path proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! DriverError {
+    path [;0]u8 := "."
+    has_path := false
+    nonfatal := false
+    for args |argument| {
+        if (!nonfatal and mem.eql(argument, "--nonfatal")) {
+            nonfatal = true
+        } else if (!has_path and argument.len != 0 and argument[0] != '-') {
+            path = argument
+            has_path = true
+        } else {
+            try usage(io.stderr(runtime))
+            return 2
+        }
+    }
+    config := project.load_config(allocator, runtime, path, !has_path, false) catch |_| {
+        try io.print("honey lint: cannot load project configuration for {s}\n", io.stderr(runtime), {path})
+        return 2
+    }
+    defer project.deinit_config(&config)
+    selected :: if (has_path) path else config.source
+    session := compilation.init(allocator)
+    defer compilation.deinit(&session)
+    store := diagnostics.init(allocator)
+    defer diagnostics.deinit(&store)
+    root :: try compilation.load(&session, runtime, selected, &store)
+    if (diagnostics.count(&store) != 0) {
+        try report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &store, null, 0)
+        return 1
+    }
+    violations :: try lint_sources(allocator, runtime, &session, root, config.lint)
+    return if (violations and config.lint.fail_on_violation and !nonfatal) 1 else 0
+}
+
+@hide:file
+lint_sources proc(
+    allocator mem.Allocator,
+    runtime io.Io,
+    session @compilation.Compilation,
+    root compilation.PackageId,
+    settings project.LintConfig,
+) bool ! DriverError {
+    if (!settings.redundant_capture_parens) return false
+    violations := false
+    for (session.packages.items[usize(root)].sources.items) |id| {
+        tree :: ast.view(&session.builder, compilation.source(session, id).root)
+        findings := try lint.check(allocator, &tree, settings.redundant_capture_parens)
+        defer arraylist.deinit(&findings)
+        for findings.items |finding| {
+            try lint.render(io.stderr(runtime), ast.source_files(&tree), finding)
+        }
+        if (findings.items.len != 0) violations = true
+    }
+    return violations
+}
+
+@hide:file
 build_file proc(
     allocator mem.Allocator,
     runtime io.Io,
@@ -218,12 +280,17 @@ build_file proc(
     mode [;0]u8,
     native_arguments [][;0]u8,
     target [;0]u8,
+    lint_settings project.LintConfig,
 ) i32 ! DriverError {
     session := compilation.init(allocator)
     defer compilation.deinit(&session)
     diagnostic_store := diagnostics.init(allocator)
     defer diagnostics.deinit(&diagnostic_store)
     root :: try compilation.load(&session, runtime, path, &diagnostic_store)
+    if (lint_settings.on_build and diagnostics.count(&diagnostic_store) == 0) {
+        violations :: try lint_sources(allocator, runtime, &session, root, lint_settings)
+        if (violations and lint_settings.fail_on_violation) return 1
+    }
     module := try compilation.compile(&session, root, &diagnostic_store)
     defer ir.deinit(&module)
     optimization [;0]u8 :: if (mem.eql(mode, "--release")) "-O2" else "-O0"

@@ -1,0 +1,198 @@
+import "@std/mem"
+import "@std/io"
+import "@std/arraylist"
+
+import "@source/ast"
+import "@source/diagnostics"
+import "@source/lexer"
+import "@source/parser"
+import "@source/strpool"
+
+Finding :: struct { span diagnostics.Span }
+Error :: alias mem.AllocError | diagnostics.CapacityError | lexer.SourceError | strpool.InternError
+
+@hide:file
+State :: struct {
+    source @ast.Tree
+    findings arraylist.ArrayList(Finding)
+    visited []mut bool
+    scanner lexer.State
+    strings strpool.StringPool
+    diagnostics diagnostics.Store
+    probe arraylist.ArrayList(lexer.Token)
+}
+
+#! checks only nodes reachable from `source.root`, before semantic mutation.
+#! findings borrow source spans; the caller owns the list and releases it with arraylist.deinit.
+check proc(allocator mem.Allocator, source @ast.Tree, redundant_capture_parens bool) arraylist.ArrayList(Finding) ! Error {
+    findings :: arraylist.init(Finding, allocator)
+    if (!redundant_capture_parens) return findings
+    visited :: try mem.alloc(bool, allocator, ast.node_count(source))
+    defer mem.free(allocator, visited)
+    mem.set(visited, false)
+    state := State{
+        source = source,
+        findings = findings,
+        visited = visited,
+        scanner = lexer.init(allocator),
+        strings = strpool.init(allocator),
+        diagnostics = diagnostics.init(allocator),
+        probe = arraylist.init(allocator),
+    }
+    errdefer arraylist.deinit(&state.findings)
+    defer lexer.deinit(&state.scanner)
+    defer strpool.deinit(&state.strings)
+    defer diagnostics.deinit(&state.diagnostics)
+    defer arraylist.deinit(&state.probe)
+    try visit(&state, source.root)
+    return state.findings
+}
+
+#! writes a finding without allocating or closing the borrowed output.
+render proc(output io.Writer, sources []diagnostics.Source, finding Finding) void ! io.WriteError {
+    try io.write_all(output, "lint[redundant_capture_parens]: redundant outer parentheses around value capture\n")
+    try diagnostics.render_span(output, sources, finding.span, "")
+}
+
+@hide:file
+visit proc(state @mut State, node ast.NodeId) void ! Error {
+    if (state.visited[usize(node)]) return
+    state.visited[usize(node)] = true
+    source :: state.source
+    match ast.node_class(source, node) {
+        .statement: match ast.stmt_kind(source, node) {
+            .if_stmt: {
+                branch :: ast.if_stmt(source, node)
+                if branch.capture |capture| {
+                    if (ast.block_statement_count(source, branch.then_block) == 1)
+                        try check_capture(state, branch.span, branch.condition, capture, branch.then_block)
+                }
+            }
+            .while_stmt: {
+                loop :: ast.while_stmt(source, node)
+                if loop.capture |capture| {
+                    if (ast.block_statement_count(source, loop.body) == 1)
+                        try check_capture(state, loop.span, loop.condition, capture, loop.body)
+                }
+            }
+            else: {}
+        }
+        .expression: {
+            if (ast.expr_kind(source, node) == .match_expr and ast.match_expr(source, node).optional_capture) {
+                arm :: ast.match_arm_view(source, ast.match_arm(source, node, 0))
+                if arm.capture |capture| {
+                    single_body :: (
+                        ast.expr_kind(source, arm.body) != .block_expr
+                        or ast.block_statement_count(source, ast.block_expr(source, arm.body)) == 1
+                    )
+                    if (single_body)
+                        try check_capture(state, ast.node_span(source, node), ast.match_expr(source, node).subject, capture, arm.body)
+                }
+            }
+        }
+        else: {}
+    }
+    for (0..ast.child_count(source, node)) |index| try visit(state, ast.child(source, node, index))
+}
+
+@hide:file
+same_guard proc(left @ast.Tree, left_node ast.NodeId, right @ast.Tree, right_node ast.NodeId) bool {
+    left_span :: ast.node_span(left, left_node)
+    right_span :: ast.node_span(right, right_node)
+    if (left_span.start != right_span.start or left_span.end != right_span.end) return false
+    class :: ast.node_class(left, left_node)
+    if (class != ast.node_class(right, right_node)) return false
+    if (class == .expression and ast.expr_kind(left, left_node) != ast.expr_kind(right, right_node)) return false
+    if (class == .statement and ast.stmt_kind(left, left_node) != ast.stmt_kind(right, right_node)) return false
+    count :: ast.child_count(left, left_node)
+    if (count != ast.child_count(right, right_node)) return false
+    for (0..count) |index| {
+        if (!same_guard(left, ast.child(left, left_node, index), right, ast.child(right, right_node, index))) return false
+    }
+    return true
+}
+
+@hide:file
+check_capture proc(state @mut State, span ast.Span, condition, capture, body ast.NodeId) void ! Error {
+    source :: state.source
+    body_span :: ast.node_span(source, body)
+    capture_span :: ast.node_span(source, capture)
+    text :: ast.source_files(source)[usize(span.source)].text
+    line_end := usize(span.start)
+    while (line_end < text.len and text[line_end] != '\n' and text[line_end] != '\r') line_end += 1
+    if (usize(body_span.end) > line_end) return
+    arraylist.clear(&state.scanner.tokens)
+    arraylist.clear(&state.diagnostics.list)
+    try lexer.scan(&state.scanner, text[usize(span.start)..line_end], &state.strings, &state.diagnostics)
+    tokens :: state.scanner.tokens.items
+    if (diagnostics.count(&state.diagnostics) != 0 or tokens.len < 7) return
+    if (tokens[0].kind != .if and tokens[0].kind != .while) return
+    capture_index := usize(0)
+    for (tokens) |token, index| {
+        if (token.span.start + span.start == capture_span.start) {
+            capture_index = index
+            break
+        }
+    }
+    if (capture_index < 4 or tokens[capture_index].kind != .ident) return
+    close :: capture_index - 2
+    if (tokens[1].kind != .open_paren or tokens[close].kind != .close_paren) return
+    if (tokens[capture_index - 1].kind != .pipe or tokens[capture_index + 1].kind != .pipe) return
+    depth := usize(0)
+    for 1..(close + 1) |index| {
+        if (tokens[index].kind == .open_paren) depth += 1
+        if (tokens[index].kind == .close_paren) {
+            depth -= 1
+            if (depth == 0 and index != close) return
+        }
+    }
+    body_start := capture_index + 2
+    if (tokens[body_start].kind == .colon) {
+        while (tokens[body_start].span.start + span.start < body_span.start) body_start += 1
+    }
+    body_depth := usize(0)
+    complete := false
+    for (tokens[body_start..]) |token| {
+        if (token.kind == .eof) break
+        if (token.kind == .open_paren) body_depth += 1
+        if (token.kind == .close_paren) body_depth -= 1
+        if (token.span.end + span.start >= body_span.end and body_depth == 0) {
+            complete = true
+            break
+        }
+    }
+    if (!complete) return
+    for (tokens) |@token| {
+        token.span.start += span.start
+        token.span.end += span.start
+    }
+    finding :: Finding{ span = diagnostics.Span{
+        start = tokens[1].span.start,
+        end = tokens[close].span.end,
+        source = span.source,
+    } }
+
+    arraylist.clear(&state.probe)
+    try arraylist.append(&state.probe, tokens[capture_index])
+    try arraylist.append(&state.probe, lexer.Token{ kind = .double_colon, span = tokens[0].span })
+    keyword := tokens[0]
+    keyword.kind = .if
+    try arraylist.append(&state.probe, keyword)
+    for 2..(capture_index + 1) |index| {
+        if (index != close) try arraylist.append(&state.probe, tokens[index])
+    }
+    for ([lexer.TokenKind.pipe, .null, .else, .null, .eof]) |kind|
+        try arraylist.append(&state.probe, lexer.Token{ kind = kind, span = tokens[capture_index + 1].span })
+    probe_tree := try parser.parse(state.probe.allocator, state.probe.items, text, &state.diagnostics)
+    defer ast.deinit(&probe_tree)
+    if (diagnostics.count(&state.diagnostics) != 0) return
+    value :: ast.statement_decl(&probe_tree, ast.package_decl(&probe_tree, 0)).initializer
+    branch :: ast.match_expr(&probe_tree, value)
+    if (!branch.optional_capture) return
+    probe_capture :: ast.match_arm_view(&probe_tree, ast.match_arm(&probe_tree, value, 0)).capture
+    if (probe_capture == null) return
+    probe_span :: ast.node_span(&probe_tree, probe_capture?)
+    if (probe_span.start != capture_span.start or probe_span.end != capture_span.end) return
+    if (!same_guard(source, condition, &probe_tree, branch.subject)) return
+    try arraylist.append(&state.findings, finding)
+}
