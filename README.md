@@ -16,9 +16,9 @@ echo $?  # 120
 
 the example exits with status `120`, without printing. keep the bootstrap executable and its matching `std/` and `ffi/c/` libraries; a compiler binary alone is not a complete distribution.
 
-Honey was originally bootstrapped with [Bro](../brolang), which implements the same language. older Bro compilers cannot build the current checkout. compiler releases and source adoption must follow the [two-release bootstrap policy](AGENTS.md#bootstrap-compatibility-required).
+Honey was originally bootstrapped with [Bro](../brolang), which implements the same language. older Bro compilers cannot build the current checkout. public compiler releases must follow the [two-release bootstrap policy](AGENTS.md#bootstrap-compatibility-required).
 
-the local bootstrap is the retained `0.0.0-dev-install.22` distribution pinned in `build.hon`, including its matching libraries. keep that distribution when installing newer compilers; the active launcher is not the bootstrap pin. this local development pin does not imply a published release.
+the local bootstrap is the retained `0.0.1` distribution pinned in `build.hon`, including its matching libraries. keep that distribution and the previous known-good compiler when installing newer compilers; the active launcher is not the bootstrap pin. local development pins may be unpublished; public releases still require the published-bootstrap rollout.
 
 ## try the language
 

@@ -147,7 +147,7 @@ lower_module proc(
     storage :: try mem.alloc(Storage, allocator, ast.node_count(tree))
     defer mem.free(allocator, storage)
     # lowering follows checked syntax and bindings; other arena slots are never read.
-    for (typecheck.node_indices(checked)) |index| storage[index] = Storage{}
+    for typecheck.node_indices(checked) |index| storage[index] = Storage{}
     arrays :: try mem.alloc(ir.ArrayId, allocator, typecheck.array_type_count(checked))
     defer mem.free(allocator, arrays)
     mem.set(arrays, ir.no_array)
@@ -181,14 +181,14 @@ lower_module proc(
             .function: {
                 if (ast.function_external(tree, id) and typecheck.type_of(checked, id).kind == .none) continue
                 function :: try add_function(&module, ast.node_span(tree, id))
-                if (functions) |declarations| try arraylist.append(declarations, id)
+                if functions |declarations| try arraylist.append(declarations, id)
                 storage[usize(id)] = Storage{ kind = .function, index = u32(function) }
             }
             .statement: {
                 if (typecheck.type_of(checked, id).kind == .type_value) continue
                 if (ast.expr_kind(tree, ast.statement_decl(tree, id).initializer) == .alias_expr) continue
                 initializer :: try add_function(&module, ast.node_span(tree, id))
-                if (functions) |declarations| try arraylist.append(declarations, maxval!(ast.NodeId))
+                if functions |declarations| try arraylist.append(declarations, maxval!(ast.NodeId))
                 global :: u32(module.globals.items.len)
                 try arraylist.append(&module.globals, ir.Global{
                     type = lower_type(&state, typecheck.type_of(checked, id)),
@@ -201,7 +201,7 @@ lower_module proc(
             .import, .invalid: {}
         }
     }
-    if (entry) |function| module.entry = ir.FunctionId(storage[usize(function)].index)
+    if entry |function| module.entry = ir.FunctionId(storage[usize(function)].index)
     else try find_entry(&state, root_package)
     for (0..ast.package_decl_count(tree)) |i| {
         id :: ast.package_decl(tree, i)
@@ -415,7 +415,7 @@ package_member proc(tree @ast.Tree, package ast.NodeId, name []u8) ?ast.NodeId {
             .statement: span = ast.statement_decl(tree, id).name
             .import, .invalid: continue
         }
-        if (mem.eql(ast.source_text(tree, span), name)) return id
+        if mem.eql(ast.source_text(tree, span), name) return id
     }
     return null
 }
@@ -542,10 +542,10 @@ lower_global proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diag
     state.terminated = false
     state.module.functions.items[state.function].result = global.type
     state.module.functions.items[state.function].result_array_type = global.array_type
-    if (trap_binding(state, id)) return
+    if trap_binding(state, id) return
     declaration :: ast.statement_decl(state.tree, id)
     if (declaration.type) |annotation| {
-        if (trap_type(state, annotation)) return
+        if trap_type(state, annotation) return
     }
     value :: try lower_as(state, declaration.initializer, typecheck.type_of(state.checked, id))
     if (state.terminated or trap_type(state, id)) return
@@ -678,9 +678,9 @@ lower_function proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | di
     # signature errors are entry traps; body errors are reached in statement order.
     if (trap_binding(state, id) or trap_type(state, declaration.return_type)) return
     for (0..ast.function_param_count(tree, id)) |i| {
-        if (trap_type(state, ast.function_param(tree, id, i))) return
+        if trap_type(state, ast.function_param(tree, id, i)) return
     }
-    if (trap_type(state, id)) return
+    if trap_type(state, id) return
     try lower_block(state, declaration.body, false)
     if (state.terminated) return
     if (typecheck.fallthrough_diagnostic(state.checked, id)) |diagnostic| {
@@ -711,15 +711,15 @@ predeclare_locals proc(state @mut State, block ast.NodeId) void ! (mem.AllocErro
             }
             .if_stmt: {
                 conditional :: ast.if_stmt(state.tree, statement)
-                if (conditional.capture) |capture| try predeclare_capture(state, capture)
+                if conditional.capture |capture| try predeclare_capture(state, capture)
                 try predeclare_locals(state, conditional.then_block)
-                if (conditional.else_block) |alternative| try predeclare_locals(state, alternative)
+                if conditional.else_block |alternative| try predeclare_locals(state, alternative)
             }
             .while_stmt: {
                 loop :: ast.while_stmt(state.tree, statement)
-                if (loop.capture) |capture| try predeclare_capture(state, capture)
+                if loop.capture |capture| try predeclare_capture(state, capture)
                 try predeclare_locals(state, loop.body)
-                if (loop.step) |step| try predeclare_locals(state, step)
+                if loop.step |step| try predeclare_locals(state, step)
             }
             .for_stmt: {
                 loop :: ast.for_stmt(state.tree, statement)
@@ -741,7 +741,7 @@ predeclare_locals proc(state @mut State, block ast.NodeId) void ! (mem.AllocErro
             .block_stmt: try predeclare_locals(state, ast.statement_block(state.tree, statement))
             .defer_stmt, .errdefer_stmt: {
                 cleanup :: ast.cleanup_stmt(state.tree, statement)
-                if (cleanup.capture) |capture| try predeclare_capture(state, capture)
+                if cleanup.capture |capture| try predeclare_capture(state, capture)
                 try predeclare_locals(state, cleanup.body)
             }
             else: {}
@@ -815,7 +815,7 @@ lower_value_block proc(state @mut State, block, owner ast.NodeId, type typecheck
 
 @hide:file
 lower_value_body proc(state @mut State, block, owner ast.NodeId, type typecheck.Type, slot u32, join ir.BlockId) bool ! (mem.AllocError | diagnostics.CapacityError) {
-    if (trap_type(state, block)) return false
+    if trap_type(state, block) return false
     target := ValueTarget{ owner = owner, previous = state.value_target, join = join, slot = slot, type = type, cleanup_depth = state.cleanups.items.len }
     previous_target :: state.value_target
     state.value_target = &target
@@ -933,13 +933,13 @@ lower_if proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnost
         span = ast.node_span(state.tree, conditional.condition),
     }
     state.block = consequent
-    if (conditional.capture) |capture| try store_capture(state, capture, value, typecheck.type_of(state.checked, conditional.condition), conditional.span)
+    if conditional.capture |capture| try store_capture(state, capture, value, typecheck.type_of(state.checked, conditional.condition), conditional.span)
     try lower_block(state, conditional.then_block, true)
     consequent_end :: state.block
     consequent_falls :: !state.terminated
     state.block = alternative
     state.terminated = false
-    if (conditional.else_block) |block| try lower_block(state, block, true)
+    if conditional.else_block |block| try lower_block(state, block, true)
     alternative_end :: state.block
     alternative_falls :: !state.terminated
     if (!consequent_falls and !alternative_falls) {
@@ -990,7 +990,7 @@ lower_while proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagn
     state.loop = &targets
     defer state.loop = previous_loop
     state.block = body
-    if (loop.capture) |capture| try store_capture(state, capture, value, typecheck.type_of(state.checked, loop.condition), loop.span)
+    if loop.capture |capture| try store_capture(state, capture, value, typecheck.type_of(state.checked, loop.condition), loop.span)
     try lower_block(state, loop.body, true)
     if (!state.terminated) {
         state.module.functions.items[state.function].blocks.items[usize(state.block)].terminator = ir.Terminator{
@@ -1055,7 +1055,7 @@ lower_for proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnos
     state.loop = &targets
     defer state.loop = previous_loop
     state.block = body
-    if (loop.capture) |capture| _ = trap_binding(state, capture)
+    if loop.capture |capture| _ = trap_binding(state, capture)
     if (!state.terminated) try lower_block(state, loop.body, true)
     if (!state.terminated) {
         state.module.functions.items[state.function].blocks.items[usize(state.block)].terminator = ir.Terminator{
@@ -1072,7 +1072,7 @@ lower_for proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnos
     }
     state.block = increment
     unit := ir.Value{ type = family, data = ir.ValueData{ integer = 1 } }
-    if (ir.unsigned_integer(family)) unit.data = ir.ValueData{ unsigned = 1 }
+    if ir.unsigned_integer(family) unit.data = ir.ValueData{ unsigned = 1 }
     one :: try constant(state, unit, interval.span)
     next :: try emit(state, ir.Instruction{ op = .add, type = family, left = last, right = one, span = interval.span })
     _ = try emit(state, ir.Instruction{ op = .store_local, type = family, left = next, slot = slot, span = interval.span })
@@ -1169,7 +1169,7 @@ label_matches proc(state @State, id, owner ast.NodeId) bool {
 loop_target proc(state @State, id ast.NodeId) ?@mut LoopTargets {
     target := state.loop
     while (target) |enclosing| {
-        if (label_matches(state, id, enclosing.owner)) return enclosing
+        if label_matches(state, id, enclosing.owner) return enclosing
         target = enclosing.previous
     }
     return null
@@ -1179,7 +1179,7 @@ loop_target proc(state @State, id ast.NodeId) ?@mut LoopTargets {
 value_target proc(state @State, id ast.NodeId) ?@mut ValueTarget {
     target := state.value_target
     while (target) |enclosing| {
-        if (label_matches(state, id, enclosing.owner)) return enclosing
+        if label_matches(state, id, enclosing.owner) return enclosing
         target = enclosing.previous
     }
     return null
@@ -1191,7 +1191,7 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
     match ast.stmt_kind(tree, id) {
         .block_stmt: try lower_block(state, ast.statement_block(tree, id), true)
         .defer_stmt, .errdefer_stmt: {
-            if (trap_type(state, id)) return
+            if trap_type(state, id) return
             try arraylist.append(&state.cleanups, id)
         }
         .if_stmt: try lower_if(state, id)
@@ -1204,7 +1204,7 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
             state.terminated = true
         }
         .break_stmt, .continue_stmt: {
-            if (trap_type(state, id)) return
+            if trap_type(state, id) return
             if (loop_target(state, id)) |targets| {
                 target := targets.exit
                 # each loop supplies its own guard or guarded-update entry.
@@ -1221,7 +1221,7 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
         .assignment_stmt: {
             assignment :: ast.assignment_stmt(tree, id)
             if (assignment.compound) {
-                if (trap_type(state, id)) return
+                if trap_type(state, id) return
                 expression :: ast.binary_expr(tree, assignment.value)
                 address :: try lower_place(state, assignment.target)
                 if (state.terminated) return
@@ -1295,10 +1295,10 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
         .declaration: {
             if (typecheck.type_of(state.checked, id).kind == .type_value) return
             if (ast.expr_kind(tree, ast.statement_decl(tree, id).initializer) == .alias_expr) return
-            if (trap_binding(state, id)) return
+            if trap_binding(state, id) return
             declaration :: ast.statement_decl(tree, id)
             if (declaration.type) |annotation| {
-                if (trap_type(state, annotation)) return
+                if trap_type(state, annotation) return
             }
             value :: try lower_as(state, declaration.initializer, typecheck.type_of(state.checked, id))
             if (state.terminated or trap_type(state, id)) return
@@ -1315,7 +1315,7 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
             statement :: ast.yield_stmt(tree, id)
             if (value_target(state, id)) |target| {
                 value := ir.no_value
-                if (statement.value) |expression| value = try lower_as(state, expression, target.type)
+                if statement.value |expression| value = try lower_as(state, expression, target.type)
                 if (state.terminated or trap_type(state, id)) return
                 if (statement.value == null and target.type.kind == .fallible)
                     value = try wrap_fallible(state, value, target.type, false, statement.span)
@@ -1334,7 +1334,7 @@ lower_statement proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | d
         .return_stmt: {
             statement :: ast.return_stmt(tree, id)
             value := ir.no_value
-            if (statement.value) |expression| value = try lower_as(state, expression, state.return_type)
+            if statement.value |expression| value = try lower_as(state, expression, state.return_type)
             if (state.terminated or trap_type(state, id)) return
             if (statement.value == null and state.return_type.kind == .fallible) value = try wrap_fallible(state, value, state.return_type, false, statement.span)
             try lower_return(state, value, statement.span)
@@ -1410,7 +1410,7 @@ lower_logical proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError
     # the skip edge reaches the join even when the demanded right edge traps.
     state.block = join
     state.terminated = false
-    if (trap_type(state, id)) return ir.no_value
+    if trap_type(state, id) return ir.no_value
     return try emit(state, ir.Instruction{ op = .load_local, type = .bool, slot = slot, span = span })
 }
 
@@ -1419,7 +1419,7 @@ enum_value proc(state @State, type typecheck.Type, index usize) ir.Value {
     descriptor :: typecheck.enum_type(state.checked, type.enum_type)
     member :: descriptor.members[index]
     runtime :: lower_type(state, type)
-    if (ir.unsigned_integer(runtime)) return ir.Value{ type = runtime, data = ir.ValueData{ unsigned = member.magnitude } }
+    if ir.unsigned_integer(runtime) return ir.Value{ type = runtime, data = ir.ValueData{ unsigned = member.magnitude } }
     integer := i64(0)
     if (member.negative) {
         if (member.magnitude == u64(maxval!(i64)) + 1) integer = minval!(i64)
@@ -1573,7 +1573,7 @@ lower_match proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError |
 @hide:file
 lower_union proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError | diagnostics.CapacityError) {
     tree :: state.tree
-    if (trap_type(state, id)) return ir.no_value
+    if trap_type(state, id) return ir.no_value
     type :: typecheck.type_of(state.checked, id)
     slot :: typecheck.union_variant_index(state.checked, id)
     shape :: try array_shape(state, type)
@@ -1583,7 +1583,7 @@ lower_union proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError |
         view :: ast.record_literal(tree, id)
         count :: ast.record_field_count(tree, id)
         contextual := false
-        if (view.type) |annotation| contextual = ast.expr_kind(tree, annotation) == .enum_literal
+        if view.type |annotation| contextual = ast.expr_kind(tree, annotation) == .enum_literal
         if (contextual and field.type == .record and (count != 1 or ast.field(tree, ast.record_field(tree, id, 0)).name != null)) payload = try lower_record_as(state, id, typecheck.union_payload_type(state.checked, id))
         else if (count != 0) payload = try lower_as(state, ast.field(tree, ast.record_field(tree, id, 0)).value?, typecheck.union_payload_type(state.checked, id))
     }
@@ -1624,7 +1624,7 @@ lower_record_as proc(state @mut State, id ast.NodeId, type typecheck.Type) ir.Va
         if (state.terminated) return ir.no_value
         state.arguments.items[scratch_start + i] = value
     }
-    if (trap_type(state, id)) return ir.no_value
+    if trap_type(state, id) return ir.no_value
     ordered_start :: state.arguments.items.len
     try arraylist.reserve(&state.arguments, ordered_start + descriptor.fields.len)
     for (descriptor.fields) |_| try arraylist.append(&state.arguments, ir.no_value)
@@ -1645,7 +1645,7 @@ lower_record_as proc(state @mut State, id ast.NodeId, type typecheck.Type) ir.Va
     block := &state.module.functions.items[state.function].blocks.items[usize(state.block)]
     start :: block.arguments.items.len
     try arraylist.reserve(&block.arguments, start + descriptor.fields.len)
-    for (0..(descriptor.fields.len)) |i| try arraylist.append(&block.arguments, state.arguments.items[ordered_start + i])
+    for 0..(descriptor.fields.len) |i| try arraylist.append(&block.arguments, state.arguments.items[ordered_start + i])
     return try emit(state, ir.Instruction{
         op = .record_literal,
         type = .record,
@@ -1771,7 +1771,7 @@ zero_value proc(state @mut State, type ir.Type, shape ir.ArrayId, span diagnosti
     }
     block :: &state.module.functions.items[state.function].blocks.items[usize(state.block)]
     start :: block.arguments.items.len
-    for (0..count) |i| try arraylist.append(&block.arguments, state.arguments.items[scratch + i])
+    for 0..count |i| try arraylist.append(&block.arguments, state.arguments.items[scratch + i])
     op ir.Op :: if (type == .array) .array_literal else .record_literal
     return try emit(state, ir.Instruction{
         op = op, type = type, array_type = shape,
@@ -2073,7 +2073,7 @@ SliceParts :: struct {
 
 @hide:file
 borrow_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError | diagnostics.CapacityError) {
-    if (is_place(state, id)) return try lower_place(state, id)
+    if is_place(state, id) return try lower_place(state, id)
     value :: try lower_expression(state, id)
     if (state.terminated) return ir.no_value
     checked :: typecheck.type_of(state.checked, id)
@@ -2141,11 +2141,11 @@ lower_slice proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError |
     parts :: try slice_parts(state, expression.base)
     if (state.terminated) return ir.no_value
     start := ir.no_value
-    if (expression.start) |node| start = try lower_as(state, node, typecheck.Type{ kind = .usize })
+    if expression.start |node| start = try lower_as(state, node, typecheck.Type{ kind = .usize })
     else start = try usize_constant(state, 0, span)
     if (state.terminated) return ir.no_value
     end := parts.bound
-    if (expression.end) |node| end = try lower_as(state, node, typecheck.Type{ kind = .usize })
+    if expression.end |node| end = try lower_as(state, node, typecheck.Type{ kind = .usize })
     if (state.terminated or trap_type(state, id)) return ir.no_value
     _ = try emit(state, ir.Instruction{ op = .slice_check, left = start, right = end, extra = parts.bound, span = span })
     child :: parts.element
@@ -2181,7 +2181,7 @@ lower_builtin proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError
     tree :: state.tree
     span :: ast.node_span(tree, id)
     name :: ast.literal_text(tree, ast.builtin_call(tree, id).name)
-    if (trap_type(state, id)) return ir.no_value
+    if trap_type(state, id) return ir.no_value
     if (mem.eql(name, "some")) {
         type :: typecheck.type_of(state.checked, id)
         child :: typecheck.array_type(state.checked, type.array_type).element
@@ -2193,7 +2193,7 @@ lower_builtin proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError
     if (mem.eql(name, "maxval") or mem.eql(name, "minval")) {
         type :: lower_type(state, typecheck.type_of(state.checked, id))
         value := ir.Value{ type = type }
-        if (mem.eql(name, "maxval")) value.data = ir.ValueData{ unsigned = enummap.get(&ir.integer_maxima, type)? }
+        if mem.eql(name, "maxval") value.data = ir.ValueData{ unsigned = enummap.get(&ir.integer_maxima, type)? }
         else value.data = ir.ValueData{ integer = enummap.get(&ir.integer_minima, type)? }
         return try constant(state, value, span)
     }
@@ -2229,7 +2229,7 @@ lower_builtin proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError
         if (state.terminated) return ir.no_value
         source := SliceParts{ pointer = ir.no_value, bound = ir.no_value, element = typecheck.Type{} }
         value := ir.no_value
-        if (mem.eql(name, "memcopy")) source = try slice_parts(state, ast.call_arg(tree, id, 1))
+        if mem.eql(name, "memcopy") source = try slice_parts(state, ast.call_arg(tree, id, 1))
         else value = try lower_as(state, ast.call_arg(tree, id, 1), destination.element)
         if (state.terminated or trap_type(state, id)) return ir.no_value
         if (mem.eql(name, "memcopy")) {
@@ -2355,24 +2355,24 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
     type :: lower_type(state, typecheck.type_of(state.checked, id))
     shape :: try array_shape(state, typecheck.type_of(state.checked, id))
     if (typecheck.is_enum_member(state.checked, id)) {
-        if (trap_type(state, id)) return ir.no_value
+        if trap_type(state, id) return ir.no_value
         return try constant(state, enum_value(state, typecheck.type_of(state.checked, id), typecheck.field_index(state.checked, id)), span)
     }
-    if (typecheck.is_union_variant(state.checked, id)) return try lower_union(state, id)
+    if typecheck.is_union_variant(state.checked, id) return try lower_union(state, id)
     match ast.expr_kind(tree, id) {
         .comptime_expr: {
             if (!trap_type(state, id)) unreachable
         }
         .typed_constant: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             return try lower_as(state, ast.typed_constant(tree, id).value, typecheck.type_of(state.checked, id))
         }
         .memory_constant: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             return try lower_memory_constant(state, id)
         }
         .address_constant: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             pointer :: try memory_pointer(state, ast.address_constant(tree, id).value)
             offset :: try lower_as(state, ast.address_constant_offset(tree, id), typecheck.Type{ kind = .usize })
             return try emit(state, ir.Instruction{
@@ -2381,7 +2381,7 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
             })
         }
         .slice_constant: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             if (state.storage[usize(id)].kind == .none) {
                 backing :: ast.slice_constant(tree, id).value
                 initializer :: try add_function(state.module, span)
@@ -2427,7 +2427,7 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
         }
         .alias_expr: return try lower_expression(state, ast.type_operand(tree, id))
         .literal_undefined: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             checked :: typecheck.type_of(state.checked, id)
             return try emit(state, ir.Instruction{
                 op = .undefined_value, type = lower_type(state, checked),
@@ -2438,7 +2438,7 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
             if (!trap_type(state, id)) unreachable
         }
         .block_expr: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             return try lower_value_block(state, ast.block_expr(tree, id), id, typecheck.type_of(state.checked, id))
         }
         .match_expr: return try lower_match(state, id)
@@ -2474,11 +2474,11 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
                 if (state.terminated) return ir.no_value
                 state.arguments.items[scratch_start + i] = element
             }
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             block := &state.module.functions.items[state.function].blocks.items[usize(state.block)]
             start :: block.arguments.items.len
             try arraylist.reserve(&block.arguments, start + count)
-            for (0..count) |i| try arraylist.append(&block.arguments, state.arguments.items[scratch_start + i])
+            for 0..count |i| try arraylist.append(&block.arguments, state.arguments.items[scratch_start + i])
             return try emit(state, ir.Instruction{
                 op = .array_literal,
                 type = .array,
@@ -2506,18 +2506,18 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
             })
         }
         .literal_int, .literal_float: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             return try lower_number(state, id)
         }
         .literal_bool: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             return try constant(state, ir.Value{
                 type = .bool,
                 data = ir.ValueData{ boolean = mem.eql(ast.literal_text(tree, id), "true") },
             }, span)
         }
         .literal_string: {
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             return try lower_string(state, id)
         }
         .identifier, .selection: {
@@ -2526,7 +2526,7 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
                 and sema.binding(state.resolution, id).kind == .none
             ) {
                 selection :: ast.selection_expr(tree, id)
-                if (trap_type(state, id)) return ir.no_value
+                if trap_type(state, id) return ir.no_value
                 base_type :: typecheck.type_of(state.checked, selection.base)
                 if (base_type.kind == .slice or base_type.kind == .string or base_type.kind == .array) {
                     member :: ast.literal_text(tree, selection.member)
@@ -2687,7 +2687,7 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
                     if (state.terminated) return ir.no_value
                     if (i == 0) operand = value
                 }
-                if (trap_type(state, id)) return ir.no_value
+                if trap_type(state, id) return ir.no_value
                 if (typecheck.is_type_constructor(state.checked, id)) {
                     source :: lower_type(state, typecheck.type_of(state.checked, ast.call_arg(tree, id, 0)))
                     if (source == type) return operand
@@ -2714,12 +2714,12 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
                 if (state.terminated) return ir.no_value
                 state.arguments.items[scratch_start + i] = argument
             }
-            if (trap_type(state, id)) return ir.no_value
+            if trap_type(state, id) return ir.no_value
             # branchful arguments end in a different block from the callee.
             block := &state.module.functions.items[state.function].blocks.items[usize(state.block)]
             start :: block.arguments.items.len
             try arraylist.reserve(&block.arguments, start + count)
-            for (0..count) |i| try arraylist.append(&block.arguments, state.arguments.items[scratch_start + i])
+            for 0..count |i| try arraylist.append(&block.arguments, state.arguments.items[scratch_start + i])
             result :: try emit(state, ir.Instruction{
                 op = .call,
                 type = type,
@@ -2765,9 +2765,9 @@ lower_number proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError 
     }
     text :: ast.literal_text(state.tree, id)
     if (ir.integer_bits(type) != 0 and !ir.unsigned_integer(type)) {
-        if (strconv.parse_unsigned(text, enummap.get(&ir.integer_maxima, type)?)) |magnitude| return try constant(state, ir.Value{ type = type, data = ir.ValueData{ integer = i64(magnitude) } }, span)
+        if strconv.parse_unsigned(text, enummap.get(&ir.integer_maxima, type)?) |magnitude| return try constant(state, ir.Value{ type = type, data = ir.ValueData{ integer = i64(magnitude) } }, span)
     } else if (ir.unsigned_integer(type)) {
-        if (strconv.parse_unsigned(text, enummap.get(&ir.integer_maxima, type)?)) |magnitude| return try constant(state, ir.Value{ type = type, data = ir.ValueData{ unsigned = magnitude } }, span)
+        if strconv.parse_unsigned(text, enummap.get(&ir.integer_maxima, type)?) |magnitude| return try constant(state, ir.Value{ type = type, data = ir.ValueData{ unsigned = magnitude } }, span)
     } else if (ir.real_type(type)) {
         if (text.len > 2 and text[0] == '0' and (text[1] < '0' or text[1] > '9') and ast.expr_kind(state.tree, id) == .literal_int) {
             base :: if (text[1] == 'b' or text[1] == 'B') f64(2)

@@ -15,11 +15,11 @@ Outcome :: struct {
 #! releases result storage and any retained compile-time evaluation memory.
 #! string IDs and aggregate descriptors borrow the module, which must outlive this outcome.
 deinit proc(outcome @mut Outcome) void {
-    if (outcome.owned_elements) |elements| mem.free(outcome.allocator?, elements)
+    if outcome.owned_elements |elements| mem.free(outcome.allocator?, elements)
     if (outcome.evaluation_memory) |owned| {
         memory :: &owned[0]
         allocator :: outcome.allocator?
-        for (memory.frames.items) |frame| free_frame(allocator, frame)
+        for memory.frames.items |frame| free_frame(allocator, frame)
         arraylist.deinit(&memory.frames)
         arraylist.deinit(&memory.pointers)
         mem.free(allocator, memory.globals)
@@ -270,7 +270,7 @@ execute proc(
     string_offset usize := 0
     for (module.strings.items) |string, index| {
         cells :: string_cells[string_offset..string_offset + string.len + 1]
-        for (string.allocation[..string.len]) |byte, i| cells[i] = ir.Value{ type = .u8, data = ir.ValueData{ unsigned = u64(byte) } }
+        for string.allocation[..string.len] |byte, i| cells[i] = ir.Value{ type = .u8, data = ir.ValueData{ unsigned = u64(byte) } }
         cells[string.len] = ir.Value{ type = .u8, data = ir.ValueData{ unsigned = 0 } }
         strings[index] = StringView{ cells = cells }
         string_offset += cells.len
@@ -279,12 +279,12 @@ execute proc(
     defer if (!transferred) arraylist.deinit(&pointers)
     retained := arraylist.init(Frame, allocator)
     defer if (!transferred) {
-        for (retained.items) |frame| free_frame(allocator, frame)
+        for retained.items |frame| free_frame(allocator, frame)
         arraylist.deinit(&retained)
     }
     frames := arraylist.init(Frame, allocator)
     defer {
-        for (frames.items) |frame| free_frame(allocator, frame)
+        for frames.items |frame| free_frame(allocator, frame)
         arraylist.deinit(&frames)
     }
     if (module.functions.items[usize(entry)].external_name.len != 0) return try runtime_trap(diagnostic_store, .unsupported_foreign_call, module.functions.items[usize(entry)].span)
@@ -477,7 +477,7 @@ execute proc(
                 }
                 if (instruction.op == .array_literal) {
                     shape :: module.arrays.items[usize(instruction.array_type)]
-                    if (shape.sentinel) |sentinel| destination.data.elements[offset] = sentinel
+                    if shape.sentinel |sentinel| destination.data.elements[offset] = sentinel
                 }
                 continue
             }
@@ -590,7 +590,7 @@ execute proc(
                     memcopy!(target, source_bytes[source.byte_offset..source.byte_offset + size])
                 } else {
                     element :: frames.items[frame_index].values[usize(instruction.right)]
-                    for (0..usize(count)) |index| ir.write_storage(module, target[index * width..], element)
+                    for 0..usize(count) |index| ir.write_storage(module, target[index * width..], element)
                 }
                 restored :: ir.read_storage(module, destination.root_type, destination.root_array, destination_bytes, true)
                 copy_value(module, destination.root, restored)
@@ -620,7 +620,7 @@ execute proc(
                 address.root = &local.value
                 address.root_type = address.type
                 address.root_array = address.array_type
-                if (ir.aggregate(address.type)) address.cells = local.value.data.elements
+                if ir.aggregate(address.type) address.cells = local.value.data.elements
                 else address.scalar = &local.value
                 frames.items[frame_index].addresses[usize(instruction.destination)] = address
                 value = ir.Value{
@@ -649,7 +649,7 @@ execute proc(
                 address.root = &global.value
                 address.root_type = address.type
                 address.root_array = address.array_type
-                if (ir.aggregate(address.type)) address.cells = global.value.data.elements
+                if ir.aggregate(address.type) address.cells = global.value.data.elements
                 else address.scalar = &global.value
                 frames.items[frame_index].addresses[usize(instruction.destination)] = address
                 value = ir.Value{
@@ -761,7 +761,7 @@ execute proc(
             }
             .convert: {
                 operand :: frames.items[frame_index].values[usize(instruction.left)]
-                if (convert(operand, instruction.type)) |converted| value = converted
+                if convert(operand, instruction.type) |converted| value = converted
                 else return try runtime_trap(diagnostic_store, .integer_overflow, instruction.span)
             }
             .negate: {
@@ -949,9 +949,9 @@ pointer_address proc(module @ir.Module, pointer Pointer, type ir.Type, shape ir.
         base.byte_offset = pointer.byte_offset
         return base
     }
-    if (ir.aggregate(base.type)) base.cells = pointer.root^.data.elements
+    if ir.aggregate(base.type) base.cells = pointer.root^.data.elements
     else base.scalar = pointer.root
-    if (project_pointer(module, base, pointer.byte_offset, type, shape)) |address| return address
+    if project_pointer(module, base, pointer.byte_offset, type, shape) |address| return address
     # differently typed projections retain the original root and native byte offset.
     base.type = type
     base.array_type = shape
@@ -971,7 +971,7 @@ read_address proc(module @ir.Module, address Address, scratch []mut ir.Value) ir
         return ir.read_storage(module, address.type, address.array_type, cells[address.byte_offset..], true)
     }
     if (address.raw) return ir.read_storage(module, address.type, address.array_type, address.cells, true)
-    if (ir.aggregate(address.type)) return aggregate_view(address.type, address.array_type, address.cells)
+    if ir.aggregate(address.type) return aggregate_view(address.type, address.array_type, address.cells)
     return address.scalar?^
 }
 
@@ -986,7 +986,7 @@ write_address proc(module @ir.Module, address Address, source ir.Value, scratch 
         restored :: ir.read_storage(module, address.root_type, address.root_array, cells, true)
         copy_value(module, address.root?, restored)
     } else if (address.raw) ir.write_storage(module, address.cells, source)
-    else if (ir.aggregate(address.type)) ir.copy_aggregate(module, aggregate_view(address.type, address.array_type, address.cells), source)
+    else if ir.aggregate(address.type) ir.copy_aggregate(module, aggregate_view(address.type, address.array_type, address.cells), source)
     else address.scalar?^ = source
 }
 
@@ -1082,7 +1082,7 @@ project_pointer proc(
         child.scalar = null
         child.byte_offset += field.byte_offset
         if (!ir.aggregate(child.type)) child.scalar = &child.cells[0]
-        if (project_pointer(module, child, relative, type, array_type)) |address| return address
+        if project_pointer(module, child, relative, type, array_type) |address| return address
     }
     return null
 }
@@ -1278,9 +1278,9 @@ integer_float32 proc(source ir.Value) f64 {
 convert proc(source ir.Value, target ir.Type) ?ir.Value {
     result := ir.Value{ type = target }
     if (ir.real_type(target)) {
-        if (ir.real_type(source.type)) result.data = source.data
+        if ir.real_type(source.type) result.data = source.data
         else if (target == .float32) result.data = ir.ValueData{ real = integer_float32(source) }
-        else if (ir.unsigned_integer(source.type)) result.data = ir.ValueData{ real = f64(source.data.unsigned) }
+        else if ir.unsigned_integer(source.type) result.data = ir.ValueData{ real = f64(source.data.unsigned) }
         else result.data = ir.ValueData{ real = f64(source.data.integer) }
         if (target == .float32 and ir.real_type(source.type)) result.data = ir.ValueData{ real = ir.round_float32(source.data.real) }
         return result
@@ -1305,7 +1305,7 @@ convert proc(source ir.Value, target ir.Type) ?ir.Value {
     if (ir.unsigned_integer(source.type)) {
         integer :: source.data.unsigned
         if (integer > enummap.get(&ir.integer_maxima, target)?) return null
-        if (ir.unsigned_integer(target)) result.data = ir.ValueData{ unsigned = integer }
+        if ir.unsigned_integer(target) result.data = ir.ValueData{ unsigned = integer }
         else result.data = ir.ValueData{ integer = i64(integer) }
     } else {
         integer :: source.data.integer

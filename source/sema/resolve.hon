@@ -73,7 +73,7 @@ intern_builtins proc(
     entries @[N]Builtin,
 ) [N]mut strpool.StringId ! (mem.AllocError | strpool.InternError) {
     ids [N]mut strpool.StringId := undefined
-    for (entries) |builtin, index| ids[index] = try strpool.intern(pool, builtin.name)
+    for entries |builtin, index| ids[index] = try strpool.intern(pool, builtin.name)
     return ids
 }
 
@@ -211,7 +211,7 @@ resolve_packages proc(
         for (0..ast.package_decl_count_at(tree, root)) |i| {
             id :: ast.package_decl_at(tree, root, i)
             file_scopes[usize(ast.node_span(tree, id).source)].parent = scope
-            if (ast.file_local(tree, id)) continue
+            if ast.file_local(tree, id) continue
             match ast.decl_kind(tree, id) {
                 .statement: try predeclare(&state, scope, id, ast.statement_decl(tree, id).name)
                 .function: try predeclare(&state, scope, id, ast.function_decl(tree, id).name)
@@ -237,8 +237,8 @@ resolve_packages proc(
             }
         }
     }
-    for (imports) |imported| try resolve_import(&state, &file_scopes[usize(ast.node_span(tree, imported.node).source)], imported)
-    for (roots) |root| try resolve_package(&state, root, file_scopes)
+    for imports |imported| try resolve_import(&state, &file_scopes[usize(ast.node_span(tree, imported.node).source)], imported)
+    for roots |root| try resolve_package(&state, root, file_scopes)
     # check source bindings before aliases are canonicalized or specialization erases uses.
     for (usage) |status, index| {
         if (status != .declared) continue
@@ -440,7 +440,7 @@ resolve_function proc(
     }
     try resolve_expr(state, &signature, function.return_type)
     # External parameter names document the signature; they introduce no body bindings.
-    if (ast.function_external(tree, id)) return
+    if ast.function_external(tree, id) return
     scope := Scope{
         names = hashmap.init(state.allocator),
         parent = package_scope,
@@ -478,10 +478,10 @@ resolve_block proc(state @mut State, scope @mut Scope, id ast.NodeId) void ! (me
             .declaration: try resolve_statement_decl(state, scope, statement)
             .expression: try resolve_expr(state, scope, ast.statement_expr(tree, statement))
             .return_stmt: {
-                if (ast.return_stmt(tree, statement).value) |value| try resolve_expr(state, scope, value)
+                if ast.return_stmt(tree, statement).value |value| try resolve_expr(state, scope, value)
             }
             .yield_stmt: {
-                if (ast.yield_stmt(tree, statement).value) |value| try resolve_expr(state, scope, value)
+                if ast.yield_stmt(tree, statement).value |value| try resolve_expr(state, scope, value)
             }
             .break_stmt, .continue_stmt, .unreachable_stmt: {}
             .block_stmt: try resolve_arm(state, scope, ast.statement_block(tree, statement))
@@ -493,7 +493,7 @@ resolve_block proc(state @mut State, scope @mut Scope, id ast.NodeId) void ! (me
                 conditional :: ast.if_stmt(tree, statement)
                 try resolve_expr(state, scope, conditional.condition)
                 try resolve_capture_arm(state, scope, conditional.then_block, conditional.capture)
-                if (conditional.else_block) |other| try resolve_arm(state, scope, other)
+                if conditional.else_block |other| try resolve_arm(state, scope, other)
             }
             .assignment_stmt: {
                 assignment :: ast.assignment_stmt(tree, statement)
@@ -505,9 +505,9 @@ resolve_block proc(state @mut State, scope @mut Scope, id ast.NodeId) void ! (me
                 try resolve_expr(state, scope, loop.condition)
                 loop_scope := Scope{ names = hashmap.init(state.allocator), parent = scope, local = true }
                 defer hashmap.deinit(&loop_scope.names)
-                if (loop.capture) |capture| try predeclare(state, &loop_scope, capture, ast.node_span(tree, capture))
+                if loop.capture |capture| try predeclare(state, &loop_scope, capture, ast.node_span(tree, capture))
                 try resolve_arm(state, &loop_scope, loop.body)
-                if (loop.step) |step| try resolve_arm(state, &loop_scope, step)
+                if loop.step |step| try resolve_arm(state, &loop_scope, step)
             }
             .for_stmt: {
                 loop :: ast.for_stmt(tree, statement)
@@ -518,8 +518,8 @@ resolve_block proc(state @mut State, scope @mut Scope, id ast.NodeId) void ! (me
                     local = true,
                 }
                 defer hashmap.deinit(&body_scope.names)
-                if (loop.capture) |capture| try predeclare(state, &body_scope, capture, ast.node_span(tree, capture))
-                if (loop.index) |index| try predeclare(state, &body_scope, index, ast.node_span(tree, index))
+                if loop.capture |capture| try predeclare(state, &body_scope, capture, ast.node_span(tree, capture))
+                if loop.index |index| try predeclare(state, &body_scope, index, ast.node_span(tree, index))
                 try resolve_block(state, &body_scope, loop.body)
             }
             .invalid: resolve_invalid(state, statement)
@@ -531,7 +531,7 @@ resolve_block proc(state @mut State, scope @mut Scope, id ast.NodeId) void ! (me
 resolve_capture_arm proc(state @mut State, scope @Scope, block ast.NodeId, capture ?ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
     child := Scope{ names = hashmap.init(state.allocator), parent = scope, local = true }
     defer hashmap.deinit(&child.names)
-    if (capture) |id| try predeclare(state, &child, id, ast.node_span(state.tree, id))
+    if capture |id| try predeclare(state, &child, id, ast.node_span(state.tree, id))
     try resolve_block(state, &child, block)
 }
 
@@ -543,7 +543,7 @@ resolve_statement_decl proc(
 ) void ! (mem.AllocError | diagnostics.CapacityError) {
     declaration :: ast.statement_decl(state.tree, id)
     if (ast.expr_kind(state.tree, declaration.initializer) == .alias_expr) state.aliases[usize(id)] = ast.type_operand(state.tree, declaration.initializer)
-    if (declaration.type) |type| try resolve_expr(state, scope, type)
+    if declaration.type |type| try resolve_expr(state, scope, type)
     try resolve_expr(state, scope, declaration.initializer)
 }
 
@@ -650,10 +650,10 @@ resolve_expr proc(
         .enum_literal: {}
         .distinct_type, .alias_expr, .union_tag_type, .optional_type, .try_expr: try resolve_expr(state, scope, ast.type_operand(tree, id))
         .enum_type: {
-            if (ast.enum_type(tree, id).backing) |backing| try resolve_expr(state, scope, backing)
+            if ast.enum_type(tree, id).backing |backing| try resolve_expr(state, scope, backing)
             for (0..ast.enum_member_count(tree, id)) |i| {
                 member :: ast.field(tree, ast.enum_member(tree, id, i))
-                if (member.value) |value| try resolve_expr(state, scope, value)
+                if member.value |value| try resolve_expr(state, scope, value)
             }
         }
         .match_expr: {
@@ -666,8 +666,8 @@ resolve_expr proc(
                 }
                 arm_scope := Scope{ names = hashmap.init(state.allocator), parent = scope, local = true }
                 defer hashmap.deinit(&arm_scope.names)
-                if (arm.capture) |capture| try predeclare(state, &arm_scope, capture, ast.node_span(tree, capture))
-                if (arm.tag_capture) |capture| try predeclare(state, &arm_scope, capture, ast.node_span(tree, capture))
+                if arm.capture |capture| try predeclare(state, &arm_scope, capture, ast.node_span(tree, capture))
+                if arm.tag_capture |capture| try predeclare(state, &arm_scope, capture, ast.node_span(tree, capture))
                 if (arm.expression) try resolve_expr(state, &arm_scope, arm.body)
                 else try resolve_block(state, &arm_scope, arm.body)
             }
@@ -677,7 +677,7 @@ resolve_expr proc(
             try resolve_expr(state, scope, expression.operand)
             handler_scope := Scope{ names = hashmap.init(state.allocator), parent = scope, local = true }
             defer hashmap.deinit(&handler_scope.names)
-            if (expression.capture) |capture| try predeclare(state, &handler_scope, capture, ast.node_span(tree, capture))
+            if expression.capture |capture| try predeclare(state, &handler_scope, capture, ast.node_span(tree, capture))
             if (expression.handler_is_block) try resolve_block(state, &handler_scope, expression.handler)
             else try resolve_expr(state, &handler_scope, expression.handler)
         }
@@ -738,19 +738,19 @@ resolve_expr proc(
             }
         }
         .builtin_call: {
-            for (0..ast.call_arg_count(tree, id)) |i| try resolve_expr(state, scope, ast.call_arg(tree, id, i))
+            for 0..ast.call_arg_count(tree, id) |i| try resolve_expr(state, scope, ast.call_arg(tree, id, i))
         }
         .slice: {
             expression :: ast.slice_expr(tree, id)
             try resolve_expr(state, scope, expression.base)
-            if (expression.start) |node| try resolve_expr(state, scope, node)
-            if (expression.end) |node| try resolve_expr(state, scope, node)
-            if (expression.sentinel) |node| try resolve_expr(state, scope, node)
+            if expression.start |node| try resolve_expr(state, scope, node)
+            if expression.end |node| try resolve_expr(state, scope, node)
+            if expression.sentinel |node| try resolve_expr(state, scope, node)
         }
         .slice_type: {
             type :: ast.slice_type(tree, id)
             try resolve_expr(state, scope, type.element)
-            if (type.sentinel) |node| try resolve_expr(state, scope, node)
+            if type.sentinel |node| try resolve_expr(state, scope, node)
         }
         .pointer_type: try resolve_expr(state, scope, ast.pointer_type(tree, id).element)
         .function_type: {
@@ -762,8 +762,8 @@ resolve_expr proc(
         }
         .array_type: {
             type :: ast.array_type(tree, id)
-            if (type.count) |count| try resolve_expr(state, scope, count)
-            if (type.sentinel) |sentinel| try resolve_expr(state, scope, sentinel)
+            if type.count |count| try resolve_expr(state, scope, count)
+            if type.sentinel |sentinel| try resolve_expr(state, scope, sentinel)
             try resolve_expr(state, scope, type.element)
         }
         .array_literal: {
@@ -773,15 +773,15 @@ resolve_expr proc(
         }
         .record_type, .record_literal, .union_type: {
             if (ast.expr_kind(tree, id) == .record_literal) {
-                if (ast.record_literal(tree, id).type) |type| try resolve_expr(state, scope, type)
+                if ast.record_literal(tree, id).type |type| try resolve_expr(state, scope, type)
             }
             if (ast.expr_kind(tree, id) == .union_type) {
-                if (ast.union_type(tree, id).tag) |tag| try resolve_expr(state, scope, tag)
+                if ast.union_type(tree, id).tag |tag| try resolve_expr(state, scope, tag)
             }
             for (0..ast.record_field_count(tree, id)) |i| {
                 field :: ast.field(tree, ast.record_field(tree, id, i))
-                if (field.type) |type| try resolve_expr(state, scope, type)
-                if (field.value) |value| try resolve_expr(state, scope, value)
+                if field.type |type| try resolve_expr(state, scope, type)
+                if field.value |value| try resolve_expr(state, scope, value)
             }
         }
         .index: {

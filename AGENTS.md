@@ -2,6 +2,14 @@ style: before writing or reviewing `.hon` code, read [docs/style.md](docs/style.
 
 ## bootstrap compatibility (required)
 
+### local development
+
+- Local development MAY pin an unpublished, retained compiler distribution that already supports every language feature adopted by the compiler and its production dependencies.
+- Keep the pinned compiler with its matching `std/` and `ffi/` libraries, and retain the previous known-good distribution alongside it. Builds MUST NOT overwrite the pinned distribution or use a fresh build of the adopting checkout as their only bootstrap.
+- Before accepting a local bootstrap change or syntax adoption, MUST verify the retained pin builds stage 1, stage 1 builds stage 2, and stage 2 passes self-hosting acceptance checks.
+
+### public releases
+
 - Each release MUST pin an already-published bootstrap compiler version and retain a known-good bootstrap binary for every supported platform.
 - New syntax or semantics MUST follow a two-release rollout:
   1. Implement and release compiler support while keeping the compiler and its production dependencies buildable by the existing pinned bootstrap.

@@ -1,6 +1,6 @@
 # Honey style
 
-these guidelines apply to Honey programs, the compiler, and the standard library. the compiler builds with Honey and with the Bro bootstrap; use syntax supported by both. generated C bindings retain the generator's declarations and formatting.
+these guidelines apply to Honey programs, the compiler, and the standard library. keep the compiler and its production dependencies buildable by the pinned bootstrap. generated C bindings retain the generator's declarations and formatting.
 
 ## names
 
@@ -20,6 +20,7 @@ these guidelines apply to Honey programs, the compiler, and the standard library
 
 - use four-space indentation and put opening braces on the declaration or control-flow line.
 - use single-line bodies for simple operations. use braces for multiple statements or nested control flow.
+- for single-line bodies, omit optional outer parentheses around guards and iterables. keep required grouping, including compound range endpoints.
 - break long parameter lists and aggregate initializers across lines, with a trailing comma on the last item.
 - when breaking boolean or arithmetic expressions across lines, put continuation operators at the start of each continued line. inner groups may keep opening parentheses beside their first operand and combine closing parentheses to avoid staircase indentation.
 - wrap multiline `if` and `while` guards in parentheses. put the outer guard's operands on following lines, indented one level, and its closing `)` on a separate line. a simple single-statement body may follow `)` on that same line without braces; otherwise put the opening body brace there.
