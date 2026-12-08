@@ -2601,10 +2601,14 @@ validate proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnost
                         return
                     }
                     if (expression.operator == .address_of) {
-                        if (!addressable_target(state, expression.operand)) {
-                            if (state.types[usize(id)].kind == .slice) return
-                            try fail(state, id, .invalid_address_operand, expression.span)
-                        }
+                        operand :: state.types[usize(expression.operand)]
+                        element := operand
+                        pointer :: state.types[usize(id)]
+                        if (pointer.kind == .pointer) element = state.pointers.items[usize(pointer.pointer_type)].element
+                        if (
+                            element.kind == .void or element.kind == .noreturn or element.kind == .range
+                            or element.kind == .type_value or element.kind == .null or element.kind == .anyopaque
+                        ) try fail(state, id, .invalid_address_operand, expression.span)
                         return
                     }
                     if (expression.operator == .unwrap) {
@@ -3766,7 +3770,12 @@ infer_shape proc(state @mut State, id ast.NodeId, defaults bool) Type ! (mem.All
                 return type
             }
             many :: expected.kind == .pointer and state.pointers.items[usize(expected.pointer_type)].many
-            type :: try intern_pointer(state, PointerType{ element = operand, mutable = mutable, many = many })
+            element := operand
+            if (expected.kind == .pointer and !addressable_target(state, view.operand)) {
+                target :: state.pointers.items[usize(expected.pointer_type)].element
+                if (assignable_value(state, view.operand, operand, target)) element = target
+            }
+            type :: try intern_pointer(state, PointerType{ element = element, mutable = mutable, many = many })
             seed(state, id, type)
             return type
         }

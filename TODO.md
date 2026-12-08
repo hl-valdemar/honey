@@ -16,6 +16,8 @@
 - [x] support `yield [value]` with the same result typing/inference as `return [value]`: bare `yield` produces `void`; reject missing/incompatible results in nonvoid contexts and nonvoid fallthrough. target the nearest value block, match arm or catch handler across ordinary statement blocks and loops; keep `break` loop-only and loops non-value-producing.
     - [x] add `name: construct` labels; depends on `yield [value]` above. `yield :name [value]` targets an enclosing value-producing construct; `break :name` and `continue :name` target enclosing loops. reject unknown/non-enclosing labels and wrong target kinds. check yielded values against the named target's result type; copy before unwinding exited scopes' cleanup, without requiring results from bypassed inner blocks.
 - [x] support unbraced single-statement fallbacks for `orelse` and `catch`, e.g. `maybe_value orelse return null`; preserve expression fallbacks, lazy evaluation and ordinary control-transfer targets.
+- [ ] have `process.Init` be injected into `main` when interpreting too, not only when compiling.
+    - no reason not to allow commandline input when interpreting.
 - [ ] diagnose unknown builtins by name: `divfloor!(cursor, num_rows)` with `usize` operands currently reports “operator requires compatible operand types” instead of an unknown-builtin error (`source/sema/check/check.hon`, `infer_builtin`).
 - [ ] add a `mod!()` intrinsic for mathematical modulo, distinct from `rem!()` for negative operands.
 - [ ] Improve how developers interact with Honey’s interpreter and native compiler, emphasizing clarity, predictable behavior, and actionable diagnostics.

@@ -55,6 +55,7 @@ State :: struct {
     slice_backings arraylist.ArrayList(ast.NodeId)
     evaluation_functions ?@mut arraylist.ArrayList(ast.NodeId) = null
     function usize = 0
+    global_initializer bool = false
     block ir.BlockId = ir.BlockId(0)
     terminated bool = false
     loop ?@mut LoopTargets = null
@@ -537,7 +538,8 @@ constant proc(state @mut State, value ir.Value, span diagnostics.Span) ir.ValueI
 @hide:file
 lower_global proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
     global :: state.module.globals.items[usize(state.storage[usize(id)].index)]
-    state.function = usize(global.initializer)
+    state.function = usize(global.initializer?)
+    state.global_initializer = true
     state.block = ir.BlockId(0)
     state.terminated = false
     state.module.functions.items[state.function].result = global.type
@@ -555,7 +557,8 @@ lower_global proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diag
 @hide:file
 lower_slice_backing proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | diagnostics.CapacityError) {
     global :: state.module.globals.items[usize(state.storage[usize(id)].index)]
-    state.function = usize(global.initializer)
+    state.function = usize(global.initializer?)
+    state.global_initializer = true
     state.block = ir.BlockId(0)
     state.terminated = false
     state.module.functions.items[state.function].result = global.type
@@ -643,6 +646,7 @@ lower_function proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | di
     tree :: state.tree
     declaration :: ast.function_decl(tree, id)
     state.function = usize(state.storage[usize(id)].index)
+    state.global_initializer = false
     state.block = ir.BlockId(0)
     state.terminated = false
     state.loop = null
@@ -1676,7 +1680,7 @@ is_place proc(state @State, id ast.NodeId) bool {
                     pointer :: typecheck.pointer_type(state.checked, checked.pointer_type)
                     return pointer.element.kind == .record
                 }
-                return is_place(state, base)
+                return checked.kind == .record and is_place(state, base)
             }
             binding :: sema.binding(state.resolution, id)
             if (binding.kind != .declaration) return false
@@ -1907,11 +1911,7 @@ convert_value proc(state @mut State, value ir.ValueId, actual, expected typechec
     }
     if (expected.kind == .slice and actual.kind == .array) {
         source_shape :: try array_shape(state, actual)
-        slot :: u32(try ir.add_local(state.module, ir.FunctionId(state.function), .array, source_shape))
-        _ = try emit(state, ir.Instruction{ op = .store_local, left = value, slot = slot, span = span })
-        address :: try emit(state, ir.Instruction{
-            op = .address_local, type = .address, pointee = .array, array_type = source_shape, slot = slot, span = span,
-        })
+        address :: try borrow_value(state, value, actual, span)
         pointer :: try emit(state, ir.Instruction{
             op = .pointer_from_address, type = .pointer, left = address, pointee = .array, array_type = source_shape, span = span,
         })
@@ -2072,14 +2072,28 @@ SliceParts :: struct {
 }
 
 @hide:file
-borrow_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocError | diagnostics.CapacityError) {
+borrow_expression proc(state @mut State, id ast.NodeId, expected typecheck.Type) ir.ValueId ! (mem.AllocError | diagnostics.CapacityError) {
     if is_place(state, id) return try lower_place(state, id)
-    value :: try lower_expression(state, id)
+    value :: try lower_as(state, id, expected)
     if (state.terminated) return ir.no_value
-    checked :: typecheck.type_of(state.checked, id)
+    return try borrow_value(state, value, expected, ast.node_span(state.tree, id))
+}
+
+@hide:file
+borrow_value proc(
+    state @mut State, value ir.ValueId, checked typecheck.Type, span diagnostics.Span,
+) ir.ValueId ! (mem.AllocError | diagnostics.CapacityError) {
     type :: lower_type(state, checked)
     shape :: try array_shape(state, checked)
-    span :: ast.node_span(state.tree, id)
+    if (state.global_initializer) {
+        slot :: u32(state.module.globals.items.len)
+        try arraylist.append(&state.module.globals, ir.Global{ type = type, array_type = shape, span = span })
+        address :: try emit(state, ir.Instruction{
+            op = .address_global, type = .address, pointee = type, array_type = shape, slot = slot, span = span,
+        })
+        _ = try emit(state, ir.Instruction{ op = .store_address, left = address, right = value, span = span })
+        return address
+    }
     slot :: u32(try ir.add_local(state.module, ir.FunctionId(state.function), type, shape))
     _ = try emit(state, ir.Instruction{ op = .store_local, type = type, array_type = shape, left = value, slot = slot, span = span })
     return try emit(state, ir.Instruction{ op = .address_local, type = .address, pointee = type, array_type = shape, slot = slot, span = span })
@@ -2120,7 +2134,7 @@ slice_parts proc(state @mut State, id ast.NodeId) SliceParts ! (mem.AllocError |
     }
     if (checked.kind == .array) {
         descriptor :: typecheck.array_type(state.checked, checked.array_type)
-        address :: try borrow_expression(state, id)
+        address :: try borrow_expression(state, id, checked)
         if (state.terminated) return result
         result.pointer = try emit(state, ir.Instruction{
             op = .pointer_from_address, type = .pointer, left = address,
@@ -2605,14 +2619,14 @@ lower_expression proc(state @mut State, id ast.NodeId) ir.ValueId ! (mem.AllocEr
                     if (state.terminated or trap_type(state, id)) return ir.no_value
                     return try record_pair(state, shape, parts.pointer, parts.bound, span)
                 }
-                if (!is_place(state, expression.operand)) {
+                if (typecheck.type_of(state.checked, id).kind == .invalid) {
                     _ = try lower_expression(state, expression.operand)
                     if (!state.terminated) _ = trap_type(state, id)
                     return ir.no_value
                 }
-                address :: try lower_place(state, expression.operand)
+                element :: typecheck.pointer_type(state.checked, typecheck.type_of(state.checked, id).pointer_type).element
+                address :: try borrow_expression(state, expression.operand, element)
                 if (state.terminated or trap_type(state, id)) return ir.no_value
-                element :: typecheck.type_of(state.checked, expression.operand)
                 return try emit(state, ir.Instruction{
                     op = .pointer_from_address, type = .pointer, left = address,
                     pointee = lower_type(state, element), array_type = try array_shape(state, element), span = span,

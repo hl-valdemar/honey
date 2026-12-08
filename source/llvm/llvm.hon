@@ -137,8 +137,9 @@ emit proc(
         try write_type(output, module, Type{ kind = storage_kind, shape = global.array_type })
         alignment usize := global.alignment
         if (alignment == 0) alignment = ir.storage_alignment(module, global.type, global.array_type)
-        try io.print(" zeroinitializer, align {}\n@honey.gs{} = internal global i8 0\n",
-            output, {alignment, index})
+        try io.print(" zeroinitializer, align {}\n", output, {alignment})
+        if (global.initializer != null)
+            try io.print("@honey.gs{} = internal global i8 0\n", output, {index})
         try emit_global(output, module, global, index)
     }
     functions: for (module.functions.items) |function, index| {
@@ -473,8 +474,13 @@ emit_reporting proc(
 
 @hide:file
 emit_global proc(output io.Writer, module @ir.Module, global ir.Global, index usize) void ! io.WriteError {
-    type :: Type{ kind = global.type, shape = global.array_type }
     try io.print("define internal ptr @honey.global{}(i64 %source, i64 %line, i64 %column) {{\nentry:\n", output, {index})
+    if (global.initializer == null) {
+        try io.print("  ret ptr @honey.g{}\n}}\n", output, {index})
+        return
+    }
+    initializer :: global.initializer?
+    type :: Type{ kind = global.type, shape = global.array_type }
     try io.print("  %state = load i8, ptr @honey.gs{}\n", output, {index})
     try io.write_all(output,
         `  switch i8 %state, label %initialize [ i8 1, label %cycle i8 2, label %ready ]
@@ -485,10 +491,10 @@ emit_global proc(output io.Writer, module @ir.Module, global ir.Global, index us
     )
     try io.print("  store i8 1, ptr @honey.gs{}\n", output, {index})
     if (type.kind == .void) {
-        try io.print("  call void @honey.f{}()\n", output, {u32(global.initializer)})
+        try io.print("  call void @honey.f{}()\n", output, {u32(initializer)})
     } else {
         state := State{ output = output, module = module, line_starts = &[], values = &[] }
-        value :: try direct_call(&state, global.initializer, null)
+        value :: try direct_call(&state, initializer, null)
         try io.write_all(output, "  store ")
         try write_type(output, module, type)
         try io.print(" %r{}, ptr @honey.g{}\n", output, {value, index})

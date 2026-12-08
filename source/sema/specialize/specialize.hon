@@ -916,7 +916,8 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
         operand :: ast.comptime_operand(&state.tree, id)
         try expand_expected(state, operand, expected)
         state.evaluation_diagnostic = diagnostics.no_diagnostic
-        value :: try evaluate(state, operand)
+        value :: if (expected != no_node) try evaluate_expected(state, operand, expected)
+            else try evaluate(state, operand)
         if (value.annotation == no_node or !type_record_storage(state, value.annotation, 0))
             try arraylist.append(&state.rewrites.constraints, operand)
         if (value.kind == .invalid) {
@@ -1038,6 +1039,22 @@ expand_expected proc(state @mut State, id, expected ast.NodeId) void ! Error {
             if (view.operator == .negate or view.operator == .bit_not or view.operator == .logical_not) {
                 try expand_expected(state, view.operand, expected)
                 return
+            }
+            if (view.operator == .address_of) {
+                annotation := try canonical_type(state, expected)
+                if (annotation != no_node and ast.expr_kind(&state.tree, annotation) == .fallible_type)
+                    annotation = try canonical_type(state, ast.binary_expr(&state.tree, annotation).left)
+                if (annotation != no_node and ast.expr_kind(&state.tree, annotation) == .optional_type)
+                    annotation = try canonical_type(state, ast.type_operand(&state.tree, annotation))
+                if (annotation != no_node and ast.expr_kind(&state.tree, annotation) == .pointer_type) {
+                    try expand_expected(state, view.operand, ast.pointer_type(&state.tree, annotation).element)
+                    return
+                }
+                if (annotation != no_node and ast.expr_kind(&state.tree, annotation) == .slice_type
+                    and ast.expr_kind(&state.tree, view.operand) == .array_literal) {
+                    try expand_expected(state, view.operand, annotation)
+                    return
+                }
             }
         }
         if (kind == .binary and !is_type(state, expected)) {
@@ -2892,6 +2909,10 @@ compiletime_call proc(state @State, function ast.NodeId) bool {
 @hide:file
 inference_contextual proc(state @State, id ast.NodeId) bool {
     kind :: ast.expr_kind(&state.tree, id)
+    if (kind == .unary) {
+        view :: ast.unary_expr(&state.tree, id)
+        if (view.operator == .address_of) return inference_contextual(state, view.operand)
+    }
     if (kind == .literal_null or kind == .literal_string) return true
     if (ast.expr_kind(&state.tree, id) == .record_literal) {
         annotation :: ast.record_literal(&state.tree, id).type
@@ -2902,6 +2923,10 @@ inference_contextual proc(state @State, id ast.NodeId) bool {
 
 @hide:file
 inference_phase proc(state @State, id ast.NodeId) usize {
+    if (ast.expr_kind(&state.tree, id) == .unary) {
+        view :: ast.unary_expr(&state.tree, id)
+        if (view.operator == .address_of) return inference_phase(state, view.operand)
+    }
     if inference_contextual(state, id) return 2
     if (ast.expr_kind(&state.tree, id) == .call and !inference_independent(state, id, 0)) return 1
     return 0
@@ -2949,6 +2974,10 @@ dependent_input proc(state @State, function, declaration ast.NodeId) bool {
 @hide:file
 inference_independent proc(state @State, id ast.NodeId, depth usize) bool {
     if (depth >= 128 or inference_contextual(state, id)) return false
+    if (ast.expr_kind(&state.tree, id) == .unary) {
+        view :: ast.unary_expr(&state.tree, id)
+        if (view.operator == .address_of) return inference_independent(state, view.operand, depth + 1)
+    }
     if (ast.expr_kind(&state.tree, id) != .call) return true
     callee :: binding(state, ast.call_expr(&state.tree, id).callee)
     if (callee.kind != .declaration or ast.node_class(&state.tree, callee.data.declaration) != .function)
@@ -3774,7 +3803,12 @@ contextual_literal proc(state @State, id ast.NodeId) bool {
     kind :: ast.expr_kind(&state.tree, id)
     if (kind == .builtin_call)
         return mem.eql(ast.literal_text(&state.tree, ast.builtin_call(&state.tree, id).name), "some")
-    if (kind == .unary) return ast.unary_expr(&state.tree, id).operator == .bit_not and flexible(state, id)
+    if (kind == .unary) {
+        view :: ast.unary_expr(&state.tree, id)
+        if (view.operator == .address_of)
+            return flexible(state, view.operand) or contextual_literal(state, view.operand)
+        return view.operator == .bit_not and flexible(state, id)
+    }
     if (kind == .binary) {
         operator :: ast.binary_expr(&state.tree, id).operator
         return (
@@ -3841,6 +3875,10 @@ evaluate_expected proc(state @mut State, id, annotation ast.NodeId) Value ! Erro
     }
     if (!is_type(state, annotation)) {
         type :: try canonical_type(state, annotation)
+        if (ast.expr_kind(&state.tree, id) == .unary) {
+            operator :: ast.unary_expr(&state.tree, id).operator
+            if (operator == .address_of or operator == .dereference) return try evaluate_ir(state, id, type)
+        }
         resolved :: binding(state, type)
         if (resolved.kind == .builtin and resolved.data.builtin == .f32 and flexible(state, id))
             return try evaluate_ir(state, id, type)
@@ -4253,7 +4291,19 @@ serialized_type proc(
         return (try materialize(state, Value{ kind = .type, node = source })).node
     }
     result := no_node
-    if (type.kind == .array or type.kind == .slice or type.kind == .optional or type.kind == .fallible) {
+    if (type.kind == .record) {
+        record :: typecheck.record_type(checked, type.record_type)
+        fields := arraylist.init(ast.NodeId, state.allocator)
+        defer arraylist.deinit(&fields)
+        for (record.fields) |field| {
+            annotation :: try serialized_type(state, checked, field.type, span, depth + 1)
+            if (annotation == no_node) return no_node
+            node :: try ast.add_field(state.builder, span, field.name, annotation, field.default)
+            try refresh(state)
+            try arraylist.append(&fields, node)
+        }
+        result = try ast.add_record_type(state.builder, span, fields.items)
+    } else if (type.kind == .array or type.kind == .slice or type.kind == .optional or type.kind == .fallible) {
         descriptor :: typecheck.array_type(checked, type.array_type)
         child :: try serialized_type(state, checked, descriptor.element, span, depth + 1)
         if (child == no_node) return no_node
@@ -9468,7 +9518,7 @@ evaluate proc(state @mut State, id ast.NodeId) Value ! Error {
         .alias_expr: return try evaluate(state, ast.type_operand(&state.tree, id))
         .unary: {
             view :: ast.unary_expr(&state.tree, id)
-            if (view.operator == .bit_not)
+            if (view.operator == .bit_not or view.operator == .address_of or view.operator == .dereference)
                 return try evaluate_ir(state, id, try expression_type(state, id, 0))
             if (view.operator == .unwrap) {
                 # source-owned payloads retain declaration/backing identities across unwraps.
@@ -10033,7 +10083,8 @@ expression_type proc(state @mut State, id ast.NodeId, depth usize) ast.NodeId ! 
                 if (field.value == null) return no_node
                 type :: try expression_type(state, field.value?, depth + 1)
                 if (type == no_node) return no_node
-                generated :: try ast.add_field(state.builder, field.span, field.name, type, null)
+                annotation :: try materialize(state, Value{ kind = .type, node = type })
+                generated :: try ast.add_field(state.builder, field.span, field.name, annotation.node, null)
                 try refresh(state)
                 try arraylist.append(&fields, generated)
             }
@@ -10053,6 +10104,7 @@ expression_type proc(state @mut State, id ast.NodeId, depth usize) ast.NodeId ! 
                 if (scalar.data.builtin == .int) element = try builtin(state, element, .i64)
                 if (scalar.data.builtin == .float) element = try builtin(state, element, .f64)
             }
+            element = (try materialize(state, Value{ kind = .type, node = element })).node
             length :: try ast.add_integer(state.builder, ast.node_span(&state.tree, id), u64(count))
             try refresh(state)
             result :: try ast.add_array_type(state.builder, ast.node_span(&state.tree, id), length, element, false)
@@ -10079,7 +10131,8 @@ expression_type proc(state @mut State, id ast.NodeId, depth usize) ast.NodeId ! 
                 target :: binding(state, view.operand)
                 if (target.kind == .declaration and ast.node_class(&state.tree, target.data.declaration) == .statement)
                     mutable = ast.statement_decl(&state.tree, target.data.declaration).mutability == .variable
-                result :: try ast.add_pointer_type(state.builder, view.span, operand, mutable, false)
+                annotation :: try materialize(state, Value{ kind = .type, node = operand })
+                result :: try ast.add_pointer_type(state.builder, view.span, annotation.node, mutable, false)
                 try refresh(state)
                 return result
             }

@@ -1,0 +1,255 @@
+import "@tests/support"
+
+temporary_borrows_use_pointee_context_for_runtime_values test {
+    context := try support.init("temporary borrow pointee context")
+    defer support.deinit(&context)
+    try support.check_text(&context, "pointee_context",
+        `Choice :: enum { first, second }
+        `Callback :: alias @proc(value i16) i16
+        `increment proc(value i16) i16 { return value + 1 }
+        `main proc() i32 {
+        `    absent @?i16 :: &null
+        `    present @?i16 :: &i16(42)
+        `    choice @Choice :: &.second
+        `    callback @Callback :: &increment
+        `    bytes @[2;0]u8 :: &[1, 2]
+        `    if (absent^ != null or present^? != 42 or choice^ != .second) return 1
+        `    if (callback^(41) != 42 or bytes[0] != 1 or bytes[1] != 2 or bytes[2] != 0) return 2
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_materialize_values_and_preserve_places test {
+    context := try support.init("temporary borrow values")
+    defer support.deinit(&context)
+    try support.check_text(&context, "values",
+        `Point :: struct { x i16, y i16 = 2 }
+        `make proc(count @mut i16) Point { count^ += 1
+        `    return Point{ x = 40 } }
+        `read proc(point @Point) i16 { return point.x + point.y }
+        `main proc() i32 {
+        `    count i16 := 0
+        `    arithmetic @i16 :: &(1 + 3)
+        `    point :: &make(&count)
+        `    contextual @Point :: &{ x = 40 }
+        `    field :: &make(&count).x
+        `    element :: &[i16(7), 8][1]
+        `    values [2]mut i16 := [10, 20]
+        `    length :: &values.len
+        `    data :: &values.ptr
+        `    original :: &values[0]
+        `    original^ = 12
+        `    if (arithmetic^ != 4 or read(point) != 42 or read(contextual) != 42) return 1
+        `    if (field^ != 40 or element^ != 8 or count != 2) return 2
+        `    if (length^ != 2 or data^[1] != 20 or original != &values[0]) return 3
+        `    if ((&true)^ != true or (&f32(1.5))^ != f32(1.5)) return 4
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_recompute_and_reuse_loop_storage test {
+    context := try support.init("temporary borrow loops")
+    defer support.deinit(&context)
+    try support.check_text(&context, "loops",
+        `next proc(count @mut i16, value i16) i16 { count^ += 1
+        `    return value + 1 }
+        `main proc() i32 {
+        `    count i16 := 0
+        `    saved ?@i16 := null
+        `    total i16 := 0
+        `    for 0..4 |i| {
+        `        pointer :: &next(&count, i16(i))
+        `        if saved |previous| { if (previous != pointer or previous^ != i16(i) + 1) return 1 }
+        `        saved = pointer
+        `        total += pointer^
+        `    }
+        `    if (count != 4 or total != 10 or saved?^ != 4) return 2
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_have_frame_lifetime_and_recursive_owners test {
+    context := try support.init("temporary borrow frames")
+    defer support.deinit(&context)
+    try support.check_text(&context, "frames",
+        `recursive proc(n i16) i16 {
+        `    pointer :: &(n + 1)
+        `    nested :: if (n == 0) i16(0) else recursive(n - 1)
+        `    return pointer^ + nested
+        `}
+        `module_result :: recursive(4)
+        `main proc() i32 {
+        `    escaped ?@i16 := null
+        `    { escaped = &(i16(40) + 2) }
+        `    _ = recursive(10)
+        `    if (escaped?^ != 42 or module_result != 15 or recursive(3) != 10) return 1
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_keep_distinct_sites_and_default_expansions test {
+    context := try support.init("temporary borrow identity")
+    defer support.deinit(&context)
+    try support.check_text(&context, "identity",
+        `Holder :: struct { pointer @i16 = &i16(42) }
+        `main proc() i32 {
+        `    first :: &i16(42)
+        `    second :: &i16(42)
+        `    left :: Holder{}
+        `    right :: Holder{}
+        `    if (first == second or left.pointer == right.pointer) return 1
+        `    if (first^ != 42 or second^ != 42 or left.pointer^ != 42 or right.pointer^ != 42) return 2
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_keep_module_storage_and_initialization_order test {
+    context := try support.init("temporary borrow module storage")
+    defer support.deinit(&context)
+    try support.check_text(&context, "module",
+        `Point :: struct { x i16, y i16 }
+        `stamp proc(log @mut i16, value i16) i16 { log^ = log^ * 10 + value
+        `    return value }
+        `pointer :: &Point{ x = 40, y = 2 }
+        `numbers []i16 :: &[i16(40), 2]
+        `ordered :: {
+        `    log i16 := 0
+        `    point :: &Point{ x = stamp(&log, 1), y = stamp(&log, 2) }
+        `    if (log != 12) yield &Point{ x = -1, y = -1 }
+        `    yield point
+        `}
+        `churn proc(n i16) i16 { if (n == 0) return 0
+        `    local [8]i16 :: [n, n, n, n, n, n, n, n]
+        `    return local[0] + churn(n - 1) }
+        `main proc() i32 {
+        `    _ = churn(8)
+        `    if (pointer.x + pointer.y != 42 or numbers[0] + numbers[1] != 42) return 1
+        `    if (ordered.x != 1 or ordered.y != 2) return 2
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_preserve_shallow_mutability_and_slice_construction test {
+    context := try support.init("temporary borrow shallow mutability")
+    defer support.deinit(&context)
+    try support.check_text(&context, "shallow",
+        `Box :: struct { pointer @mut i16 }
+        `Empty :: struct {}
+        `main proc() i32 {
+        `    value i16 := 40
+        `    box :: &Box{ pointer = &value }
+        `    box.pointer^ += 2
+        `    slice []mut i16 :: &[i16(10), 20]
+        `    slice[1] = 32
+        `    if (value != 42 or slice[0] + slice[1] != 42) return 1
+        `    empty :: &Empty{}
+        `    _ = empty^
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_work_in_compile_time_evaluation_and_arguments test {
+    context := try support.init("temporary borrow comptime")
+    defer support.deinit(&context)
+    try support.check_text(&context, "comptime",
+        `Point :: struct { x i16, y i16 = 2 }
+        `read proc(point @Point) i16 { return point.x + point.y }
+        `argument proc($pointer @i16) i16 { return pointer^ }
+        `answer proc($T type) T { return 42 }
+        `read_context proc($T type, pointer @T, anchor T) T { _ = anchor
+        `    return pointer^ }
+        `read_reverse proc($T type, anchor T, pointer @T) T { _ = anchor
+        `    return pointer^ }
+        `Default :: struct { pointer @Point = $(&Point{ x = 40 }) }
+        `main proc() i32 {
+        `    scalar :: $(&(i16(40) + 2))
+        `    point :: $(&Point{ x = 40 })
+        `    contextual @Point :: $(&{ x = 40 })
+        `    array :: $(&[Point{ x = 40 }, Point{ x = 41 }])
+        `    nested :: $(&{ point = Point{ x = 40 } })
+        `    anonymous :: $(&{ x = i16(40) })
+        `    tuple :: $(&{ i16(40), i16(2) })
+        `    defaults :: Default{}
+        `    if (scalar^ != 42 or read(point) != 42 or read(contextual) != 42) return 1
+        `    if (argument(&i16(42)) != 42 or read(defaults.pointer) != 42) return 2
+        `    if (array[0].x != 40 or array[1].x != 41 or read(&nested.point) != 42) return 3
+        `    if (read_context(&answer(), i16(0)) != 42 or read_reverse(i16(0), &answer()) != 42) return 4
+        `    if (anonymous.x != 40 or tuple.0 + tuple.1 != 42) return 5
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_are_readonly test {
+    context := try support.init("temporary borrow readonly")
+    defer support.deinit(&context)
+    try support.check_text(&context, "readonly",
+        "write proc(pointer @mut i16) void { pointer^ = 3 }\nmain proc() void { write(&i16(2)) }\n",
+        support.Expected{ stdout = "", diagnostic = "cannot pass read-only storage" })
+}
+
+temporary_borrows_reject_nonvalues_and_undefined_storage test {
+    context := try support.init("temporary borrow invalid values")
+    defer support.deinit(&context)
+    for [
+        "nothing proc() void {}\nmain proc() void { _ = &nothing() }\n",
+        "main proc() void { _ = &null }\n",
+        "main proc() void { _ = &(0..2) }\n",
+        "main proc() void { _ = &i16 }\n",
+        "main proc() void { pointer @i16 :: &undefined\n_ = pointer }\n",
+    ] |source, index| {
+        name :: try support.number(&context, index)
+        try support.check_text(&context, name, source, support.Expected{ stdout = "", diagnostic = "" })
+    }
+}
+
+temporary_borrows_keep_short_circuit_and_error_paths test {
+    context := try support.init("temporary borrow control flow")
+    defer support.deinit(&context)
+    try support.check_text(&context, "control_flow",
+        `Failure :: enum { failed }
+        `fail proc() i16 ! Failure { return .failed }
+        `read proc(pointer @i16) bool { return pointer^ == 42 }
+        `touch proc(count @mut i16) i16 { count^ += 1
+        `    return 42 }
+        `caught proc() i16 ! Failure { pointer :: &(try fail())
+        `    return pointer^ }
+        `main proc() i32 {
+        `    count i16 := 0
+        `    if (false and read(&touch(&count))) return 1
+        `    if (!(true or read(&touch(&count))) or count != 0) return 3
+        `    answer :: caught() catch i16(42)
+        `    if (answer != 42) return 2
+        `    return 0
+        `}
+    , support.Expected{ stdout = "" })
+}
+
+temporary_borrows_cross_c_pointer_arguments test {
+    context := try support.init("temporary borrow C descriptor")
+    defer support.deinit(&context)
+    source :: try support.put(&context, context.temporary, "descriptor.hon",
+        `Descriptor :: struct { width i32, height i32 = 2 }
+        `window_init c_func(descriptor *Descriptor) i32
+        `main proc() i32 { return window_init(&Descriptor{ width = 40 }) }
+    )
+    foreign :: try support.put(&context, context.temporary, "descriptor.c",
+        "typedef struct { int width, height; } Descriptor;\nint window_init(const Descriptor *descriptor) { return descriptor->width + descriptor->height; }\n")
+    emitted :: try support.run(&context, [context.compiler, "emit-llvm", source], {})
+    try support.expect(&context, emitted.status == 0 and emitted.stderr.len == 0, "C descriptor caller emits without diagnostics")
+    llvm :: try support.put(&context, context.temporary, "descriptor.ll", emitted.stdout)
+    for ["-O0", "-O2"] |optimization| {
+        linked :: try support.run(&context, ["clang", "-target", "arm64-apple-macosx11.0.0", optimization,
+            llvm, foreign, "-o", context.executable], {})
+        try support.expect_result(&context, linked, 0, "", "")
+        result :: try support.run(&context, [context.executable], {})
+        try support.expect_result(&context, result, 42, "", "")
+    }
+}
