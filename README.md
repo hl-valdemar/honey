@@ -184,7 +184,7 @@ existing projects must explicitly update their vendored `std/build` to use the a
 
 the Tree-sitter grammar and its tests live in [tooling/tree-sitter-honey](tooling/tree-sitter-honey). syntax changes should update the compiler and grammar together. compiler builds do not require Tree-sitter or Node.
 
-with `tree-sitter-cli` 0.26 installed, run:
+with `tree-sitter-cli` 0.26.5, Node and Python 3 installed, run:
 
 ```sh
 cd tooling/tree-sitter-honey
@@ -193,6 +193,20 @@ npm run verify:reference
 ```
 
 `npm run verify:reference -- --compiler` also compiles and runs the focused compiler AST assertions.
+
+run the same compatibility gate as CI with a retained bootstrap distribution:
+
+```sh
+npm run verify:ci -- --bootstrap /path/to/retained-honey/bin/honey
+```
+
+the gate checks regenerated parser files and headers without rewriting them, checks that the Zed highlight query matches, and runs exact literal-capture checks plus corpus and highlight assertions with a rebuilt parser. it builds the current compiler in a temporary distribution and runs the shared valid/invalid examples and focused compiler AST assertions. failures stop the command with a nonzero exit status.
+
+`npm run test:checks -- --bootstrap /path/to/retained-honey/bin/honey` checks that the gate rejects stale parser output, a divergent editor query, an incorrect numeric capture and missing `yield` syntax in a disposable copy. it also rejects unrecognized oracle input rather than silently skipping examples. the corrected copy must pass. CI runs this command, including its deliberate-fault controls.
+
+the [Gitea workflow](.gitea/workflows/compatibility.yml) runs on pushes and pull requests. provision an isolated Apple Silicon macOS runner with the label `honey-darwin-arm64:host`, Clang/macOS SDK, Node/npm, Python 3 and the pinned Tree-sitter CLI. set the repository Actions variable `HONEY_BOOTSTRAP` to its retained compiler executable with matching `std/` and `ffi/`. never use a personal workstation or credential-bearing host for untrusted pull requests. use a disposable macOS environment with a read-only bootstrap distribution. enabling Actions, registering the runner and making `compatibility` a required status check are administrator steps.
+
+these checks cover the maintained sources, selected embedded programs, shared oracle examples, asserted parse structures and highlight captures. they do not prove grammar equivalence or pixel appearance in an editor. malformed-input recovery limitations remain reported rather than enforced. the editor's grammar revision remains an explicit update.
 
 the Zed adapter lives in `tooling/tree-sitter-honey/editors/zed`. select that directory with **Install Dev Extension** in Zed. its manifest pins a grammar revision in the Honey repository; update the pin after grammar changes.
 

@@ -74,12 +74,27 @@ def verify_sources(honey):
         raise SystemExit("ERROR or missing nodes in:\n" + "\n".join(failures))
 
 
-def verify_recovery():
+def verify_examples():
     oracle = (ROOT / "test/reference/parse.hon").read_text()
-    invalid = oracle.split("    invalid :: [", 1)[1].split("\n    ]", 1)[0]
-    sources = [json.loads(text) for text in re.findall(r'"(?:[^"\\]|\\.)*"', invalid)]
+    examples = {}
+    pattern = r'"(?:[^"\\]|\\.)*"'
+    for name in ("sources", "invalid"):
+        block = oracle.split(f"    {name} :: [", 1)[1].split("\n    ]", 1)[0]
+        if re.sub(pattern, "", block).strip(" \t\r\n,"):
+            raise SystemExit(f"Unsupported compiler oracle syntax in {name}; use double-quoted strings")
+        examples[name] = [json.loads(text) for text in re.findall(pattern, block)]
+        if not examples[name]:
+            raise SystemExit(f"No compiler oracle examples in {name}")
+    sources = examples["invalid"]
     overruns = []
-    with tempfile.TemporaryDirectory(prefix=".honey-recovery-", dir=ROOT) as temp:
+    with tempfile.TemporaryDirectory(prefix=".honey-examples-", dir=ROOT) as temp:
+        for index, source in enumerate(examples["sources"]):
+            path = Path(temp) / f"valid-{index}.hon"
+            path.write_text(source)
+            result = subprocess.run(["tree-sitter", "parse", "--quiet", str(path)],
+                                    cwd=ROOT, capture_output=True, text=True, check=False)
+            if result.returncode:
+                raise SystemExit(f"Compiler-valid syntax rejected: {source!r}\n{result.stdout}{result.stderr}")
         for index, source in enumerate(sources):
             path = Path(temp) / f"invalid-{index}.hon"
             path.write_text(source + "\nrecovered :: 1\n")
@@ -94,6 +109,7 @@ def verify_recovery():
                         and node.find("identifier").text == "recovered"]
             if len(siblings) != 1 or siblings[0].find("integer_literal") is None:
                 overruns.append(source)
+    print(f"compiler-valid examples: {len(examples['sources'])}/{len(examples['sources'])} clean")
     print(f"malformed inputs: {len(sources)}/{len(sources)} rejected; "
           f"{len(sources) - len(overruns)}/{len(sources)} preserve the next declaration")
     for source in overruns:
@@ -125,7 +141,7 @@ def main():
     args = parser.parse_args()
     honey = args.honey.resolve()
     verify_sources(honey)
-    verify_recovery()
+    verify_examples()
     if args.compiler:
         verify_compiler(honey)
 
