@@ -180,6 +180,22 @@ rules are evaluated as ordinary Honey configuration, including with `--target`: 
 
 existing projects must explicitly update their vendored `std/build` to use the array-valued `TranslateCConfig.omit_prefix`; builds and translation never refresh it.
 
+## editor syntax highlighting
+
+the Tree-sitter grammar and its tests live in [tooling/tree-sitter-honey](tooling/tree-sitter-honey). syntax changes should update the compiler and grammar together. compiler builds do not require Tree-sitter or Node.
+
+with `tree-sitter-cli` 0.26 installed, run:
+
+```sh
+cd tooling/tree-sitter-honey
+npm test
+npm run verify:reference
+```
+
+`npm run verify:reference -- --compiler` also compiles and runs the focused compiler AST assertions.
+
+the Zed adapter lives in `tooling/tree-sitter-honey/editors/zed`. select that directory with **Install Dev Extension** in Zed. its manifest pins a grammar revision in the Honey repository; update the pin after grammar changes.
+
 ## tests and compiler development
 
 ```sh

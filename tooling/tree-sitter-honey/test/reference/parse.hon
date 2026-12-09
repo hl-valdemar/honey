@@ -1,0 +1,117 @@
+import "@std/mem"
+import "@std/debug"
+import "@source/ast"
+import "@source/lexer"
+import "@source/parser"
+import "@source/diagnostics"
+import "@source/strpool"
+
+Error :: alias mem.AllocError | diagnostics.CapacityError | strpool.InternError | lexer.SourceError
+
+main proc() i32 {
+    check() catch return 1
+    return 0
+}
+
+check proc() void ! Error {
+    sources :: [
+        "value :: -Point{x = 1}",
+        "value :: a + Point{x = 1}",
+        "value :: a == b < c",
+        "value :: a catch b catch c",
+        "value :: a orelse b orelse c",
+        "value :: a orelse b catch c",
+        "value :: if (flag) { value = 7 } else { value = 8 }",
+        "value :: match tag { 0, 1..=3: 10, else: 20 }",
+        "value :: proc(item T) T",
+        "value :: (a\n + b * c)",
+        "value :: T ! (A | B)",
+        "value :: T!(E)",
+        "value :: items[begin..end;0]",
+        "value :: struct { Item, bool }",
+        "value :: union(enum) { void void, bool bool }",
+        "value :: proc() void {}",
+        "value library.Factory(T).Buffer(N) :: undefined",
+        "value :: ${ yield 1 }",
+    ]
+    for (sources) |source, index| {
+        pool := strpool.init(mem.c_allocator)
+        defer strpool.deinit(&pool)
+        store := diagnostics.init(mem.c_allocator)
+        defer diagnostics.deinit(&store)
+        scan := lexer.init(mem.c_allocator)
+        defer lexer.deinit(&scan)
+        try lexer.scan(&scan, source, &pool, &store)
+        tree := try parser.parse(mem.c_allocator, scan.tokens.items, source, &store)
+        defer ast.deinit(&tree)
+        debug.assert(diagnostics.count(&store) == 0)
+        debug.assert(ast.package_decl_count(&tree) == 1)
+        value :: ast.statement_decl(&tree, ast.package_decl(&tree, 0)).initializer
+        match index {
+            0: debug.assert(ast.expr_kind(&tree, ast.unary_expr(&tree, value).operand) == .record_literal)
+            1: debug.assert(ast.expr_kind(&tree, ast.binary_expr(&tree, value).right) == .record_literal)
+            2: {
+                binary :: ast.binary_expr(&tree, value)
+                debug.assert(binary.operator == .equal)
+                debug.assert(ast.binary_expr(&tree, binary.right).operator == .less)
+            }
+            3: debug.assert(ast.expr_kind(&tree, ast.catch_expr(&tree, value).handler) == .catch_expr)
+            4: debug.assert(ast.expr_kind(&tree, ast.match_expr(&tree, value).subject) == .match_expr)
+            5: debug.assert(ast.expr_kind(&tree, ast.catch_expr(&tree, value).operand) == .match_expr)
+            6: {
+                first :: ast.match_arm_view(&tree, ast.match_arm(&tree, value, 0))
+                debug.assert(first.expression)
+                debug.assert(ast.expr_kind(&tree, first.body) == .record_literal)
+            }
+            7: {
+                debug.assert(ast.match_arm_count(&tree, value) == 2)
+                debug.assert(ast.match_pattern_count(&tree, ast.match_arm(&tree, value, 0)) == 2)
+            }
+            8: debug.assert(ast.expr_kind(&tree, value) == .function_type)
+            9: debug.assert(ast.binary_expr(&tree, ast.binary_expr(&tree, value).right).operator == .multiply)
+            10: {
+                debug.assert(ast.expr_kind(&tree, value) == .fallible_type)
+                debug.assert(ast.expr_kind(&tree, ast.binary_expr(&tree, value).right) == .sum_type)
+            }
+            11: debug.assert(ast.expr_kind(&tree, value) == .builtin_call)
+            12: debug.assert(ast.slice_expr(&tree, value).sentinel != null)
+            13: {
+                debug.assert(ast.record_field_count(&tree, value) == 2)
+                debug.assert(ast.field(&tree, ast.record_field(&tree, value, 0)).name == null)
+                debug.assert(ast.field(&tree, ast.record_field(&tree, value, 1)).name == null)
+            }
+            14: {
+                debug.assert(ast.union_type(&tree, value).auto_tag)
+                debug.assert(ast.record_field_count(&tree, value) == 2)
+            }
+            15: debug.assert(ast.expr_kind(&tree, ast.record_literal(&tree, value).type?) == .function_type)
+            16: {
+                type :: ast.statement_decl(&tree, ast.package_decl(&tree, 0)).type?
+                selected :: ast.selection_expr(&tree, ast.call_expr(&tree, type).callee)
+                debug.assert(ast.expr_kind(&tree, selected.base) == .call)
+                debug.assert(ast.call_arg_count(&tree, type) == 1)
+            }
+            17: debug.assert(ast.expr_kind(&tree, ast.comptime_operand(&tree, value)) == .block_expr)
+            else: unreachable
+        }
+    }
+    invalid :: [
+        "value :: 0b102", "value :: @\"not-valid\"", "value :: 1..",
+        "value :: 0..limit + 1", "value :: a +\nb", "value :: if (true) 1",
+        "run proc() void {\n match v { .item |@payload|: payload }\n}",
+        "run proc() void ! {}",
+        "broken proc() void {\n value :=\n}",
+    ]
+    for (invalid) |source| {
+        pool := strpool.init(mem.c_allocator)
+        defer strpool.deinit(&pool)
+        store := diagnostics.init(mem.c_allocator)
+        defer diagnostics.deinit(&store)
+        scan := lexer.init(mem.c_allocator)
+        defer lexer.deinit(&scan)
+        try lexer.scan(&scan, source, &pool, &store)
+        tree := try parser.parse(mem.c_allocator, scan.tokens.items, source, &store)
+        defer ast.deinit(&tree)
+        debug.assert(diagnostics.count(&store) != 0)
+    }
+}
