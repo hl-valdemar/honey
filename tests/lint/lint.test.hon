@@ -9,7 +9,7 @@ finding :: "lint[redundant_capture_parens]: redundant outer parentheses around v
 capture_source :: "main proc() i32 {\n    value ?i32 :: 42\n    if (value) |answer| return answer\n    return 0\n}\n"
 
 @hide:file
-project_config :: "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\" }\n"
+project_config :: "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\n"
 
 @hide:file
 fixture proc(context @mut support.Context, name []u8) [;0]u8 ! support.Error {
@@ -29,12 +29,12 @@ standalone_uses_typed_config_and_ignores_on_build test {
     _ = try support.put(&context, root, "source/ignored.hon", "broken proc(\n")
     try support.write(&context, config,
         `import "@std/build"
-        `settings proc() build.BuildConfig { return { name = "app", source = "custom checks" } }
+        `settings proc() []build.Artifact { return &[build.Artifact{ name = "app", default = true, producer = .executable{build.Executable{ source = "custom checks" }} }] }
         `enabled proc() bool { return 3 * 7 == 21 }
         `lint_settings proc() build.LintConfig {
         `    return { on_build = false, fail_on_violation = $enabled(), rules = { redundant_capture_parens = $enabled() } }
         `}
-        `config :: $settings()
+        `artifacts :: $settings()
         `lint :: $lint_settings()
         `
     )
@@ -143,9 +143,9 @@ invalid_and_missing_config_remain_usage_failures test {
         rejected :: try support.run(&context, [context.compiler, "lint", source, "--nonfatal"], {})
         try support.expect(&context, rejected.status == 2 and rejected.stderr.len != 0, "malformed, unknown-rule and wrongly typed lint config stay status 2 under --nonfatal")
     }
-    try support.write(&context, config, "# required config declaration is absent\n")
+    try support.write(&context, config, "# required artifacts declaration is absent\n")
     absent :: try support.run(&context, [context.compiler, "lint", "--nonfatal"], { cwd = root })
-    try support.expect(&context, absent.status == 2 and support.contains(absent.stderr, "missing top-level config"), "implicit lint requires a config declaration")
+    try support.expect(&context, absent.status == 2 and support.contains(absent.stderr, "artifacts"), "implicit lint requires an artifacts declaration")
     unconfigured :: try support.path(&context, context.temporary, "no project")
     standalone :: try support.put(&context, unconfigured, "main.hon", capture_source)
     no_config :: try support.run(&context, [context.compiler, "lint", "--nonfatal"], { cwd = unconfigured })
@@ -182,7 +182,7 @@ imported_dependency_findings_are_excluded test {
     }
 }
 
-legacy_build_library_requires_explicit_lint_library_update test {
+older_artifact_library_requires_explicit_lint_library_update test {
     context := try support.init("lint legacy library")
     defer support.deinit(&context)
     root :: try support.path(&context, context.temporary, "legacy project")
@@ -190,8 +190,7 @@ legacy_build_library_requires_explicit_lint_library_update test {
     source :: try support.put(&context, root, "source/main.hon", capture_source)
     legacy_library ::
         `Linkage :: enum { automatic, static, shared }
-        `BuildConfig :: struct {
-        `    name []u8
+        `Executable :: struct {
         `    source []u8
         `    macos_deployment_target []u8 = "11.0"
         `    libraries [][]u8 = &[]
@@ -203,12 +202,14 @@ legacy_build_library_requires_explicit_lint_library_update test {
         `    rpaths [][]u8 = &[]
         `    linkage Linkage = .automatic
         `}
+        `Producer :: union(enum) { executable Executable }
+        `Artifact :: struct { name []u8, default bool = false, producer Producer }
         `
     library :: try support.put(&context, root, "std/build/build.hon", legacy_library)
     built :: try support.run(&context, [context.compiler, "build", root], {})
     try support.expect_result(&context, built, 0, "", "")
     defaults :: try support.run(&context, [context.compiler, "lint", source], {})
-    try support.expect(&context, defaults.status == 1 and support.contains(defaults.stderr, finding), "omitting lint config works with an old vendored std/build and standalone defaults")
+    try support.expect(&context, defaults.status == 1 and support.contains(defaults.stderr, finding), "omitting lint config works with an earlier artifact library and standalone defaults")
     try support.write(&context, config, try support.concat(&context, [project_config, "lint :: build.LintConfig{ on_build = true }\n"]))
     unsupported :: try support.run(&context, [context.compiler, "lint", source, "--nonfatal"], {})
     try support.expect(&context, unsupported.status == 2 and support.contains(unsupported.stderr, "LintConfig"), "enabling unavailable LintConfig requires a library update, not silent fallback")

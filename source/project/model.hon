@@ -1,0 +1,108 @@
+import "@std/mem"
+import "@std/arraylist"
+import "@source/native"
+
+TranslateCConfig :: struct { name [;0]u8, omit_prefix []mut []u8 }
+OutputReference :: struct { artifact [;0]u8, path [;0]u8 }
+BuildRef :: union(enum) {
+    file [;0]u8
+    tree [;0]u8
+    artifact [;0]u8
+    output OutputReference
+}
+BuildTool :: union(enum) { external [;0]u8, executable BuildRef }
+BuildArg :: union(enum) { text [;0]u8, path BuildRef, destination void }
+BuildEnv :: struct { name [;0]u8, value [;0]u8 }
+BuildCommand :: struct {
+    tool BuildTool
+    args []mut BuildArg
+    cwd [;0]u8
+    env []mut BuildEnv
+    timeout_seconds u32
+}
+ExecutableConfig :: struct {
+    source [;0]u8
+    target [;0]u8
+    libraries []mut [;0]u8
+    lib_paths []mut [;0]u8
+    includes []mut [;0]u8
+    defines []mut [;0]u8
+    links []mut [;0]u8
+    frameworks []mut [;0]u8
+    rpaths []mut [;0]u8
+    linkage u8
+}
+GeneratorConfig :: struct { command BuildCommand, inputs []mut BuildRef, outputs []mut [;0]u8 }
+ArtifactProducer :: union(enum) { executable ExecutableConfig, command GeneratorConfig }
+ArtifactConfig :: struct { name [;0]u8, default bool, producer ArtifactProducer }
+CheckConfig :: struct { name [;0]u8, command BuildCommand, inputs []mut BuildRef }
+
+@hide:file
+Allocation :: struct { memory ?*mut u8, size usize, alignment usize }
+
+#! owns configuration strings and nested arrays; selection fields borrow from that storage.
+Config :: struct {
+    allocator mem.Allocator
+    root [;0]u8 = ""
+    artifacts []mut ArtifactConfig = &[]
+    checks []mut CheckConfig = &[]
+    default_artifact ?usize = null
+    plan ?Plan = null
+    name [;0]u8 = ""
+    source [;0]u8 = ""
+    output [;0]u8 = ""
+    install_version [;0]u8 = "0.0.0-dev"
+    install_self_hosted bool = false
+    install_bootstrap [;0]u8 = ""
+    target [;0]u8 = "arm64-apple-macosx11.0.0"
+    lint native.LintConfig = native.LintConfig{}
+    arguments arraylist.ArrayList([;0]u8)
+    translate_c []mut TranslateCConfig = &[]
+    allocations arraylist.ArrayList(Allocation)
+}
+
+deinit_config proc(config @mut Config) void {
+    for config.allocations.items |allocation| {
+        mem.raw_free(config.allocator, allocation.memory, allocation.size, allocation.alignment)
+    }
+    arraylist.deinit(&config.allocations)
+    arraylist.deinit(&config.arguments)
+}
+
+@hide
+config_allocate proc($T type, config @mut Config, count usize) []mut T ! Error {
+    values :: try mem.alloc(T, config.allocator, count)
+    if (count == 0) return values
+    arraylist.append(&config.allocations, Allocation{
+        memory = ptrcast!(values.ptr), size = count * sizeof!(T), alignment = alignof!(T),
+    }) catch |err| {
+        mem.free(config.allocator, values)
+        return err
+    }
+    return values
+}
+
+@hide
+config_text proc(config @mut Config, bytes []u8) [;0]u8 ! Error {
+    for bytes |byte| { if (byte == 0) return .invalid_config }
+    owned :: try config_allocate(u8, config, bytes.len + 1)
+    memcopy!(owned[..bytes.len], bytes)
+    owned[bytes.len] = 0
+    return owned.ptr[..bytes.len;0]
+}
+
+@hide
+config_path proc(config @mut Config, relative []u8) [;0]u8 ! Error {
+    bytes :: try join(config.allocator, config.root, relative)
+    defer free_text(config.allocator, bytes)
+    return try config_text(config, bytes)
+}
+
+@hide
+valid_name proc(name []u8) bool {
+    if (name.len == 0 or name[0] == '-' or mem.eql(name, ".") or mem.eql(name, "..")) return false
+    for name |byte| {
+        if (byte == '/' or byte == 0) return false
+    }
+    return true
+}

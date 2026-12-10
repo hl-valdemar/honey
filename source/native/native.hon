@@ -1,0 +1,177 @@
+import "@ffi/c"
+import "@std/mem"
+import "@std/arraylist"
+import "@std/io"
+import "@std/process"
+import "@source/diagnostics"
+import "@source/ast"
+import "@source/lint"
+import "@source/compilation"
+import "@source/ir"
+import "@source/llvm"
+import "@std/enummap"
+
+Failure :: enum { temporary_file_failed, compiler_spawn_failed }
+Error :: alias (compilation.Error | io.OpenError | io.CloseError | io.ReadError | io.WriteError | process.RunError | Failure)
+LintConfig :: struct {
+    on_build bool = false
+    fail_on_violation bool = true
+    redundant_capture_parens bool = true
+}
+
+infrastructure_message proc(err Error) []u8 {
+    return enummap.get(&infrastructure_messages, err)?
+}
+
+@hide:file
+infrastructure_messages :: $enummap.init(Error, []u8, {
+    out_of_memory = "out of memory",
+    diagnostic_limit_reached = "diagnostic limit reached",
+    storage_limit_reached = "aggregate storage limit reached",
+    source_too_large = "source file is too large",
+    out_of_space = "identifier storage is full",
+    open_failed = "cannot open source file",
+    close_failed = "cannot close source file",
+    not_open_for_reading = "source file is not readable",
+    read_failed = "cannot read source file",
+    not_open_for_writing = "output is not writable",
+    write_failed = "cannot write output",
+    no_progress = "output writer made no progress",
+    spawn_failed = "cannot start child process",
+    compiler_spawn_failed = "cannot start native compiler",
+    wait_failed = "cannot wait for child process",
+    invalid_arguments = "invalid child process arguments",
+    timed_out = "child process timed out",
+    interrupted = "child process interrupted",
+    temporary_file_failed = "cannot create temporary LLVM file",
+    empty_package = "package contains no production source files",
+    invalid_path = "invalid filesystem path",
+    path_failed = "cannot resolve filesystem path",
+    directory_failed = "cannot read package directory",
+})
+
+lint_sources proc(
+    allocator mem.Allocator,
+    runtime io.Io,
+    session @compilation.Compilation,
+    root compilation.PackageId,
+    settings LintConfig,
+) bool ! Error {
+    if (!settings.redundant_capture_parens) return false
+    violations := false
+    for (session.packages.items[usize(root)].sources.items) |id| {
+        tree :: ast.view(&session.builder, compilation.source(session, id).root)
+        findings := try lint.check(allocator, &tree, settings.redundant_capture_parens)
+        defer arraylist.deinit(&findings)
+        for findings.items |finding| {
+            try lint.render(io.stderr(runtime), ast.source_files(&tree), finding)
+        }
+        if (findings.items.len != 0) violations = true
+    }
+    return violations
+}
+
+build_file proc(
+    allocator mem.Allocator,
+    runtime io.Io,
+    path [;0]u8,
+    output [;0]u8,
+    mode [;0]u8,
+    native_arguments [][;0]u8,
+    target [;0]u8,
+    lint_settings LintConfig,
+) i32 ! Error {
+    session := compilation.init(allocator)
+    defer compilation.deinit(&session)
+    diagnostic_store := diagnostics.init(allocator)
+    defer diagnostics.deinit(&diagnostic_store)
+    root :: try compilation.load(&session, runtime, path, &diagnostic_store)
+    if (lint_settings.on_build and diagnostics.count(&diagnostic_store) == 0) {
+        violations :: try lint_sources(allocator, runtime, &session, root, lint_settings)
+        if (violations and lint_settings.fail_on_violation) return 1
+    }
+    module := try compilation.compile(&session, root, &diagnostic_store)
+    defer ir.deinit(&module)
+    optimization [;0]u8 :: if (mem.eql(mode, "--release")) "-O2" else "-O0"
+    return try build_module(allocator, runtime, &session, root, &module, &diagnostic_store, output, optimization, native_arguments, target)
+}
+
+build_module proc(
+    allocator mem.Allocator, runtime io.Io,
+    session @compilation.Compilation, root compilation.PackageId,
+    module @ir.Module, diagnostic_store @mut diagnostics.Store,
+    output [;0]u8, optimization [;0]u8,
+    native_arguments [][;0]u8,
+    target [;0]u8,
+) i32 ! Error {
+
+    template [21]mut u8 := undefined
+    memcopy!(template[..], "/tmp/honey-XXXXXX.ll\0")
+    descriptor :: c.mkstemps(ptrcast!(template[..].ptr), 3)
+    if (descriptor < 0) return .temporary_file_failed
+    defer _ = c.unlink(ptrcast!(template[..].ptr))
+    file :: io.File{ io = runtime, handle = io.Handle{ file_desc = descriptor } }
+    closing := false
+    defer {
+        if (!closing) io.close(file) catch |_| {}
+    }
+    sources :: compilation.source_files(session)
+    primary :: session.packages.items[usize(root)].sources.items[0]
+    try llvm.emit(allocator, io.writer(file), module, diagnostic_store, sources, primary, target)
+    closing = true
+    try io.close(file)
+    temporary [;0]u8 :: template[..].ptr[..20;0]
+    arguments [7][;0]u8 :: [
+        "clang", "-target", target,
+        optimization, temporary, "-o", output,
+    ]
+    status :: if (native_arguments.len == 0) try run_compiler(allocator, arguments[..])
+    else {
+        linked := arraylist.init([;0]u8, allocator)
+        defer arraylist.deinit(&linked)
+        for arguments[..5] |argument| try arraylist.append(&linked, argument)
+        for native_arguments |argument| try arraylist.append(&linked, argument)
+        try arraylist.append(&linked, "-o")
+        try arraylist.append(&linked, output)
+        yield try run_compiler(allocator, linked.items)
+    }
+    if (status != 0) {
+        if (native_arguments.len != 0)
+            io.write_all(io.stderr(runtime), "honey build: check executable libraries, lib_paths, frameworks, linkage and rpaths in build.hon\n") catch |_| {}
+        return 2
+    }
+    try report_diagnostics(io.stderr(runtime), sources, diagnostic_store, null, 0)
+    return if (diagnostics.count(diagnostic_store) == 0) 0 else 1
+}
+
+@hide:file
+run_compiler proc(allocator mem.Allocator, arguments [][;0]u8) i32 ! (mem.AllocError | process.RunError | Failure) {
+    return process.run(allocator, arguments) catch |err| {
+        if (err == .spawn_failed) return .compiler_spawn_failed
+        return err
+    }
+}
+
+report_diagnostics proc(
+    output io.Writer,
+    sources []diagnostics.Source,
+    diagnostic_store @diagnostics.Store,
+    trap ?diagnostics.DiagnosticId,
+    runtime_start usize,
+) void ! io.WriteError {
+    for (0..diagnostics.count(diagnostic_store)) |index| {
+        if (diagnostics.get(diagnostic_store, diagnostics.DiagnosticId(index))) |diagnostic| {
+            label []u8 := "error"
+            if (trap) |id| {
+                if (id == diagnostics.DiagnosticId(index)) {
+                    label = "runtime trap"
+                    if (index >= runtime_start) {
+                        try diagnostics.render_compact(output, sources, diagnostic, label)
+                        continue
+                    }
+                }
+            }
+            try diagnostics.render(output, sources, diagnostic, label)
+        }
+    }
+}

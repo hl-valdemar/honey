@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+from verify_ci import interrupted
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -135,6 +137,7 @@ def verify_compiler(honey):
 
 
 def main():
+    signal.signal(signal.SIGTERM, interrupted)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("honey", nargs="?", type=Path, default=ROOT.parents[1])
     parser.add_argument("--compiler", action="store_true", help="Compile and run focused assertions using the reference parser")

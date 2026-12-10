@@ -6,7 +6,7 @@ Honey is a statically typed language with compile-time execution, an interpreter
 
 ## build the compiler
 
-from this checkout, using a working Honey compiler:
+from this checkout, using a Honey compiler that supports artifact configuration:
 
 ```sh
 honey build --release
@@ -19,6 +19,21 @@ the example exits with status `120`, without printing. keep the bootstrap execut
 Honey was originally bootstrapped with [Bro](../brolang), which implements the same language. older Bro compilers cannot build the current checkout. public compiler releases must follow the [two-release bootstrap policy](AGENTS.md#bootstrap-compatibility-required).
 
 the local bootstrap is the retained `0.0.1` distribution pinned in `build.hon`, including its matching libraries. keep that distribution and the previous known-good compiler when installing newer compilers; the active launcher is not the bootstrap pin. local development pins may be unpublished; public releases still require the published-bootstrap rollout.
+
+when upgrading from an older compiler, bootstrap through an isolated project instead of asking it to evaluate the new configuration:
+
+```sh
+(
+    set -eu
+    snapshot=$(mktemp -d)
+    trap 'rm -rf "$snapshot"' EXIT
+    cp -R source std ffi "$snapshot/"
+    : > "$snapshot/build.hon"
+    mkdir "$snapshot/build"
+    "$HOME/.local/opt/honey/0.0.1/bin/honey" build "$snapshot/source" -o "$snapshot/build/honey-stage1"
+    "$snapshot/build/honey-stage1" build --artifact honey --release
+)
+```
 
 ## try the language
 
@@ -91,16 +106,19 @@ hello-honey/build/app
 
 use `honey init` to initialize the current directory. both commands preserve existing files and vendor matching `std/` and `ffi/c/` libraries beside `source/`. those copies belong to the project: edit them locally, preserve compiler-required contracts and upgrade them explicitly. `.honey-origin` records provenance; builds never refresh vendored code.
 
-`build.hon` describes one executable:
+`build.hon` declares artifacts and optional checks:
 
 ```hon
 import "@std/build"
 
-config :: build.BuildConfig{
+artifacts :: &[build.Artifact{
     name = "app",
-    source = "source",
-    macos_deployment_target = "27.0.1",
-}
+    default = true,
+    producer = .executable{build.Executable{
+        source = "source",
+        macos_deployment_target = "27.0.1",
+    }},
+}]
 ```
 
 new projects record the host's current macOS version as their deployment minimum. lower it explicitly if needed, while respecting native dependencies' requirements. omitted deployment settings default to `11.0`.
@@ -110,19 +128,27 @@ from the project directory or a subdirectory:
 ```sh
 honey build            # debug build: build/app
 honey build --release  # optimized build
-honey test             # tests in config.source
+honey build --artifact other # build another named artifact
+honey check            # run declared checks and their prerequisites
+honey test             # tests in the default executable's source
 honey install          # release build installed under $PREFIX (default: ~/.local)
 honey install --rollback app
 ```
 
 `--debug` disables optimization; `--release` enables it. neither disables runtime safety checks or adds source-level debugger metadata. source-file builds require `-o`, with the mode flag last.
 
+each artifact has one producer: `.executable{build.Executable{...}}` for native compilation or `.command{build.Generate{...}}` for a command with explicit inputs and outputs. `default = true` selects plain `honey build`; named builds and checks do not require a default. multiple defaults are errors. pathless tests, lint and installation require an executable default.
+
+references in tools, arguments and inputs establish dependencies, including forward references. Honey validates the graph before executing commands, builds shared prerequisites once per invocation and runs checks explicitly. command arguments are passed without a shell; child working directories, environment overrides and timeouts do not alter the parent. generation writes to private run directories and publishes successful outputs at `build/<name>` without rewriting source files. completed run directories remain available to concurrent invocations; no cross-invocation cache is used. see [build configuration](docs/build-config-proposal.md) for the API.
+
+existing `config :: build.BuildConfig{...}` declarations must migrate to the artifact form with a matching compiler and project-local `std/build`. builds never upgrade vendored libraries automatically.
+
 `run`, `build`, `emit-llvm` and `test` accept a file or package directory. a file selects only that file; a directory loads its source files together. production commands exclude test files and test-only imports. imports have file-local namespaces: `import "@std/io"` makes `io` available, while `helpers :: import "../helpers"` assigns an explicit alias. `@` paths start at the project root.
 
 ## lint
 
 ```sh
-honey lint                  # lint config.source from build.hon
+honey lint                  # lint the default executable's source
 honey lint source           # lint an explicit package or file
 honey lint source --nonfatal # report violations without failing for lint alone
 ```
@@ -147,7 +173,7 @@ existing projects without lint settings retain their vendored `std/build`. expli
 
 ## native libraries and C bindings
 
-configure native dependencies in `build.hon` using `libraries`, `lib_paths`, `includes`, `defines`, `links`, `frameworks` and `rpaths`. paths are project-relative unless absolute. `linkage = .static` or `.shared` selects dependency libraries, not the executable's output kind. see [BuildConfig](std/build/build.hon) for the complete configuration interface.
+configure native dependencies in `build.Executable` using `libraries`, `lib_paths`, `includes`, `defines`, `links`, `frameworks` and `rpaths`. paths are project-relative unless absolute. `linkage = .static` or `.shared` selects dependency libraries, not the executable's output kind. see [Executable](std/build/build.hon) for the complete configuration interface.
 
 for example, with Homebrew raylib installed:
 
@@ -156,7 +182,7 @@ honey translate-c raylib --project hello-raylib \
     --header /opt/homebrew/opt/raylib/include/raylib.h --all
 ```
 
-import the result with `import "@ffi/raylib"`. add `libraries = &["raylib"]` and `lib_paths = &["/opt/homebrew/opt/raylib/lib"]` to the project's `BuildConfig` to link it. the deployment minimum must also satisfy the installed raylib library.
+import the result with `import "@ffi/raylib"`. add `libraries = &["raylib"]` and `lib_paths = &["/opt/homebrew/opt/raylib/lib"]` to the artifact's `build.Executable` producer to link it. the deployment minimum must also satisfy the installed raylib library.
 
 `translate-c` uses Clang and the project's configured target. repeat `--header` for additional headers, or replace `--all` with repeated `--symbol <name>` options for a strict selection. `-I`, `-D`, `--sysroot` and `--target` control preprocessing and targeting.
 
@@ -194,15 +220,16 @@ npm run verify:reference
 
 `npm run verify:reference -- --compiler` also compiles and runs the focused compiler AST assertions.
 
-run the same compatibility gate as CI with a retained bootstrap distribution:
+the repository's native build configuration declares the compiler, parser oracle, grammar generator and compatibility checks. from the checkout root, run:
 
 ```sh
-npm run verify:ci -- --bootstrap /path/to/retained-honey/bin/honey
+./build/honey check
+./build/honey check compatibility
 ```
 
-the gate checks regenerated parser files and headers without rewriting them, checks that the Zed highlight query matches, and runs exact literal-capture checks plus corpus and highlight assertions with a rebuilt parser. it builds the current compiler in a temporary distribution and runs the shared valid/invalid examples and focused compiler AST assertions. failures stop the command with a nonzero exit status.
+Honey builds the compiler and grammar artifacts, then supplies their paths to the compatibility verifier. the verifier checks generated parser files and headers without rewriting them, checks the Zed query, and runs exact literal captures, corpus tests and shared compiler AST assertions. ordinary `honey build` builds only the compiler and does not require Tree-sitter or Node.
 
-`npm run test:checks -- --bootstrap /path/to/retained-honey/bin/honey` checks that the gate rejects stale parser output, a divergent editor query, an incorrect numeric capture and missing `yield` syntax in a disposable copy. it also rejects unrecognized oracle input rather than silently skipping examples. the corrected copy must pass. CI runs this command, including its deliberate-fault controls.
+`npm run verify:ci -- --bootstrap /path/to/retained-honey/bin/honey` remains a standalone bootstrap gate. it copies config-free stage-1 inputs, builds stage 2 against the actual artifact configuration and retains evidence. `npm run test:checks -- --compiler /path/to/current/build/honey` checks rejection of stale parser output, divergent editor queries, wrong numeric captures, missing `yield` syntax and unrecognized oracle input in a disposable copy. the repaired copy must pass. use `--bootstrap /path/to/retained-honey/bin/honey` instead when the fault controls should also build a fresh compiler.
 
 the [Gitea workflow](.gitea/workflows/compatibility.yml) runs on pushes and pull requests. provision an isolated Apple Silicon macOS runner with the label `honey-darwin-arm64:host`, Clang/macOS SDK, Node/npm, Python 3 and the pinned Tree-sitter CLI. set the repository Actions variable `HONEY_BOOTSTRAP` to its retained compiler executable with matching `std/` and `ffi/`. never use a personal workstation or credential-bearing host for untrusted pull requests. use a disposable macOS environment with a read-only bootstrap distribution. enabling Actions, registering the runner and making `compatibility` a required status check are administrator steps.
 
@@ -241,7 +268,7 @@ current boundaries:
 
 - native code and C aggregate calling conventions target Darwin arm64 only; unsupported C layouts are diagnosed rather than guessed.
 - compile-time execution is bounded and cannot call foreign functions. project configuration uses the same restricted evaluator, not shell hooks.
-- projects describe a single executable. multiple artifacts, generation/asset tasks and package resolution are deferred; ordinary installation includes only the executable, not assets or native runtime libraries.
+- builds support executable and custom-command artifacts with inferred dependencies and explicit checks. execution is sequential and uncached. package resolution and a public step graph remain out of scope; installation includes only the default executable, not generated assets or native runtime libraries.
 - recoverable source errors can still produce output or execute unaffected code. source diagnostics or runtime traps override the program's exit status with `1`; usage or infrastructure failures return `2`. otherwise `run` forwards the program status, while successful compiler/test commands return `0`.
 
 see [TODO.md](TODO.md) for planned work.

@@ -12,7 +12,7 @@ Run tests from a file, a package directory, or the configured source path discov
 ## How to get to it (user POV)
 
 - Run `honey test <file-or-directory>`.
-- Run `honey test` within a project or subdirectory to use `config.source`.
+- Run `honey test` within a project or subdirectory to use the default executable artifact's source.
 
 ## Driving it with bash
 

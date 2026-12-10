@@ -1,0 +1,256 @@
+import "@std/process"
+import "@std/testing"
+import "@std/mem"
+import "@ffi/c"
+import "@std/strconv"
+import "@tests/support"
+
+cwd_and_environment_overrides_preserve_parent_state test {
+    context := support.init("process cwd env") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    original_directory :: support.canonical(&context, ".") catch |_| { return .expectation_failed }
+    original_path :: support.environment(&context, "PATH") catch |_| { return .expectation_failed }
+    original_home :: support.environment(&context, "HOME") catch |_| { return .expectation_failed }
+    original_empty :: support.environment(&context, "HONEY_PROCESS_TEST_EMPTY") catch |_| { return .expectation_failed }
+    original_value :: support.environment(&context, "HONEY_PROCESS_TEST_VALUE") catch |_| { return .expectation_failed }
+    empty_was_missing :: c.getenv("HONEY_PROCESS_TEST_EMPTY") == null
+    value_was_missing :: c.getenv("HONEY_PROCESS_TEST_VALUE") == null
+    overrides [4]process.Env :: [
+        process.Env{name = "PATH", value = "child PATH with spaces"},
+        process.Env{name = "HONEY_PROCESS_TEST_EMPTY", value = ""},
+        process.Env{name = "HONEY_PROCESS_TEST_VALUE", value = "replaced"},
+        process.Env{name = "HONEY_PROCESS_TEST_VALUE", value = "child café 🍯"},
+    ]
+    arguments [5][;0]u8 :: [
+        "/usr/bin/perl", "-e",
+        `use Cwd 'getcwd';
+        `exit 10 unless getcwd() eq $ARGV[0];
+        `exit 11 unless $ENV{PATH} eq 'child PATH with spaces';
+        `exit 12 unless exists $ENV{HONEY_PROCESS_TEST_EMPTY} && $ENV{HONEY_PROCESS_TEST_EMPTY} eq '';
+        `exit 13 unless $ENV{HONEY_PROCESS_TEST_VALUE} eq 'child café 🍯';
+        `exit 14 unless ($ENV{HOME} // '') eq $ARGV[1];
+        `exit 0;
+        ,
+        context.temporary, original_home,
+    ]
+    status :: process.run_with_options(mem.c_allocator, arguments[..], process.Options{
+        cwd = context.temporary, env = overrides[..], process_group = true,
+    }) catch |_| { return .expectation_failed }
+    try testing.expect_equal(i32(0), status)
+    current_directory :: support.canonical(&context, ".") catch |_| { return .expectation_failed }
+    current_path :: support.environment(&context, "PATH") catch |_| { return .expectation_failed }
+    current_empty :: support.environment(&context, "HONEY_PROCESS_TEST_EMPTY") catch |_| { return .expectation_failed }
+    current_value :: support.environment(&context, "HONEY_PROCESS_TEST_VALUE") catch |_| { return .expectation_failed }
+    try testing.expect(mem.eql(original_directory, current_directory))
+    try testing.expect(mem.eql(original_path, current_path))
+    try testing.expect(mem.eql(original_empty, current_empty))
+    try testing.expect(mem.eql(original_value, current_value))
+    try testing.expect(empty_was_missing == (c.getenv("HONEY_PROCESS_TEST_EMPTY") == null))
+    try testing.expect(value_was_missing == (c.getenv("HONEY_PROCESS_TEST_VALUE") == null))
+
+    missing :: support.path(&context, context.temporary, "missing") catch |_| { return .expectation_failed }
+    _ = process.run_with_options(mem.c_allocator, arguments[..], process.Options{cwd = missing}) catch |err| {
+        try testing.expect(err == .spawn_failed)
+        after_failure :: support.canonical(&context, ".") catch |_| { return .expectation_failed }
+        try testing.expect(mem.eql(original_directory, after_failure))
+        return
+    }
+    return .expectation_failed
+}
+
+path_override_resolves_relative_to_child_cwd_and_accepts_empty_components test {
+    context := support.init("process PATH lookup") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    tools :: support.path(&context, context.temporary, "tools with spaces") catch |_| { return .expectation_failed }
+    support.directory(&context, tools) catch |_| { return .expectation_failed }
+    tool :: support.path(&context, tools, "honey-test-relative-tool") catch |_| { return .expectation_failed }
+    support.symlink(&context, "/usr/bin/perl", tool) catch |_| { return .expectation_failed }
+    original_path :: support.environment(&context, "PATH") catch |_| { return .expectation_failed }
+    arguments [3][;0]u8 :: ["honey-test-relative-tool", "-e", "exit 31"]
+    relative :: process.run_with_options(mem.c_allocator, arguments[..], process.Options{
+        cwd = context.temporary,
+        env = &[process.Env{name = "PATH", value = "missing:tools with spaces"}],
+    }) catch |_| { return .expectation_failed }
+    try testing.expect_equal(i32(31), relative)
+    empty :: process.run_with_options(mem.c_allocator, arguments[..], process.Options{
+        cwd = tools, env = &[process.Env{name = "PATH", value = ""}],
+    }) catch |_| { return .expectation_failed }
+    try testing.expect_equal(i32(31), empty)
+    explicit [3][;0]u8 :: [tool, "-e", "exit 32"]
+    explicit_status :: process.run_with_options(mem.c_allocator, explicit[..], process.Options{
+        cwd = context.temporary, env = &[process.Env{name = "PATH", value = "/nonexistent"}],
+    }) catch |_| { return .expectation_failed }
+    try testing.expect_equal(i32(32), explicit_status)
+    current_path :: support.environment(&context, "PATH") catch |_| { return .expectation_failed }
+    try testing.expect(mem.eql(original_path, current_path))
+}
+
+rejects_invalid_cwd_and_environment_before_spawning test {
+    options [5]process.Options :: [
+        process.Options{cwd = ".\0ignored"},
+        process.Options{env = &[process.Env{name = "", value = "value"}]},
+        process.Options{env = &[process.Env{name = "A=B", value = "value"}]},
+        process.Options{env = &[process.Env{name = "A\0B", value = "value"}]},
+        process.Options{env = &[process.Env{name = "A", value = "value\0ignored"}]},
+    ]
+    arguments [1][;0]u8 :: ["/usr/bin/true"]
+    for options |option| {
+        _ = process.run_with_options(mem.c_allocator, arguments[..], option) catch |err| {
+            try testing.expect(err == .invalid_arguments)
+            continue
+        }
+        return .expectation_failed
+    }
+    embedded_nul [1][;0]u8 :: ["/usr/bin/true\0ignored"]
+    _ = process.run(mem.c_allocator, embedded_nul[..]) catch |err| {
+        try testing.expect(err == .invalid_arguments)
+        return
+    }
+    return .expectation_failed
+}
+
+returns_nonzero_and_signal_status_and_restores_signal_mask test {
+    before [1]mut c.sigset_t := [0]
+    try testing.expect(c.pthread_sigmask(c.SIG_BLOCK, null, before[..].ptr) == 0)
+    nonzero [3][;0]u8 :: ["/usr/bin/perl", "-e", "exit 37"]
+    status :: process.run_with_options(mem.c_allocator, nonzero[..], process.Options{process_group = true}) catch |_| { return .expectation_failed }
+    try testing.expect_equal(i32(37), status)
+    signaled [3][;0]u8 :: ["/usr/bin/perl", "-e", "kill 15, $$; exit 99"]
+    signal_status :: process.run_with_options(mem.c_allocator, signaled[..], process.Options{process_group = true}) catch |_| { return .expectation_failed }
+    try testing.expect_equal(i32(143), signal_status)
+    after [1]mut c.sigset_t := [0]
+    try testing.expect(c.pthread_sigmask(c.SIG_BLOCK, null, after[..].ptr) == 0)
+    try testing.expect_equal(before[0], after[0])
+}
+
+timeout_kills_descendants_and_reaps_the_child test {
+    context := support.init("process timeout") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    check_group_cleanup(&context, "") catch |_| { return .expectation_failed }
+}
+
+cancellation_kills_descendants_and_restores_signal_mask test {
+    for ["INT", "TERM"] |signal| {
+        context := support.init("process cancellation") catch |_| { return .expectation_failed }
+        defer support.deinit(&context)
+        check_group_cleanup(&context, signal) catch |_| { return .expectation_failed }
+    }
+}
+
+successful_commands_do_not_leave_descendants_running test {
+    context := support.init("process normal completion") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    check_group_cleanup(&context, "EXIT") catch |_| { return .expectation_failed }
+}
+
+@hide:file
+check_group_cleanup proc(context @mut support.Context, signal [;0]u8) void ! support.Error {
+    lock_path :: try support.path(context, context.temporary, "descendant lock")
+    group_path :: try support.path(context, context.temporary, "process group")
+    arguments [6][;0]u8 :: [
+        "/usr/bin/perl", "-e",
+        `open(my $group, '>', $ARGV[1]) or die $!;
+        `print $group $$; close($group) or die $!;
+        `pipe(my $reader, my $writer) or die $!;
+        `my $child = fork(); defined($child) or die $!;
+        `if (!$child) {
+        `    close($reader);
+        `    open(my $lock, '>', $ARGV[0]) or die $!;
+        `    flock($lock, 2) or die $!;
+        `    syswrite($lock, 'ready') == 5 or die $!;
+        `    syswrite($writer, 'r') == 1 or die $!;
+        `    close($writer);
+        `    sleep 60;
+        `    exit 19;
+        `}
+        `close($writer);
+        `read($reader, my $ready, 1) == 1 or die $!;
+        `exit 0 if $ARGV[2] eq 'EXIT';
+        `kill($ARGV[2], getppid()) == 1 or die $! if length($ARGV[2]);
+        `sleep 60;
+        `waitpid($child, 0);
+        `exit 20;
+        ,
+        lock_path, group_path, signal,
+    ]
+    # isolate cancellation so a broken implementation cannot signal the test runner.
+    supervisor :: c.fork()
+    if (supervisor < 0) return .system_failed
+    if (supervisor == 0) {
+        # the isolated supervisor must receive cancellation even under a background runner.
+        _ = c.signal(c.SIGINT, null)
+        _ = c.signal(c.SIGTERM, null)
+        unblocked [1]c.sigset_t :: [16386]
+        if (c.pthread_sigmask(c.SIG_UNBLOCK, unblocked[..].ptr, null) != 0) {
+            c._exit(21)
+            return .system_failed
+        }
+        before [1]mut c.sigset_t := [0]
+        if (c.pthread_sigmask(c.SIG_BLOCK, null, before[..].ptr) != 0) {
+            c._exit(21)
+            return .system_failed
+        }
+        result :: process.run_with_options(mem.c_allocator, arguments[..], process.Options{
+            process_group = true, timeout_seconds = if (signal.len == 0) 1 else 3,
+        }) catch |err| {
+            expected :: if (signal.len == 0) err == .timed_out else err == .interrupted
+            after [1]mut c.sigset_t := [0]
+            restored :: c.pthread_sigmask(c.SIG_BLOCK, null, after[..].ptr) == 0 and before[0] == after[0]
+            exit_status c_int :: if (expected and restored) 0 else 22
+            c._exit(exit_status)
+            return .system_failed
+        }
+        if (mem.eql(signal, "EXIT") and result == 0) {
+            after [1]mut c.sigset_t := [0]
+            restored :: c.pthread_sigmask(c.SIG_BLOCK, null, after[..].ptr) == 0 and before[0] == after[0]
+            exit_status c_int :: if (restored) 0 else 22
+            c._exit(exit_status)
+            return .system_failed
+        }
+        c._exit(23)
+        return .system_failed
+    }
+    active := true
+    passed := false
+    defer {
+        if (active) {
+            _ = c.kill(supervisor, c.SIGKILL)
+            status [1]mut c_int := [0]
+            while (c.waitpid(supervisor, status[..].ptr, 0) < 0 and c.__error()?^ == c.EINTR) {}
+        }
+        # clean up the fixture group only when the implementation under test fails.
+        if (!passed) cleanup_group(context, group_path)
+    }
+    status [1]mut c_int := [0]
+    completed := false
+    for 0..usize(5000) |_| {
+        waited :: c.waitpid(supervisor, status[..].ptr, c.WNOHANG)
+        if (waited == supervisor) {
+            active = false
+            completed = true
+            break
+        }
+        if (waited < 0 and c.__error()?^ != c.EINTR) return .system_failed
+        _ = c.usleep(1000)
+    }
+    try support.expect(context, completed and status[0] == 0, "process timeout/cancellation outcome differs")
+    try support.expect(context, mem.eql(try support.read(context, lock_path), "ready"), "descendant did not acquire its lock")
+    descriptor :: c.open(ptrcast!(lock_path.ptr), c.O_RDWR)
+    if (descriptor < 0) return .system_failed
+    defer _ = c.close(descriptor)
+    for 0..usize(1000) |_| {
+        if (c.flock(descriptor, 6) == 0) {
+            passed = true
+            return
+        }
+        _ = c.usleep(1000)
+    }
+    try support.expect(context, false, "descendant still holds its lock after timeout/cancellation")
+}
+
+@hide:file
+cleanup_group proc(context @mut support.Context, group_path [;0]u8) void {
+    bytes :: support.read(context, group_path) catch |_| { return }
+    group :: strconv.parse_int(c_int, bytes) catch |_| { return }
+    if (group > 0) _ = c.kill(-group, c.SIGKILL)
+}

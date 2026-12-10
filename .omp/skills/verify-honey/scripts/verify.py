@@ -47,7 +47,7 @@ def main():
     def save(path, name):
         shutil.copy2(path, evidence / name)
 
-    scratch = Path(tempfile.mkdtemp(prefix="honey-verify-"))
+    scratch = Path(tempfile.mkdtemp(prefix="honey-verify-", dir="/tmp"))
 
     try:
         print(f"Evidence: {evidence}", flush=True)
@@ -58,14 +58,26 @@ def main():
         }, indent=2) + "\n")
         if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
             raise RuntimeError("Honey native verification requires Apple Silicon macOS")
-        bootstrap = shutil.which("honey") or str(root / "build/honey")
+        bootstrap = Path(shutil.which("honey") or root / "build/honey").resolve()
+        if not bootstrap.is_file() or not os.access(bootstrap, os.X_OK):
+            raise RuntimeError(f"not an executable bootstrap compiler: {bootstrap}")
+        for relative in ("std/build/build.hon", "std/mem/mem.hon", "ffi/c/stdio.hon"):
+            if not (bootstrap.parent.parent / relative).is_file():
+                raise RuntimeError(f"bootstrap distribution is missing {relative}")
+        # A source symlink would rediscover the checkout's new build.hon in the old pin.
+        snapshot = scratch / "bootstrap-input"
+        for package in ("source", "std", "ffi"):
+            shutil.copytree(root / package, snapshot / package)
+        (snapshot / "build.hon").write_text("")
         dist = scratch / "dist"
         compiler = dist / "build/honey"
+        stage1 = dist / "build/honey-stage1"
         compiler.parent.mkdir(parents=True)
-        # Match the compiler's distribution discovery; these inputs are read-only.
         for package in ("std", "ffi"):
-            (dist / package).symlink_to(root / package, target_is_directory=True)
-        run("launch-build", 0, bootstrap, "build", root / "source", "-o", compiler, "--release")
+            (dist / package).symlink_to(snapshot / package, target_is_directory=True)
+        run("launch-stage1", 0, bootstrap, "build", snapshot / "source", "-o", stage1, cwd=snapshot)
+        run("launch-build", 0, stage1, "build", root / "source", "-o", compiler, "--release")
+        stage1.unlink()
         digest = hashlib.sha256(compiler.read_bytes()).hexdigest()
         (evidence / "compiler.sha256").write_text(digest + "\n")
 

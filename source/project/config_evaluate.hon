@@ -1,0 +1,49 @@
+import "@std/arraylist"
+import "@std/io"
+import "@source/compilation"
+import "@source/ast"
+import "@source/diagnostics"
+import "@source/ir"
+import "@source/interpreter"
+
+@hide
+ArtifactShape :: struct { count usize, producer_variants usize }
+
+@hide
+config_artifact_shape proc(session @mut compilation.Compilation, runtime io.Io, store @mut diagnostics.Store, build_package, project_package compilation.PackageId) ArtifactShape ! Error {
+    source :: "__honey_build :: import \"build\"\n__honey_project :: import \"project\"\nentry proc() []__honey_build.Artifact { return __honey_project.artifacts }\n"
+    bytes := arraylist.init(u8, session.allocator)
+    defer arraylist.deinit(&bytes)
+    for source |byte| try arraylist.append(&bytes, byte)
+    package :: try compilation.add_package(session)
+    file :: try compilation.add_source(session, package, "<honey-artifact-count>", &bytes, store)
+    packages [2]compilation.PackageId :: [build_package, project_package]
+    for packages |target, index| {
+        declaration :: compilation.declaration(session, file, index)
+        try arraylist.append(&session.imports, compilation.Import{ node = declaration.node, target = target })
+    }
+    tree :: ast.view(&session.builder, compilation.source(session, file).root)
+    entry :: compilation.declaration(session, file, ast.package_decl_count(&tree) - 1)
+    module := try compilation.compile_evaluation(session, entry, store)
+    defer ir.deinit(&module)
+    if (diagnostics.count(store) == 0) {
+        outcome := try interpreter.run_evaluation(session.allocator, &module, store)
+        defer interpreter.deinit(&outcome)
+        if (outcome.trap == null and diagnostics.count(store) == 0) {
+            if (outcome.value.type != .record or outcome.value.uninitialized) return .invalid_config
+            slice :: module.arrays.items[usize(outcome.value.array_type)]
+            if (slice.fields.len != 2 or slice.element != .record) return .invalid_config
+            artifact :: module.arrays.items[usize(slice.element_array)]
+            if (artifact.fields.len != 3 or artifact.fields[2].type != .record) return .invalid_config
+            producer :: module.arrays.items[usize(artifact.fields[2].array_type)]
+            if (!producer.is_union or (producer.fields.len != 1 and producer.fields.len != 2)) return .invalid_config
+            count :: ir.aggregate_item(&module, outcome.value, 1)
+            if (count.uninitialized or count.type != .usize or count.data.unsigned > 65536) return .invalid_config
+            return ArtifactShape{ count = usize(count.data.unsigned), producer_variants = producer.fields.len }
+        }
+    }
+    for store.list.items |diagnostic| {
+        try diagnostics.render(io.stderr(runtime), compilation.source_files(session), diagnostic, "build config")
+    }
+    return .invalid_config
+}

@@ -45,13 +45,13 @@ generated record signatures use C aliases; shared records have stable, readable 
 
 goal: ordinary Honey configuration with a small interface; describe artifacts rather than manually wiring a public step graph.
 
-- [x] retain `build.BuildConfig` for a single executable's source and native inputs; keep compilation/linking internal. existing generated C/object/archive files may be supplied through `links`; generation and tracked output references stay with the deferred tasks below.
-- [x] provide conventional `honey build`, `honey test` and `honey install` project commands without explicit step registration or repeated artifact declarations. pathless test selects `config.source`, including from a nested working directory.
+- [x] describe executable source and native inputs with `build.Artifact` and an `.executable{build.Executable{...}}` producer; keep compilation/linking internal. migrate the old `config :: build.BuildConfig` declaration without compatibility aliases.
+- [x] provide conventional `honey build`, `honey test` and `honey install` project commands without explicit step registration or repeated artifact declarations. pathless test selects the default executable's source, including from a nested working directory.
 - [x] evaluate ordinary Honey helpers and explicit deployment choices as configuration values, with foreign execution blocked. configuration evaluation does not execute installation recipes or commands; native platform support remains Darwin arm64.
 - [x] implement installation and rollback natively in Honey, preserving older bundles and atomically activating only successful candidates. optional `installation :: build.InstallConfig` declares a version and Honey's self-hosted bootstrap/validation recipe; ordinary projects build only their executable. allocate readable `<version>-install.<N>` directories under the install lock without mutating release versions. retained compilers perform config-free rollback even when the active compiler is broken; no shell installers or hooks remain.
-- [ ] add multiple-artifact configuration when a real project needs it; keep single-artifact projects simple.
-- [ ] add custom generation/asset tasks when needed, with explicit inputs and outputs. infer dependencies from artifact/output references, not declaration order or shell-command inspection; do not cache undeclared effects as if they were tracked.
+- [x] support multiple artifacts in one `artifacts` array, with `default = true` for plain builds and `--artifact NAME` for named builds.
+- [x] support custom command producers with explicit inputs and outputs, inferred artifact/output dependencies and `honey check [NAME]`. isolate child cwd/environment, enforce deadlines and clean up process groups. keep outputs private until success and do not cache undeclared effects.
 
-initial scope implemented: existing declarative configuration, conventional commands and safe installation. multiple artifacts, custom generation, plugins, package resolution and a public step graph remain deferred. preserve project-vendored library control and the required bootstrap rollout policy.
+implemented: unified artifacts, conventional commands, custom generation, explicit checks and safe installation. plugins, package resolution and a public step graph remain out of scope. preserve project-vendored library control and the required bootstrap rollout policy.
 
 See [README.md](README.md) for implemented features, current compiler boundaries and verification commands.

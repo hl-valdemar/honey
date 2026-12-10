@@ -1,0 +1,209 @@
+import "@std/mem"
+import "@std/io"
+import "@std/arraylist"
+
+@hide
+Plan :: struct {
+    dependencies []mut []mut usize
+    check_dependencies []mut []mut usize
+    order []mut usize
+}
+
+@hide:file
+Visit :: enum { unseen, active, complete }
+@hide:file
+Frame :: struct { artifact usize, next usize = 0 }
+
+@hide
+plan_failure proc(runtime io.Io, subject, detail []u8) Failure {
+    io.print("honey build: {s}: {s}\n", io.stderr(runtime), {subject, detail}) catch |_| {}
+    return .invalid_config
+}
+
+@hide
+artifact_index proc(config @Config, name []u8) ?usize {
+    for config.artifacts |item, index| {
+        if (mem.eql(item.name, name)) return index
+    }
+    return null
+}
+
+@hide:file
+safe_output proc(value []u8) bool {
+    if (value.len == 0 or value[0] == '/' or value[value.len - 1] == '/') return false
+    parts := mem.split_scalar(u8, value, '/')
+    while (mem.next(u8, &parts)) |part| {
+        if (part.len == 0 or mem.eql(part, ".") or mem.eql(part, "..")) return false
+    }
+    return true
+}
+
+@hide:file
+output_overlap proc(left, right []u8) bool {
+    if (mem.eql(left, right)) return true
+    return ((left.len < right.len and mem.eql(left, right[..left.len]) and right[left.len] == '/')
+        or (right.len < left.len and mem.eql(right, left[..right.len]) and left[right.len] == '/'))
+}
+
+@hide:file
+reference_dependency proc(config @Config, runtime io.Io, reference BuildRef, executable bool) ?usize ! Error {
+    match reference {
+        .file |value|: {
+            if (value.len == 0 or value[0] == '/') return plan_failure(runtime, value, "file references must be nonempty project-relative paths")
+            return null
+        }
+        .tree |value|: {
+            if (executable) return plan_failure(runtime, value, "a directory is not an executable tool")
+            if (value.len == 0 or value[0] == '/') return plan_failure(runtime, value, "tree references must be nonempty project-relative paths")
+            return null
+        }
+        .artifact |name|: {
+            index :: artifact_index(config, name) orelse return plan_failure(runtime, name, "unknown artifact reference")
+            if (executable) {
+                match config.artifacts[index].producer {
+                    .executable: {}
+                    .command: return plan_failure(runtime, name, "command-produced artifact is a directory, not an executable tool; select an output")
+                }
+            }
+            return index
+        }
+        .output |value|: {
+            index :: artifact_index(config, value.artifact) orelse return plan_failure(runtime, value.artifact, "unknown artifact in output reference")
+            match config.artifacts[index].producer {
+                .executable: return plan_failure(runtime, value.artifact, "executable artifacts do not have named generated outputs")
+                .command |generator|: {
+                    for generator.outputs |declared| {
+                        if (mem.eql(declared, value.path)) return index
+                    }
+                    return plan_failure(runtime, value.path, "output is not declared by the referenced artifact")
+                }
+            }
+        }
+    }
+}
+
+@hide:file
+add_reference proc(config @Config, runtime io.Io, dependencies @mut arraylist.ArrayList(usize), reference BuildRef, executable bool) void ! Error {
+    if (try reference_dependency(config, runtime, reference, executable)) |index| {
+        for dependencies.items |previous| { if (previous == index) return }
+        try arraylist.append(dependencies, index)
+    }
+}
+
+@hide:file
+command_dependencies proc(config @Config, runtime io.Io, dependencies @mut arraylist.ArrayList(usize), spec BuildCommand, generator bool) void ! Error {
+    match spec.tool {
+        .external |name|: {
+            if (name.len == 0) return plan_failure(runtime, "command", "external tool name is empty")
+        }
+        .executable |reference|: try add_reference(config, runtime, dependencies, reference, true)
+    }
+    if (spec.timeout_seconds == 0) return plan_failure(runtime, "command", "timeout_seconds must be positive")
+    for spec.args |argument| {
+        match argument {
+            .text: {}
+            .path |reference|: try add_reference(config, runtime, dependencies, reference, false)
+            .destination: {
+                if (!generator) return plan_failure(runtime, "check", "destination() is valid only for a command producer")
+            }
+        }
+    }
+    for spec.env |entry, index| {
+        if (entry.name.len == 0) return plan_failure(runtime, "environment", "variable name is empty")
+        for entry.name |byte| {
+            if (byte == '=') return plan_failure(runtime, entry.name, "environment variable names cannot contain '='")
+        }
+        for spec.env[..index] |previous| {
+            if (mem.eql(previous.name, entry.name)) return plan_failure(runtime, entry.name, "duplicate environment override")
+        }
+    }
+}
+
+@hide:file
+save_dependencies proc(config @mut Config, values []usize) []mut usize ! Error {
+    result :: try config_allocate(usize, config, values.len)
+    memcopy!(result, values)
+    return result
+}
+
+@hide
+make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
+    if (config.plan) |cached| return cached
+    dependencies :: try config_allocate([]mut usize, config, config.artifacts.len)
+    check_dependencies :: try config_allocate([]mut usize, config, config.checks.len)
+    defaults := usize(0)
+    for config.artifacts |artifact, index| {
+        if (!valid_name(artifact.name)) return plan_failure(runtime, artifact.name, "invalid artifact name")
+        if (artifact.default) defaults += 1
+        for config.artifacts[..index] |previous| {
+            if (mem.eql(previous.name, artifact.name)) return plan_failure(runtime, artifact.name, "duplicate artifact name")
+        }
+    }
+    if (defaults > 1) return plan_failure(runtime, "artifacts", "multiple default artifacts")
+    for config.artifacts |artifact, index| {
+        values := arraylist.init(usize, config.allocator)
+        defer arraylist.deinit(&values)
+        match artifact.producer {
+            .executable: {}
+            .command |generator|: {
+                if (generator.inputs.len == 0 or generator.outputs.len == 0)
+                    return plan_failure(runtime, artifact.name, "command producer inputs and outputs must be nonempty")
+                for generator.outputs |declared, output_index| {
+                    if (!safe_output(declared)) return plan_failure(runtime, declared, "invalid output path")
+                    for generator.outputs[..output_index] |previous| {
+                        if (output_overlap(previous, declared)) return plan_failure(runtime, declared, "duplicate or overlapping output path")
+                    }
+                }
+                try command_dependencies(config, runtime, &values, generator.command, true)
+                for generator.inputs |reference| try add_reference(config, runtime, &values, reference, false)
+            }
+        }
+        for values.items |dependency| {
+            if (dependency == index) return plan_failure(runtime, artifact.name, "artifact references itself")
+        }
+        dependencies[index] = try save_dependencies(config, values.items)
+    }
+    for config.checks |check, index| {
+        if (!valid_name(check.name)) return plan_failure(runtime, check.name, "invalid check name")
+        for config.checks[..index] |previous| {
+            if (mem.eql(previous.name, check.name)) return plan_failure(runtime, check.name, "duplicate check name")
+        }
+        values := arraylist.init(usize, config.allocator)
+        defer arraylist.deinit(&values)
+        try command_dependencies(config, runtime, &values, check.command, false)
+        for check.inputs |reference| try add_reference(config, runtime, &values, reference, false)
+        check_dependencies[index] = try save_dependencies(config, values.items)
+    }
+    visits :: try config_allocate(Visit, config, config.artifacts.len)
+    mem.set(Visit, visits, .unseen)
+    order :: try config_allocate(usize, config, config.artifacts.len)
+    count := usize(0)
+    stack := arraylist.init(Frame, config.allocator)
+    defer arraylist.deinit(&stack)
+    for config.artifacts |_, index| {
+        if (visits[index] == .complete) continue
+        try arraylist.append(&stack, Frame{ artifact = index })
+        visits[index] = .active
+        while (stack.items.len != 0) {
+            top :: stack.items.len - 1
+            current :: stack.items[top].artifact
+            next :: stack.items[top].next
+            if (next == dependencies[current].len) {
+                visits[current] = .complete
+                order[count] = current
+                count += 1
+                stack.items = stack.items[..top]
+                continue
+            }
+            stack.items[top].next += 1
+            child :: dependencies[current][next]
+            if (visits[child] == .active) return plan_failure(runtime, config.artifacts[child].name, "dependency cycle")
+            if (visits[child] == .complete) continue
+            visits[child] = .active
+            try arraylist.append(&stack, Frame{ artifact = child })
+        }
+    }
+    result :: Plan{ dependencies = dependencies, check_dependencies = check_dependencies, order = order }
+    config.plan = result
+    return result
+}

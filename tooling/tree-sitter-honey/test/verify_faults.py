@@ -18,9 +18,15 @@ HONEY = ROOT.parents[1]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap", required=True, type=Path)
+    compiler_input = parser.add_mutually_exclusive_group(required=True)
+    compiler_input.add_argument("--bootstrap", type=Path)
+    compiler_input.add_argument("--compiler", type=Path)
     args = parser.parse_args()
-    bootstrap = args.bootstrap.resolve()
+    compiler = (args.bootstrap or args.compiler).resolve()
+    compiler_option = "--bootstrap" if args.bootstrap else "--compiler"
+    evidence_root = HONEY / "build/verification/tree-sitter-honey"
+    evidence_root.mkdir(parents=True, exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix="faults-", dir=evidence_root))
     with tempfile.TemporaryDirectory(prefix="honey-compatibility-faults-") as temp:
         checkout = Path(temp)
         os.environ["TREE_SITTER_LIBDIR"] = str(checkout / "control-cache")
@@ -28,7 +34,7 @@ def main():
         shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("build", "node_modules", "__pycache__", ".honey-*"))
         for name in ("source", "std", "ffi", "programs", "tests"):
             (checkout / name).symlink_to(HONEY / name, target_is_directory=True)
-        command = [sys.executable, str(work / "test/verify_ci.py"), "--bootstrap", str(bootstrap)]
+        command = [sys.executable, str(work / "test/verify_ci.py"), compiler_option, str(compiler)]
 
         def expect_failure(name, command, *diagnostics):
             result = subprocess.run(command, cwd=work, text=True, stdout=subprocess.PIPE,
@@ -62,7 +68,7 @@ def main():
         original_grammar = grammar.read_text()
         grammar.write_text(original_grammar.replace('yield_statement: ($) => prec.right(seq("yield"',
                                                   'yield_statement: ($) => prec.right(seq("yeeld"'))
-        run("tree-sitter", "generate", cwd=work)
+        run(evidence, "missing-yield-generation", "tree-sitter", "generate", cwd=work)
         expect_failure("missing yield syntax", command, "yield_statement")
         grammar.write_text(original_grammar)
         shutil.copytree(ROOT / "src", work / "src", dirs_exist_ok=True)
@@ -71,7 +77,7 @@ def main():
         original_oracle = oracle.read_text()
         oracle.write_text(original_oracle.replace('"value :: -Point{x = 1}",',
                                                 '`value :: -Point{x = 1}\n        ,', 1))
-        run("tree-sitter", "parse", "--rebuild", "--quiet", work / "test/reference/highlights.hon", cwd=work)
+        run(evidence, "restored-parser", "tree-sitter", "parse", "--rebuild", "--quiet", work / "test/reference/highlights.hon", cwd=work)
         reference = [sys.executable, str(work / "test/verify_reference.py"), str(checkout)]
         expect_failure("unrecognized oracle entry", reference, "Unsupported compiler oracle syntax in sources")
         oracle.write_text(original_oracle)

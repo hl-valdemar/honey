@@ -1,0 +1,327 @@
+import "@ffi/c"
+import "@std/mem"
+import "@std/io"
+import "@std/fs"
+import "@std/process"
+import "@std/arraylist"
+import "@source/native"
+import "@source/loader"
+
+@hide:file
+ExecutionError :: alias Error | InstallError | native.Error
+@hide:file
+Invocation :: struct {
+    config @mut Config
+    runtime io.Io
+    paths []mut [;0]u8
+    # ponytail: retain run directories; add reader-aware collection if build/ grows too large.
+    directory [;0]u8 = ""
+}
+
+@hide:file
+referenced_path proc(run @mut Invocation, reference BuildRef) [;0]u8 ! ExecutionError {
+    match reference {
+        .file |value|: return try config_path(run.config, value)
+        .tree |value|: return try config_path(run.config, value)
+        .artifact |name|: {
+            index :: artifact_index(run.config, name) orelse return .invalid_config
+            return run.paths[index]
+        }
+        .output |value|: {
+            index :: artifact_index(run.config, value.artifact) orelse return .invalid_config
+            joined :: try join(run.config.allocator, run.paths[index], value.path)
+            defer free_text(run.config.allocator, joined)
+            return try config_text(run.config, joined)
+        }
+    }
+}
+
+@hide:file
+preflight_reference proc(config @mut Config, runtime io.Io, reference BuildRef) void ! ExecutionError {
+    match reference {
+        .file |value|: {
+            if (try fs.kind(config.allocator, try config_path(config, value)) != .file)
+                return plan_failure(runtime, value, "input file is missing or not a regular file")
+        }
+        .tree |value|: {
+            if (try fs.kind(config.allocator, try config_path(config, value)) != .directory)
+                return plan_failure(runtime, value, "input tree is missing or not a directory")
+        }
+        .artifact: {}
+        .output: {}
+    }
+}
+
+@hide:file
+preflight_command proc(config @mut Config, runtime io.Io, spec BuildCommand) void ! ExecutionError {
+    if (try fs.kind(config.allocator, spec.cwd) != .directory)
+        return plan_failure(runtime, spec.cwd, "command working directory is missing")
+    match spec.tool {
+        .external: {}
+        .executable |reference|: try preflight_reference(config, runtime, reference)
+    }
+    for spec.args |argument| {
+        match argument {
+            .path |reference|: try preflight_reference(config, runtime, reference)
+            else: {}
+        }
+    }
+}
+
+@hide:file
+selected_artifacts proc(config @mut Config, plan @Plan, roots []usize) []mut bool ! Error {
+    selected :: try config_allocate(bool, config, config.artifacts.len)
+    mem.set(bool, selected, false)
+    for roots |index| selected[index] = true
+    position := plan.order.len
+    while (position != 0) {
+        position -= 1
+        index :: plan.order[position]
+        if (!selected[index]) continue
+        for plan.dependencies[index] |dependency| selected[dependency] = true
+    }
+    return selected
+}
+
+@hide:file
+failure_command proc(runtime io.Io, name []u8, spec BuildCommand, arguments [][;0]u8, detail []u8, status i32) void {
+    io.print("honey: {s}: {s} ({})\n  cwd: {s}\n  argv:", io.stderr(runtime), {name, detail, status, spec.cwd[..]}) catch |_| {}
+    for arguments |argument| {
+        io.print(" [{s}]", io.stderr(runtime), {argument[..]}) catch |_| {}
+    }
+    io.write_all(io.stderr(runtime), "\n") catch |_| {}
+}
+
+@hide:file
+execute_command proc(run @mut Invocation, name []u8, spec BuildCommand, destination [;0]u8) i32 ! ExecutionError {
+    arguments := arraylist.init([;0]u8, run.config.allocator)
+    defer arraylist.deinit(&arguments)
+    tool :: match spec.tool {
+        .external |value|: value
+        .executable |reference|: try referenced_path(run, reference)
+    }
+    try arraylist.append(&arguments, tool)
+    for spec.args |argument| {
+        value :: match argument {
+            .text |literal|: literal
+            .path |reference|: try referenced_path(run, reference)
+            .destination: destination
+        }
+        try arraylist.append(&arguments, value)
+    }
+    environment :: try config_allocate(process.Env, run.config, spec.env.len)
+    for spec.env |entry, index| environment[index] = process.Env{ name = entry.name, value = entry.value }
+    status :: process.run_with_options(run.config.allocator, arguments.items, process.Options{
+        cwd = spec.cwd, env = environment, timeout_seconds = spec.timeout_seconds, process_group = true,
+    }) catch |err| {
+        if (err == .timed_out) {
+            failure_command(run.runtime, name, spec, arguments.items, "command timed out", 124)
+            return 1
+        }
+        if (err == .interrupted) {
+            failure_command(run.runtime, name, spec, arguments.items, "command interrupted", 130)
+            return 1
+        }
+        failure_command(run.runtime, name, spec, arguments.items, "cannot execute command", 2)
+        return 2
+    }
+    if (status != 0) {
+        failure_command(run.runtime, name, spec, arguments.items, "command failed", status)
+        return 1
+    }
+    return 0
+}
+
+@hide:file
+publish_generated proc(run @mut Invocation, name []u8, generated [;0]u8) void ! ExecutionError {
+    build_root :: try config_path(run.config, "build")
+    canonical_build :: try fs.canonical(run.config.allocator, build_root)
+    defer mem.free(run.config.allocator, canonical_build)
+    stable_bytes :: try join(run.config.allocator, build_root, name)
+    defer free_text(run.config.allocator, stable_bytes)
+    stable :: try config_text(run.config, stable_bytes)
+    kind :: try install_kind(stable)
+    if (kind == .link) {
+        old :: try fs.canonical(run.config.allocator, stable)
+        defer mem.free(run.config.allocator, old)
+        prefix_bytes :: try join(run.config.allocator, canonical_build, ".honey-build.")
+        defer free_text(run.config.allocator, prefix_bytes)
+        if (old.len <= prefix_bytes.len or !mem.eql(old[..prefix_bytes.len], prefix_bytes))
+            return plan_failure(run.runtime, stable, "refusing to replace an unmanaged artifact link")
+        owner_directory :: parent_path(old)
+        if (!mem.eql(old[owner_directory.len + 1..], "out") or try install_kind(old) != .directory)
+            return plan_failure(run.runtime, stable, "refusing to replace an unmanaged artifact link")
+        owner :: try join(run.config.allocator, owner_directory, ".honey-owner")
+        defer free_text(run.config.allocator, owner)
+        if (try install_kind(owner) != .file) return plan_failure(run.runtime, stable, "refusing to replace an unmanaged artifact link")
+        ownership := try loader.read_source(run.config.allocator, run.runtime, owner)
+        defer arraylist.deinit(&ownership)
+        if (!mem.eql(ownership.items, name)) return plan_failure(run.runtime, stable, "refusing to replace another artifact's output")
+    } else if (kind != .missing) {
+        return plan_failure(run.runtime, stable, "refusing to replace an unmanaged artifact output")
+    }
+    staging :: try install_temp_directory(run.config.allocator, build_root, ".honey-link.XXXXXX")
+    defer free_text(run.config.allocator, staging)
+    defer install_remove_tree(run.config.allocator, staging) catch |_| {}
+    link :: try join(run.config.allocator, staging, "output")
+    defer free_text(run.config.allocator, link)
+    if (c.symlink(ptrcast!(generated.ptr), ptrcast!(link.ptr)) != 0) return .install_io
+    if (c.rename(ptrcast!(link.ptr), ptrcast!(stable.ptr)) != 0) return .install_io
+}
+
+@hide:file
+execute_generator proc(run @mut Invocation, index usize, generator GeneratorConfig) i32 ! ExecutionError {
+    name :: run.config.artifacts[index].name
+    if (run.directory.len == 0) {
+        build_root :: try config_path(run.config, "build")
+        try ensure_directory(run.config.allocator, build_root)
+        directory :: try install_temp_directory(run.config.allocator, build_root, ".honey-build.XXXXXX")
+        defer free_text(run.config.allocator, directory)
+        run.directory = try config_text(run.config, directory)
+    }
+    container :: try install_temp_directory(run.config.allocator, run.directory, ".artifact.XXXXXX")
+    defer free_text(run.config.allocator, container)
+    owner :: try join(run.config.allocator, container, ".honey-owner")
+    defer free_text(run.config.allocator, owner)
+    try write_missing(owner, name)
+    candidate_bytes :: try join(run.config.allocator, container, "out")
+    defer free_text(run.config.allocator, candidate_bytes)
+    candidate :: try config_text(run.config, candidate_bytes)
+    if (c.mkdir(ptrcast!(candidate.ptr), 448) != 0) return .install_io
+    identity c.Stat := undefined
+    if (c.stat(ptrcast!(candidate.ptr), &identity) != 0) return .install_io
+    canonical_root :: try fs.canonical(run.config.allocator, candidate)
+    defer mem.free(run.config.allocator, canonical_root)
+    status :: try execute_command(run, name, generator.command, candidate)
+    if (status != 0) return status
+    current c.Stat := undefined
+    if (try install_kind(candidate) != .directory
+        or c.stat(ptrcast!(candidate.ptr), &current) != 0
+        or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino) {
+        io.print("honey build: {s}: generator replaced its private output directory\n", io.stderr(run.runtime), {name[..]}) catch |_| {}
+        return 1
+    }
+    for generator.outputs |declared| {
+        output_bytes :: try join(run.config.allocator, candidate, declared)
+        defer free_text(run.config.allocator, output_bytes)
+        if (try fs.kind(run.config.allocator, output_bytes) != .file) {
+            io.print("honey build: {s}: missing declared output {s}\n", io.stderr(run.runtime), {name[..], declared[..]}) catch |_| {}
+            return 1
+        }
+        canonical :: try fs.canonical(run.config.allocator, output_bytes)
+        defer mem.free(run.config.allocator, canonical)
+        if (canonical.len <= canonical_root.len or !mem.eql(canonical[..canonical_root.len], canonical_root) or canonical[canonical_root.len] != '/') {
+            io.print("honey build: {s}: output {s} escapes the private output directory\n", io.stderr(run.runtime), {name[..], declared[..]}) catch |_| {}
+            return 1
+        }
+    }
+    try publish_generated(run, name, candidate)
+    run.paths[index] = candidate
+    return 0
+}
+
+@hide:file
+validate_output_names proc(config @mut Config, runtime io.Io) void ! ExecutionError {
+    if (config.artifacts.len < 2) return
+    build_root :: try config_path(config, "build")
+    try ensure_directory(config.allocator, build_root)
+    probe :: try install_temp_directory(config.allocator, build_root, ".honey-names.XXXXXX")
+    defer free_text(config.allocator, probe)
+    defer install_remove_tree(config.allocator, probe) catch |_| {}
+    for config.artifacts |artifact| {
+        candidate :: try join(config.allocator, probe, artifact.name)
+        defer free_text(config.allocator, candidate)
+        if (c.mkdir(ptrcast!(candidate.ptr), 448) != 0)
+            return plan_failure(runtime, artifact.name, "artifact names alias on the output filesystem or cannot be created")
+    }
+}
+
+@hide:file
+execute_selected proc(config @mut Config, runtime io.Io, plan Plan, selected []bool, checks []usize, mode [;0]u8) i32 ! ExecutionError {
+    for config.artifacts |artifact, index| {
+        if (!selected[index]) continue
+        match artifact.producer {
+            .executable: {}
+            .command |generator|: {
+                try preflight_command(config, runtime, generator.command)
+                for generator.inputs |reference| try preflight_reference(config, runtime, reference)
+            }
+        }
+    }
+    for checks |index| {
+        try preflight_command(config, runtime, config.checks[index].command)
+        for config.checks[index].inputs |reference| try preflight_reference(config, runtime, reference)
+    }
+    try validate_output_names(config, runtime)
+    paths :: try config_allocate([;0]u8, config, config.artifacts.len)
+    mem.set([;0]u8, paths, "")
+    run := Invocation{ config = config, runtime = runtime, paths = paths }
+    for plan.order |index| {
+        if (!selected[index]) continue
+        status :: match config.artifacts[index].producer {
+            .executable: {
+                try select_executable(config, runtime, index, true)
+                try prepare_output(config)
+                result :: native.build_file(config.allocator, runtime, config.source, config.output, mode, config.arguments.items, config.target, config.lint) catch |err| {
+                    io.print("honey build: {s}: {s}\n", io.stderr(runtime), {
+                        config.artifacts[index].name[..], native.infrastructure_message(err),
+                    }) catch |_| {}
+                    return 2
+                }
+                if (result != 0) io.print("honey build: {s}: executable build failed\n", io.stderr(runtime), {config.artifacts[index].name[..]}) catch |_| {}
+                run.paths[index] = config.output
+                yield result
+            }
+            .command |generator|: try execute_generator(&run, index, generator)
+        }
+        if (status != 0) return status
+    }
+    for checks |index| {
+        check :: config.checks[index]
+        status :: try execute_command(&run, check.name, check.command, "")
+        if (status != 0) return status
+    }
+    return 0
+}
+
+@hide:file
+build_inner proc(config @mut Config, runtime io.Io, name []u8, mode [;0]u8) i32 ! ExecutionError {
+    plan :: try make_plan(config, runtime)
+    index :: if (name.len != 0) artifact_index(config, name) orelse return plan_failure(runtime, name, "unknown artifact")
+        else config.default_artifact orelse return plan_failure(runtime, "artifacts", "no default artifact configured; use --artifact NAME")
+    roots [1]usize :: [index]
+    selected :: try selected_artifacts(config, &plan, roots[..])
+    return try execute_selected(config, runtime, plan, selected, &[], mode)
+}
+
+execute_build proc(config @mut Config, runtime io.Io, name []u8, mode [;0]u8) i32 {
+    return build_inner(config, runtime, name, mode) catch |_| {
+        io.write_all(io.stderr(runtime), "honey build: invalid configuration or artifact infrastructure failure\n") catch |_| {}
+        return 2
+    }
+}
+
+@hide:file
+checks_inner proc(config @mut Config, runtime io.Io, name []u8, mode [;0]u8) i32 ! ExecutionError {
+    plan :: try make_plan(config, runtime)
+    if (config.checks.len == 0) return plan_failure(runtime, "checks", "no checks declared")
+    indices := arraylist.init(usize, config.allocator)
+    defer arraylist.deinit(&indices)
+    roots := arraylist.init(usize, config.allocator)
+    defer arraylist.deinit(&roots)
+    for config.checks |check, index| {
+        if (name.len != 0 and !mem.eql(check.name, name)) continue
+        try arraylist.append(&indices, index)
+        for plan.check_dependencies[index] |dependency| try arraylist.append(&roots, dependency)
+    }
+    if (indices.items.len == 0) return plan_failure(runtime, name, "unknown check")
+    selected :: try selected_artifacts(config, &plan, roots.items)
+    return try execute_selected(config, runtime, plan, selected, indices.items, mode)
+}
+
+execute_checks proc(config @mut Config, runtime io.Io, name []u8, mode [;0]u8) i32 {
+    return checks_inner(config, runtime, name, mode) catch |_| {
+        io.write_all(io.stderr(runtime), "honey check: invalid configuration or check infrastructure failure\n") catch |_| {}
+        return 2
+    }
+}

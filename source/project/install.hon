@@ -321,33 +321,43 @@ install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, r
     for (reserved) |component| {
         if mem.eql(first, component) return .invalid_install
     }
-    source :: try join(allocator, release, source_relative)
+    # keep stage 1 outside the project, even when PREFIX is inside the checkout.
+    # copied sources cannot resolve through a symlink back to the new build.hon.
+    snapshot :: try install_temp_directory(allocator, "/tmp", "honey-install-bootstrap.XXXXXX")
+    defer free_text(allocator, snapshot)
+    defer install_remove_tree(allocator, snapshot) catch |_| {}
+    marker :: try join(allocator, snapshot, "build.hon")
+    defer free_text(allocator, marker)
+    try write_missing(marker, "")
+    source :: try join(allocator, snapshot, source_relative)
     defer free_text(allocator, source)
     try ensure_directory(allocator, parent_path(source))
     try install_copy_tree(allocator, config.source, source)
-    payload [3][]u8 :: ["std", "ffi/c", "build.hon"]
+    payload [2][]u8 :: ["std", "ffi"]
     for (payload) |relative| {
         input :: try join(allocator, config.root, relative)
         defer free_text(allocator, input)
-        output :: try join(allocator, release, relative)
-        defer free_text(allocator, output)
-        try ensure_directory(allocator, parent_path(output))
-        try install_copy_tree(allocator, input, output)
+        installed :: try join(allocator, release, relative)
+        defer free_text(allocator, installed)
+        try install_copy_tree(allocator, input, installed)
+        isolated :: try join(allocator, snapshot, relative)
+        defer free_text(allocator, isolated)
+        try install_copy_tree(allocator, installed, isolated)
     }
-    stage1 :: try join(allocator, release, "bin/honey-stage1")
+    stage1 :: try join(allocator, snapshot, "bin/honey-stage1")
     defer free_text(allocator, stage1)
+    try ensure_directory(allocator, parent_path(stage1))
     io.print("Building two compiler generations in {s}\n", io.stdout(runtime), {release}) catch |_| {}
-    # omit the mode for stage 1 so both older and current bootstraps use their debug default.
+    # the retained compiler sees no configuration and uses its debug default.
     try install_build(allocator, bootstrap, source, stage1, "")
+    configuration :: try join(allocator, config.root, "build.hon")
+    defer free_text(allocator, configuration)
+    try install_remove_tree(allocator, marker)
+    try install_copy_file(configuration, marker)
     try install_build(allocator, stage1, source, target, mode)
     tests [3][;0]u8 :: [target.ptr[..target.len;0], "test", source.ptr[..source.len;0]]
     test_status :: process.run(allocator, tests[..]) catch |_| return .install_check_failed
     if (test_status != 0) return .install_check_failed
-    # remove compiler-only snapshot inputs before testing installed template discovery.
-    try install_remove_tree(allocator, source)
-    build_config :: try join(allocator, release, "build.hon")
-    defer free_text(allocator, build_config)
-    try install_remove_tree(allocator, build_config)
     try install_remove_tree(allocator, stage1)
     try install_smoke(allocator, target, mode)
 }

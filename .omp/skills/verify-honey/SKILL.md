@@ -19,13 +19,14 @@ Run the executable helper through `bash` (allow 300 seconds per compiler action 
 .omp/skills/verify-honey/scripts/verify.py execution
 ```
 
-The helper performs launch, doctor, the selected journey, evidence capture, and cleanup in one invocation. Other journey names are `native`, `projects`, `tests`, and `bindings`; their exact invocations are in the map. Each invocation builds the current checkout once, not an old `build/honey`:
+The helper performs launch, doctor, the selected journey, evidence capture, and cleanup in one invocation. Other journey names are `native`, `projects`, `tests`, and `bindings`; their exact invocations are in the map. Each invocation builds two compiler generations from current source, not an old `build/honey`:
 
 ```sh
-"$BOOTSTRAP" build "$ROOT/source" -o "$SCRATCH/dist/build/honey" --release
+"$BOOTSTRAP" build "$SCRATCH/bootstrap-input/source" -o "$SCRATCH/dist/build/honey-stage1"
+"$SCRATCH/dist/build/honey-stage1" build "$ROOT/source" -o "$SCRATCH/dist/build/honey" --release
 ```
 
-These variables describe helper-owned paths, not required environment configuration: `ROOT` is derived from the script location, `BOOTSTRAP` is the resolved compiler, and `SCRATCH` is a fresh `tempfile.mkdtemp(prefix="honey-verify-")` directory. The helper links the checkout's `std/` and `ffi/` read-only into `SCRATCH/dist` for compiler distribution discovery. Project journeys call this new compiler's `new` command to seed complete projects with copied libraries. No existing project or installation is modified.
+These variables describe helper-owned paths, not required environment configuration: `ROOT` is derived from the script location, `BOOTSTRAP` is the resolved compiler, and `SCRATCH` is a fresh `tempfile.mkdtemp(prefix="honey-verify-")` directory. Stage 1 uses copied `source/`, `std/` and `ffi/` with an empty project-root marker, so the retained compiler never evaluates the new artifact configuration. Stage 1 builds stage 2 against the actual checkout configuration. The distribution links its matching copied libraries for template discovery. Project journeys seed complete projects with copied libraries. No existing project or installation is modified.
 
 Ready is the line `READY: isolated checkout compiler and matching templates`, after a successful source build, executable/hash/usage/template checks, and `clang --version`. A journey is usable only if its actual drive also succeeds: do not mistake readiness for feature proof. Successful completion prints `PASS: <feature>` and `CLEAN: ...`.
 

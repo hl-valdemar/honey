@@ -12,27 +12,38 @@ active_target proc(context @mut support.Context, launcher [;0]u8) [;0]u8 ! suppo
 installation_preserves_bootstrap_and_recovers_from_failed_upgrades test {
     context := try support.init("user install")
     defer support.deinit(&context)
+    checkout :: try support.path(&context, context.temporary, "compiler checkout")
+    for ["source", "std", "ffi"] |package| {
+        try support.copy_tree(&context,
+            try support.path(&context, context.root, package),
+            try support.path(&context, checkout, package), true)
+    }
+    configuration :: try support.read(&context, try support.path(&context, context.root, "build.hon"))
+    _ = try support.put(&context, checkout, "build.hon",
+        try support.replace(&context,
+            try support.replace(&context, configuration, "name = \"honey\"", "name = \"honey-stage1\""),
+            "build.artifact(\"honey\")", "build.artifact(\"honey-stage1\")"))
     prefix :: try support.path(&context, context.temporary, "user prefix")
     prefix_environment :: try support.concat(&context, &["PREFIX=", prefix])
     bootstrap_environment :: try support.concat(&context, &["BOOTSTRAP=", context.compiler])
-    launcher :: try support.path(&context, prefix, "bin/honey")
-    previous :: try support.path(&context, prefix, "opt/honey/previous")
+    launcher :: try support.path(&context, prefix, "bin/honey-stage1")
+    previous :: try support.path(&context, prefix, "opt/honey-stage1/previous")
     original :: try support.run(&context, &["cksum", context.compiler], {})
     try support.expect(&context, original.status == 0, original.stderr)
-    first_install :: try support.run(&context, &["/usr/bin/env", prefix_environment, bootstrap_environment, context.compiler, "install", context.root], { timeout_seconds = 300 })
+    first_install :: try support.run(&context, &["/usr/bin/env", prefix_environment, bootstrap_environment, context.compiler, "install", checkout], { timeout_seconds = 300 })
     try support.expect(&context, first_install.status == 0, first_install.stderr)
     first :: try active_target(&context, launcher)
     second_bootstrap :: try support.concat(&context, &["BOOTSTRAP=", launcher])
-    upgraded :: try support.run(&context, &["/usr/bin/env", prefix_environment, second_bootstrap, launcher, "install", context.root], { timeout_seconds = 300 })
+    upgraded :: try support.run(&context, &["/usr/bin/env", prefix_environment, second_bootstrap, launcher, "install", checkout], { timeout_seconds = 300 })
     try support.expect(&context, upgraded.status == 0, upgraded.stderr)
     second :: try active_target(&context, launcher)
     try support.expect(&context, !mem.eql(first, second) and try fs.kind(context.allocator, first) == .file, "upgrade keeps the previous compiler in a separate installation")
     try support.expect(&context, mem.eql(try active_target(&context, previous), first), "upgrade records the previous installation")
-    failed :: try support.run(&context, &["/usr/bin/env", prefix_environment, "BOOTSTRAP=/usr/bin/false", context.compiler, "install", context.root], {})
+    failed :: try support.run(&context, &["/usr/bin/env", prefix_environment, "BOOTSTRAP=/usr/bin/false", context.compiler, "install", checkout], {})
     try support.expect(&context, failed.status != 0, "invalid bootstrap unexpectedly installed a compiler")
     try support.expect(&context, mem.eql(try active_target(&context, launcher), second) and mem.eql(try active_target(&context, previous), first), "failed upgrade changes neither active nor rollback compiler")
     try support.write(&context, second, "broken compiler payload\n")
-    restored :: try support.run(&context, &["/usr/bin/env", prefix_environment, first, "install", "--rollback", "honey"], { cwd = context.temporary })
+    restored :: try support.run(&context, &["/usr/bin/env", prefix_environment, first, "install", "--rollback", "honey-stage1"], { cwd = context.temporary })
     try support.expect(&context, restored.status == 0, restored.stderr)
     try support.expect(&context, mem.eql(try active_target(&context, launcher), first) and mem.eql(try active_target(&context, previous), second), "rollback restores the previous compiler and retains the newer one")
     project :: try support.path(&context, context.temporary, "installed project")
@@ -71,7 +82,7 @@ project_install_builds_upgrades_and_rolls_back test {
     try support.expect_result(&context, created, 0, "", "")
     build_file :: try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `config :: build.BuildConfig{ name = "installed-app", source = "source" }
+        `artifacts :: &[build.Artifact{ name = "installed-app", default = true, producer = .executable{build.Executable{ source = "source" }} }]
         `settings proc() build.InstallConfig { return build.InstallConfig{ version = "0.3.0-dev" } }
         `installation :: $settings()
         `
@@ -119,12 +130,11 @@ native_installer_preserves_unmanaged_paths_and_never_runs_applications test {
     created :: try support.run(&context, &[context.compiler, "new", root], {})
     try support.expect_result(&context, created, 0, "", "")
     _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { unreachable }\n")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"safe-app\", source = \"source\" }\n")
-    # an older vendored build package has no InstallConfig declaration.
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"safe-app\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\n")
+    # an earlier artifact library has no InstallConfig declaration.
     _ = try support.put(&context, root, "std/build/build.hon",
         `Linkage :: enum { automatic, static, shared }
-        `BuildConfig :: struct {
-        `    name []u8
+        `Executable :: struct {
         `    source []u8
         `    macos_deployment_target []u8 = "11.0"
         `    libraries [][]u8 = &[]
@@ -136,6 +146,8 @@ native_installer_preserves_unmanaged_paths_and_never_runs_applications test {
         `    rpaths [][]u8 = &[]
         `    linkage Linkage = .automatic
         `}
+        `Producer :: union(enum) { executable Executable }
+        `Artifact :: struct { name []u8, default bool = false, producer Producer }
         `
     )
     _ = try support.put(&context, root, "install.sh", "#!/bin/sh\nexit 99\n")
@@ -168,14 +180,14 @@ installation_settings_reject_effects_and_unsafe_versions test {
     prefix :: try support.path(&context, context.temporary, "prefix")
     environment :: try support.concat(&context, &["PREFIX=", prefix])
     for (["", "../escape", "1.0/other", "-option"]) |version| {
-        text :: try support.concat(&context, &["import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"source\" }\ninstallation :: build.InstallConfig{ version = \"", version, "\" }\n"])
+        text :: try support.concat(&context, &["import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\ninstallation :: build.InstallConfig{ version = \"", version, "\" }\n"])
         _ = try support.put(&context, root, "build.hon", text)
         rejected :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root], {})
         try support.expect(&context, rejected.status != 0, "unsafe installation version rejected")
     }
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `config :: build.BuildConfig{ name = "app", source = "source" }
+        `artifacts :: &[build.Artifact{ name = "app", default = true, producer = .executable{build.Executable{ source = "source" }} }]
         `system c_func(command ?*c_char) c_int
         `settings proc() build.InstallConfig {
         `    result :: system("touch installation-executed")
@@ -189,10 +201,10 @@ installation_settings_reject_effects_and_unsafe_versions test {
     launcher :: try support.path(&context, prefix, "bin/app")
     try support.expect(&context, rejected.status != 0 and try fs.kind(context.allocator, marker) == .missing and try fs.kind(context.allocator, launcher) == .missing, "installation configuration cannot execute foreign commands or activate a candidate")
     outside :: try support.put(&context, context.temporary, "outside/main.hon", "main proc() i32 { return 9 }\n")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"app\", source = \"../outside\" }\ninstallation :: build.InstallConfig{ self_hosted = true, bootstrap = \"/usr/bin/false\" }\n")
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"../outside\" }} }]\ninstallation :: build.InstallConfig{ self_hosted = true, bootstrap = \"/usr/bin/false\" }\n")
     escaped :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root], {})
     try support.expect(&context, escaped.status != 0 and mem.eql(try support.read(&context, outside), "main proc() i32 { return 9 }\n"), "self-host snapshots cannot copy or remove sources outside the project")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"honey\", source = \"source\" }\n")
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"honey\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\n")
     reserved :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root], {})
     try support.expect(&context, reserved.status != 0, "compiler name requires validated self-hosted installation")
 }

@@ -1,19 +1,16 @@
 import "@ffi/c"
 import "@std/mem"
-import "@std/arraylist"
-import "@std/enummap"
 import "@std/io"
 import "@std/process"
 
 import "@source/diagnostics"
-import "@source/ast"
-import "@source/lint"
 import "@source/compilation"
 import "@source/ir"
 import "@source/interpreter"
 import "@source/llvm"
 import "@source/project"
 import "@source/cimport"
+import "@source/native"
 
 test import "@std/mem"
 test import "@std/zip"
@@ -45,58 +42,22 @@ test import "@source/loader"
 test import "@source/llvm"
 
 @hide:file
-DriverError :: alias (
-    compilation.Error
-    | io.OpenError
-    | io.CloseError
-    | io.ReadError
-    | io.WriteError
-    | process.RunError
-    | NativeBuildError
-)
-
-@hide:file
-NativeBuildError :: enum { temporary_file_failed, compiler_failed }
+DriverError :: alias native.Error
 
 main proc(init process.Init) i32 {
     return command(mem.c_allocator, init.io, init.args) catch |err| {
         if (init.args.len > 2) {
             io.print("{s}: infrastructure error: {s}\n", io.stderr(init.io), {
-                init.args[2], enummap.get(&infrastructure_messages, err)?,
+                init.args[2], native.infrastructure_message(err),
             }) catch |_| {}
         } else {
             io.print("honey: infrastructure error: {s}\n", io.stderr(init.io), {
-                enummap.get(&infrastructure_messages, err)?,
+                native.infrastructure_message(err),
             }) catch |_| {}
         }
         return 2
     }
 }
-
-@hide:file
-infrastructure_messages :: $enummap.init(DriverError, []u8, {
-    out_of_memory = "out of memory",
-    diagnostic_limit_reached = "diagnostic limit reached",
-    storage_limit_reached = "aggregate storage limit reached",
-    source_too_large = "source file is too large",
-    out_of_space = "identifier storage is full",
-    open_failed = "cannot open source file",
-    close_failed = "cannot close source file",
-    not_open_for_reading = "source file is not readable",
-    read_failed = "cannot read source file",
-    not_open_for_writing = "output is not writable",
-    write_failed = "cannot write output",
-    no_progress = "output writer made no progress",
-    spawn_failed = "cannot start native compiler",
-    wait_failed = "cannot wait for native compiler",
-    invalid_arguments = "invalid native compiler arguments",
-    temporary_file_failed = "cannot create temporary LLVM file",
-    compiler_failed = "native compiler failed",
-    empty_package = "package contains no production source files",
-    invalid_path = "invalid filesystem path",
-    path_failed = "cannot resolve filesystem path",
-    directory_failed = "cannot read package directory",
-})
 
 @hide:file
 command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! DriverError {
@@ -107,7 +68,8 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! Dr
         if (mem.eql(verb, "run") and args.len >= 3)
             return try run_file(allocator, runtime, args[2], args[2..])
         if mem.eql(verb, "lint") return try lint_path(allocator, runtime, args[2..])
-        if (mem.eql(verb, "build") and args.len <= 4) return try build_project(allocator, runtime, args)
+        if (mem.eql(verb, "check")) return try check_project(allocator, runtime, args)
+        if (mem.eql(verb, "build") and !(args.len >= 5 and mem.eql(args[3], "-o"))) return try build_project(allocator, runtime, args)
         if (mem.eql(verb, "install") and args.len <= 4) {
             if (args.len == 4 and mem.eql(args[2], "--rollback")) {
                 return project.rollback_command(allocator, runtime, args[3])
@@ -137,7 +99,7 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! Dr
                 return 2
             }
             defer project.deinit_config(&config)
-            return try build_file(allocator, runtime, args[2], args[4], mode, config.arguments.items, config.target, config.lint)
+            return try native.build_file(allocator, runtime, args[2], args[4], mode, config.arguments.items, config.target, config.lint)
         }
     }
     try usage(io.stderr(runtime))
@@ -149,12 +111,23 @@ build_project proc(allocator mem.Allocator, runtime io.Io, args process.Args) i3
     installing :: mem.eql(args[1], "install")
     root [;0]u8 := "."
     mode [;0]u8 := if (installing) "--release" else "--debug"
+    selected []u8 := ""
     has_root := false
     has_mode := false
-    for (args[2..]) |option| {
+    cursor := usize(2)
+    while (cursor < args.len) {
+        option :: args[cursor]
+        cursor += 1
         if (!has_mode and (mem.eql(option, "--debug") or mem.eql(option, "--release"))) {
             mode = option
             has_mode = true
+        } else if (!installing and selected.len == 0 and mem.eql(option, "--artifact") and cursor < args.len) {
+            selected = args[cursor]
+            cursor += 1
+            if (selected.len == 0) {
+                try usage(io.stderr(runtime))
+                return 2
+            }
         } else if (!has_root and option.len != 0 and option[0] != '-') {
             root = option
             has_root = true
@@ -163,19 +136,32 @@ build_project proc(allocator mem.Allocator, runtime io.Io, args process.Args) i3
             return 2
         }
     }
-    config := project.load_config(allocator, runtime, root, true, true) catch |_| {
+    config := project.load_project(allocator, runtime, root, true) catch |_| {
         try io.print("honey build: cannot load project configuration for {s}\n", io.stderr(runtime), {root})
         return 2
     }
     defer project.deinit_config(&config)
-    if (installing) return project.install_command(allocator, runtime, &config, mode)
-    project.prepare_output(&config) catch |_| {
-        try io.write_all(io.stderr(runtime), "honey build: cannot create output directory for ")
-        try io.write_all(io.stderr(runtime), config.output)
-        try io.write_all(io.stderr(runtime), "\n")
+    if (installing) {
+        index :: project.require_default(&config, runtime) catch |_| return 2
+        project.select_executable(&config, runtime, index, true) catch |_| return 2
+        return project.install_command(allocator, runtime, &config, mode)
+    }
+    return project.execute_build(&config, runtime, selected, mode)
+}
+
+@hide:file
+check_project proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! DriverError {
+    if (args.len > 3 or (args.len == 3 and (args[2].len == 0 or args[2][0] == '-'))) {
+        try usage(io.stderr(runtime))
         return 2
     }
-    return try build_file(allocator, runtime, config.source, config.output, mode, config.arguments.items, config.target, config.lint)
+    config := project.load_project(allocator, runtime, ".", true) catch |_| {
+        try io.write_all(io.stderr(runtime), "honey check: cannot load project configuration\n")
+        return 2
+    }
+    defer project.deinit_config(&config)
+    selected :: if (args.len == 3) args[2] else ""
+    return project.execute_checks(&config, runtime, selected, "--debug")
 }
 
 @hide:file
@@ -183,7 +169,8 @@ usage proc(output io.Writer) void ! io.WriteError {
     try io.write_all(output, "usage: honey run <file-or-directory> [arguments...]\n")
     try io.write_all(output, "       honey emit-llvm <file-or-directory>\n")
     try io.write_all(output, "       honey build <file-or-directory> -o <executable> [--debug|--release]\n")
-    try io.write_all(output, "       honey build [project-directory] [--debug|--release]\n")
+    try io.write_all(output, "       honey build [project-directory] [--artifact NAME] [--debug|--release]\n")
+    try io.write_all(output, "       honey check [NAME]\n")
     try io.write_all(output, "       honey install [project-directory] [--debug|--release]\n")
     try io.write_all(output, "       honey install --rollback <name>\n")
     try io.write_all(output, "       honey test [file-or-directory]\n")
@@ -211,7 +198,7 @@ emit_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8) i32 ! Driver
     sources :: compilation.source_files(&session)
     primary :: session.packages.items[usize(root)].sources.items[0]
     try llvm.emit(allocator, io.stdout(runtime), &module, &diagnostic_store, sources, primary, config.target)
-    try report_diagnostics(io.stderr(runtime), sources, &diagnostic_store, null, 0)
+    try native.report_diagnostics(io.stderr(runtime), sources, &diagnostic_store, null, 0)
     return if (diagnostics.count(&diagnostic_store) == 0) 0 else 1
 }
 
@@ -243,107 +230,11 @@ lint_path proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! 
     defer diagnostics.deinit(&store)
     root :: try compilation.load(&session, runtime, selected, &store)
     if (diagnostics.count(&store) != 0) {
-        try report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &store, null, 0)
+        try native.report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &store, null, 0)
         return 1
     }
-    violations :: try lint_sources(allocator, runtime, &session, root, config.lint)
+    violations :: try native.lint_sources(allocator, runtime, &session, root, config.lint)
     return if (violations and config.lint.fail_on_violation and !nonfatal) 1 else 0
-}
-
-@hide:file
-lint_sources proc(
-    allocator mem.Allocator,
-    runtime io.Io,
-    session @compilation.Compilation,
-    root compilation.PackageId,
-    settings project.LintConfig,
-) bool ! DriverError {
-    if (!settings.redundant_capture_parens) return false
-    violations := false
-    for (session.packages.items[usize(root)].sources.items) |id| {
-        tree :: ast.view(&session.builder, compilation.source(session, id).root)
-        findings := try lint.check(allocator, &tree, settings.redundant_capture_parens)
-        defer arraylist.deinit(&findings)
-        for findings.items |finding| {
-            try lint.render(io.stderr(runtime), ast.source_files(&tree), finding)
-        }
-        if (findings.items.len != 0) violations = true
-    }
-    return violations
-}
-
-@hide:file
-build_file proc(
-    allocator mem.Allocator,
-    runtime io.Io,
-    path [;0]u8,
-    output [;0]u8,
-    mode [;0]u8,
-    native_arguments [][;0]u8,
-    target [;0]u8,
-    lint_settings project.LintConfig,
-) i32 ! DriverError {
-    session := compilation.init(allocator)
-    defer compilation.deinit(&session)
-    diagnostic_store := diagnostics.init(allocator)
-    defer diagnostics.deinit(&diagnostic_store)
-    root :: try compilation.load(&session, runtime, path, &diagnostic_store)
-    if (lint_settings.on_build and diagnostics.count(&diagnostic_store) == 0) {
-        violations :: try lint_sources(allocator, runtime, &session, root, lint_settings)
-        if (violations and lint_settings.fail_on_violation) return 1
-    }
-    module := try compilation.compile(&session, root, &diagnostic_store)
-    defer ir.deinit(&module)
-    optimization [;0]u8 :: if (mem.eql(mode, "--release")) "-O2" else "-O0"
-    return try build_module(allocator, runtime, &session, root, &module, &diagnostic_store, output, optimization, native_arguments, target)
-}
-
-@hide:file
-build_module proc(
-    allocator mem.Allocator, runtime io.Io,
-    session @compilation.Compilation, root compilation.PackageId,
-    module @ir.Module, diagnostic_store @mut diagnostics.Store,
-    output [;0]u8, optimization [;0]u8,
-    native_arguments [][;0]u8,
-    target [;0]u8,
-) i32 ! DriverError {
-
-    template [21]mut u8 := undefined
-    memcopy!(template[..], "/tmp/honey-XXXXXX.ll\0")
-    descriptor :: c.mkstemps(ptrcast!(template[..].ptr), 3)
-    if (descriptor < 0) return .temporary_file_failed
-    defer _ = c.unlink(ptrcast!(template[..].ptr))
-    file :: io.File{ io = runtime, handle = io.Handle{ file_desc = descriptor } }
-    closing := false
-    defer {
-        if (!closing) io.close(file) catch |_| {}
-    }
-    sources :: compilation.source_files(session)
-    primary :: session.packages.items[usize(root)].sources.items[0]
-    try llvm.emit(allocator, io.writer(file), module, diagnostic_store, sources, primary, target)
-    closing = true
-    try io.close(file)
-    temporary [;0]u8 :: template[..].ptr[..20;0]
-    arguments [7][;0]u8 :: [
-        "clang", "-target", target,
-        optimization, temporary, "-o", output,
-    ]
-    status :: if (native_arguments.len == 0) try process.run(allocator, arguments[..])
-    else {
-        linked := arraylist.init([;0]u8, allocator)
-        defer arraylist.deinit(&linked)
-        for arguments[..5] |argument| try arraylist.append(&linked, argument)
-        for native_arguments |argument| try arraylist.append(&linked, argument)
-        try arraylist.append(&linked, "-o")
-        try arraylist.append(&linked, output)
-        yield try process.run(allocator, linked.items)
-    }
-    if (status != 0) {
-        if (native_arguments.len != 0) project.report_link_failure(runtime)
-        return .compiler_failed
-    }
-    try report_diagnostics(io.stderr(runtime), sources, diagnostic_store, null, 0)
-    return if (diagnostics.count(diagnostic_store) == 0) 0 else 1
 }
 
 @hide:file
@@ -362,7 +253,7 @@ test_path proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, configured_p
     module := try compilation.compile(&session, root, &diagnostic_store)
     defer ir.deinit(&module)
     if (diagnostics.count(&diagnostic_store) != 0) {
-        try report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &diagnostic_store, null, 0)
+        try native.report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &diagnostic_store, null, 0)
         return 1
     }
     if (session.tests.items.len == 0) {
@@ -376,7 +267,7 @@ test_path proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, configured_p
     defer _ = c.unlink(ptrcast!(template[..].ptr))
     try io.close(io.File{ io = runtime, handle = io.Handle{ file_desc = descriptor } })
     executable [;0]u8 :: template[..].ptr[..17;0]
-    status :: try build_module(allocator, runtime, &session, root, &module, &diagnostic_store, executable, "-O0", config.arguments.items, config.target)
+    status :: try native.build_module(allocator, runtime, &session, root, &module, &diagnostic_store, executable, "-O0", config.arguments.items, config.target)
     if (status != 0) return status
     failed := usize(0)
     for (session.tests.items) |entry, index| {
@@ -425,33 +316,9 @@ run_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, arguments pro
             }
         }
     }
-    try report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &diagnostic_store, outcome.trap, runtime_start)
+    try native.report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &diagnostic_store, outcome.trap, runtime_start)
     if (failed or outcome.trap != null or diagnostics.count(&diagnostic_store) != 0) return 1
     return if (value.type == .i32) i32(value.data.integer) else 0
 }
 
 
-@hide:file
-report_diagnostics proc(
-    output io.Writer,
-    sources []diagnostics.Source,
-    diagnostic_store @diagnostics.Store,
-    trap ?diagnostics.DiagnosticId,
-    runtime_start usize,
-) void ! io.WriteError {
-    for (0..diagnostics.count(diagnostic_store)) |index| {
-        if (diagnostics.get(diagnostic_store, diagnostics.DiagnosticId(index))) |diagnostic| {
-            label []u8 := "error"
-            if (trap) |id| {
-                if (id == diagnostics.DiagnosticId(index)) {
-                    label = "runtime trap"
-                    if (index >= runtime_start) {
-                        try diagnostics.render_compact(output, sources, diagnostic, label)
-                        continue
-                    }
-                }
-            }
-            try diagnostics.render(output, sources, diagnostic, label)
-        }
-    }
-}

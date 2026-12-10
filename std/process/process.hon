@@ -14,53 +14,320 @@ RunError :: enum {
     invalid_arguments
     spawn_failed
     wait_failed
+    timed_out
+    interrupted
 }
 
-#! run a program synchronously without a shell, searching PATH for `arguments[0]`.
-#! `arguments` and zero-terminated strings are borrowed until this call returns.
-#! an empty argument vector, empty executable name, or embedded NUL is invalid.
-#! the child inherits the current environment and stdin/stdout/stderr.
-#! temporary argument descriptors use `allocator` and are freed on every return.
-#! return the exit code, or 128 plus the terminating signal number.
+#! environment overrides borrow their name and value until the call returns.
+Env :: struct {
+    name []u8
+    value []u8
+}
+
+Options :: struct {
+    cwd []u8 = ""
+    env []Env = &[]
+    timeout_seconds u32 = 0
+    process_group bool = false
+}
+
+#! run synchronously without a shell, searching PATH for `arguments[0]`.
+#! inherits the environment, working directory and stdin/stdout/stderr.
+#! returns the exit code, or 128 plus the terminating signal number.
 run proc(allocator mem.Allocator, arguments [][;0]u8) i32 ! (mem.AllocError | RunError) {
-    if (arguments.len == 0) return .invalid_arguments
-    if (arguments[0].len == 0) return .invalid_arguments
+    return try run_with_options(allocator, arguments, Options{})
+}
+
+#! arguments and options are borrowed; all temporary allocations are freed on return.
+#! cwd and environment overrides affect only the child; empty cwd inherits the directory.
+#! a PATH override controls executable lookup, including components relative to child cwd.
+#! otherwise lookup uses the inherited PATH; executable paths containing '/' bypass lookup.
+#! an empty argument vector or executable name is invalid.
+#! environment names must be nonempty without '='; names, values, cwd and arguments
+#! cannot contain NUL. repeated environment names use the last override.
+#! zero timeout waits indefinitely; deadlines use the monotonic clock.
+#! process_group creates a private group and handles SIGINT/SIGTERM cancellation
+#! while waiting, restoring the calling thread's original signal mask on return.
+#! timeout, cancellation and wait failures kill and reap the child; with process_group
+#! they also kill its descendants that remain in that group.
+#! inherits stdin/stdout/stderr and returns exit code or 128 plus terminating signal.
+run_with_options proc(
+    allocator mem.Allocator,
+    arguments [][;0]u8,
+    options Options,
+) i32 ! (mem.AllocError | RunError) {
+    if (arguments.len == 0 or arguments[0].len == 0) return .invalid_arguments
     for arguments |argument| {
-        for (argument) |byte| {
-            if (byte == 0) return .invalid_arguments
-        }
+        if contains_nul(argument) return .invalid_arguments
+    }
+    if contains_nul(options.cwd) return .invalid_arguments
+    for options.env |entry| {
+        if (entry.name.len == 0 or contains_nul(entry.name) or contains_nul(entry.value)) return .invalid_arguments
+        for entry.name |byte| { if (byte == '=') return .invalid_arguments }
     }
     if (arguments.len == maxval!(usize)) return .out_of_memory
 
     descriptors :: try mem.alloc(?*mut c_char, allocator, arguments.len + 1)
     defer mem.free(allocator, descriptors)
-    for (0..arguments.len) |index| {
-        descriptors[index] = ptrcast!(constcast!(arguments[index]).ptr)
-    }
+    for arguments |argument, index| descriptors[index] = ptrcast!(constcast!(argument).ptr)
     descriptors[arguments.len] = null
 
-    pid [1]mut c_int := [0]
-    result :: c.posix_spawnp(
-        pid[..].ptr,
-        ptrcast!(arguments[0].ptr),
-        null,
-        null,
-        descriptors.ptr,
-        c._NSGetEnviron()?^,
-    )
-    if (result != 0) return .spawn_failed
+    inherited :: c._NSGetEnviron()?^
+    environment := inherited
+    environment_descriptors []mut ?*mut c_char := &[]
+    defer mem.free(allocator, environment_descriptors)
+    environment_bytes []mut u8 := &[]
+    defer mem.free(allocator, environment_bytes)
+    if (options.env.len != 0) {
+        inherited_count := usize(0)
+        if inherited |values| {
+            while (values[inherited_count] != null) inherited_count += 1
+        }
+        if (inherited_count == maxval!(usize) or options.env.len > maxval!(usize) - inherited_count - 1) return .out_of_memory
+        environment_descriptors = try mem.alloc(?*mut c_char, allocator, inherited_count + options.env.len + 1)
+        byte_count := usize(0)
+        for options.env |entry| {
+            if (entry.name.len > maxval!(usize) - byte_count) return .out_of_memory
+            byte_count += entry.name.len
+            if (byte_count > maxval!(usize) - 2 or entry.value.len > maxval!(usize) - byte_count - 2) return .out_of_memory
+            byte_count += entry.value.len + 2
+        }
+        environment_bytes = try mem.alloc(u8, allocator, byte_count)
+        count := usize(0)
+        if inherited |values| {
+            for 0..inherited_count |index| {
+                text :: c_string(values[index]?)
+                replaced := false
+                for options.env |entry| {
+                    if environment_name_is(text, entry.name) {
+                        replaced = true
+                        break
+                    }
+                }
+                if (!replaced) {
+                    environment_descriptors[count] = values[index]
+                    count += 1
+                }
+            }
+        }
+        offset := usize(0)
+        for options.env |entry, index| {
+            replaced := false
+            for options.env[index + 1..] |later| {
+                if mem.eql(entry.name, later.name) {
+                    replaced = true
+                    break
+                }
+            }
+            if (replaced) continue
+            environment_descriptors[count] = ptrcast!(environment_bytes[offset..].ptr)
+            count += 1
+            memcopy!(environment_bytes[offset..offset + entry.name.len], entry.name)
+            offset += entry.name.len
+            environment_bytes[offset] = '='
+            offset += 1
+            memcopy!(environment_bytes[offset..offset + entry.value.len], entry.value)
+            offset += entry.value.len
+            environment_bytes[offset] = 0
+            offset += 1
+        }
+        environment_descriptors[count] = null
+        environment = environment_descriptors.ptr
+    }
 
+    directory []mut u8 := &[]
+    defer mem.free(allocator, directory)
+    actions c.posix_spawn_file_actions_t := null
+    action_pointer ?*c.posix_spawn_file_actions_t := null
+    defer { if (actions != null) _ = c.posix_spawn_file_actions_destroy(&actions) }
+    if (options.cwd.len != 0) {
+        if (options.cwd.len == maxval!(usize)) return .out_of_memory
+        directory = try mem.alloc(u8, allocator, options.cwd.len + 1)
+        memcopy!(directory[..options.cwd.len], options.cwd)
+        directory[options.cwd.len] = 0
+        if (c.posix_spawn_file_actions_init(&actions) != 0) return .spawn_failed
+        if (c.posix_spawn_file_actions_addchdir_np(&actions, ptrcast!(directory.ptr)) != 0) return .spawn_failed
+        action_pointer = &actions
+    }
+
+    attributes c.posix_spawnattr_t := null
+    attribute_pointer ?*c.posix_spawnattr_t := null
+    defer { if (attributes != null) _ = c.posix_spawnattr_destroy(&attributes) }
+    # Darwin sigset_t uses bit (signal - 1): SIGINT and SIGTERM.
+    cancellation [1]mut c.sigset_t := [16386]
+    original_mask [1]mut c.sigset_t := [0]
+    if (options.process_group) {
+        if (c.pthread_sigmask(c.SIG_BLOCK, cancellation[..].ptr, original_mask[..].ptr) != 0) return .wait_failed
+    }
+    defer {
+        if (options.process_group) _ = c.pthread_sigmask(c.SIG_SETMASK, original_mask[..].ptr, null)
+    }
+    if (options.process_group) {
+        # signals already blocked by the caller are not cancellation requests.
+        cancellation[0] = cancellation[0] & (maxval!(c.sigset_t) - original_mask[0])
+        if (c.posix_spawnattr_init(&attributes) != 0) return .spawn_failed
+        if (
+            c.posix_spawnattr_setflags(&attributes, c.POSIX_SPAWN_SETPGROUP | c.POSIX_SPAWN_SETSIGMASK) != 0
+            or c.posix_spawnattr_setpgroup(&attributes, 0) != 0
+            or c.posix_spawnattr_setsigmask(&attributes, original_mask[..].ptr) != 0
+        ) return .spawn_failed
+        attribute_pointer = &attributes
+    }
+
+    executable_is_path := false
+    for arguments[0] |byte| {
+        if (byte == '/') {
+            executable_is_path = true
+            break
+        }
+    }
+    search_path ?[]u8 := null
+    if (!executable_is_path) {
+        for options.env |entry| {
+            if mem.eql(entry.name, "PATH") search_path = entry.value
+        }
+    }
+    started :: if (options.timeout_seconds != 0) try monotonic_nanoseconds() else u64(0)
+    pid [1]mut c_int := [0]
+    if search_path |path| {
+        longest := usize(1)
+        start := usize(0)
+        for 0..path.len |index| {
+            if (path[index] != ':') continue
+            if (index - start > longest) longest = index - start
+            start = index + 1
+        }
+        if (path.len - start > longest) longest = path.len - start
+        if (longest > maxval!(usize) - 2 or arguments[0].len > maxval!(usize) - longest - 2) return .out_of_memory
+        candidate :: try mem.alloc(u8, allocator, longest + arguments[0].len + 2)
+        defer mem.free(allocator, candidate)
+        start = 0
+        spawned := false
+        for 0..(path.len + 1) |index| {
+            if (index != path.len and path[index] != ':') continue
+            length := index - start
+            if (length == 0) {
+                candidate[0] = '.'
+                length = 1
+            } else memcopy!(candidate[..length], path[start..index])
+            candidate[length] = '/'
+            memcopy!(candidate[length + 1..length + 1 + arguments[0].len], arguments[0])
+            candidate[length + 1 + arguments[0].len] = 0
+            result :: c.posix_spawn(
+                pid[..].ptr, ptrcast!(candidate.ptr), action_pointer,
+                attribute_pointer, descriptors.ptr, environment,
+            )
+            if (result == 0) {
+                spawned = true
+                break
+            }
+            if (result != c.ENOENT and result != c.ENOTDIR and result != c.EACCES) return .spawn_failed
+            start = index + 1
+        }
+        if (!spawned) return .spawn_failed
+    } else {
+        if (c.posix_spawnp(
+            pid[..].ptr, ptrcast!(arguments[0].ptr), action_pointer,
+            attribute_pointer, descriptors.ptr, environment,
+        ) != 0) return .spawn_failed
+    }
+    active := true
+    defer {
+        if (active) {
+            target := pid[0]
+            if (options.process_group) target = -target
+            if (options.process_group) {
+                _ = c.kill(target, c.SIGTERM)
+                for (0..usize(1000)) |_| {
+                    if (child_exited(pid[0]) catch |_| true) break
+                    _ = c.usleep(1000)
+                }
+            }
+            _ = c.kill(target, c.SIGKILL)
+            reap(pid[0])
+        }
+    }
+    polling :: options.process_group or options.timeout_seconds != 0
     status [1]mut c_int := [0]
     while true {
-        waited :: c.waitpid(pid[0], status[..].ptr, 0)
+        if (options.process_group and cancellation[0] != 0) {
+            pending [1]mut c.sigset_t := [0]
+            if (c.sigpending(pending[..].ptr) != 0) return .wait_failed
+            if ((pending[0] & cancellation[0]) != 0) {
+                received [1]mut c_int := [0]
+                if (c.sigwait(cancellation[..].ptr, received[..].ptr) != 0) return .wait_failed
+                return .interrupted
+            }
+        }
+        flags :: if (polling) c.WNOHANG else 0
+        waited := c_int(0)
+        if (options.process_group) {
+            if (try child_exited(pid[0])) {
+                _ = c.kill(-pid[0], c.SIGKILL)
+                waited = c.waitpid(pid[0], status[..].ptr, 0)
+            }
+        } else waited = c.waitpid(pid[0], status[..].ptr, flags)
         if (waited < 0) {
             if (c.__error()?^ == c.EINTR) continue
             return .wait_failed
         }
-        # Darwin wait status: low seven bits hold the signal, next byte the exit code.
-        signal :: status[0] & 127
-        if (signal == 0) return i32(divtrunc!(status[0], 256) & 255)
-        if (signal != 127) return i32(128 + signal)
-        # a traced child can report a stop even without WUNTRACED; wait for termination.
+        if (waited > 0) {
+            # Darwin wait status: low seven bits hold the signal, next byte the exit code.
+            signal :: status[0] & 127
+            if (signal != 127) {
+                active = false
+                if (signal == 0) return i32(divtrunc!(status[0], 256) & 255)
+                return i32(128 + signal)
+            }
+        }
+        if (
+            options.timeout_seconds != 0
+            and try monotonic_nanoseconds() - started >= u64(options.timeout_seconds) * 1000000000
+        ) return .timed_out
+        # ponytail: 1 ms polling for deadlines/signals; use kqueue if wait overhead matters.
+        if (polling) _ = c.usleep(1000)
     }
+}
+
+@hide:file
+child_exited proc(pid c_int) bool ! RunError {
+    information c.SignalInfo := undefined
+    information.si_pid = 0
+    if (c.waitid(c.P_PID, c_uint(pid), ptrcast!(&information), c.WEXITED | c.WNOHANG | c.WNOWAIT) != 0) {
+        if (c.__error()?^ == c.EINTR) return false
+        return .wait_failed
+    }
+    return information.si_pid != 0
+}
+
+@hide:file
+contains_nul proc(bytes []u8) bool {
+    for bytes |byte| { if (byte == 0) return true }
+    return false
+}
+
+@hide:file
+c_string proc(pointer *c_char) []u8 {
+    bytes *u8 :: ptrcast!(pointer)
+    length := usize(0)
+    while (bytes[length] != 0) length += 1
+    return bytes[..length]
+}
+
+@hide:file
+environment_name_is proc(entry, name []u8) bool {
+    return entry.len > name.len and entry[name.len] == '=' and mem.eql(entry[..name.len], name)
+}
+
+@hide:file
+monotonic_nanoseconds proc() u64 ! RunError {
+    value [1]mut c.timespec := undefined
+    if (c.clock_gettime(c.CLOCK_MONOTONIC, value[..].ptr) != 0) return .wait_failed
+    return u64(value[0].tv_sec) * 1000000000 + u64(value[0].tv_nsec)
+}
+
+@hide:file
+reap proc(pid c_int) void {
+    status [1]mut c_int := [0]
+    while (c.waitpid(pid, status[..].ptr, 0) < 0 and c.__error()?^ == c.EINTR) {}
 }

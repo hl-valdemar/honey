@@ -1,6 +1,6 @@
-# build configuration API proposal
+# build configuration
 
-status: proposed, not implemented. examples use proposed `@std/build` APIs and are not executable with the current compiler distribution.
+status: implemented. `build.hon` uses ordinary Honey declarations from the project's matching `@std/build`.
 
 goal: describe Honey artifacts, generated files and checks in ordinary Honey, so CI can detect compiler/highlighter discrepancies without a public step graph.
 
@@ -129,7 +129,7 @@ checks :: &[
 
 all commands discover `build.hon` from the working directory or its ancestors.
 
-| proposed command | selection |
+| command | selection |
 | --- | --- |
 | `honey build` | the artifact marked `default = true`, with its prerequisites |
 | `honey build --artifact NAME` | any named artifact, with its prerequisites |
@@ -140,9 +140,13 @@ all commands discover `build.hon` from the working directory or its ancestors.
 
 within one invocation, Honey executes each prerequisite once, sequentially. checks always run. no cross-invocation cache, parallel scheduler, plugins or package resolution are included.
 
+successful command-produced artifacts are published at `build/<name>` as managed links to private run directories. references within an invocation use that invocation's paths. completed directories are retained so another invocation cannot invalidate a running consumer's inputs. failed generation leaves the previous publication unchanged and retains its private directory for inspection rather than recursively deleting paths a tool could have replaced.
+
 ## validation and failures
 
 configuration evaluation remains pure and blocks foreign execution. Honey validates references, executable reference kinds, duplicate names, multiple defaults, output paths and dependency cycles before starting work. each artifact's producer is exactly one tagged alternative.
+
+artifact names must also remain distinct on the output filesystem, including its case-folding and normalization rules. Honey probes names in an owned temporary directory before executing producers; source files are untouched.
 
 generation uses a private output directory. every declared output must exist before dependents run. additional files remain untracked and cannot be referenced. declared inputs describe dependencies, not an operating-system sandbox. external tools can have undeclared effects, which Honey does not treat as cacheable work.
 
@@ -156,11 +160,11 @@ unselected command producers add no external-tool requirement to an executable b
 | --- | --- |
 | public declaration types and reference constructors | [`std/build/build.hon`](../std/build/build.hon) |
 | pure evaluation and extraction into owned configuration data | [`source/project/config.hon`](../source/project/config.hon) |
-| reference resolution, validation and dependency planning | proposed `source/project/plan.hon`, owning one validated plan |
-| subprocesses, private output directories and resolved runtime paths | proposed `source/project/execute.hon`, owning one invocation |
-| command selection and native artifact compilation | [`source/main.hon`](../source/main.hon), with compilation extracted into a shared internal module |
+| reference resolution, validation and dependency planning | [`source/project/plan.hon`](../source/project/plan.hon), with one validated plan owned by configuration |
+| subprocesses, private output directories and resolved runtime paths | [`source/project/execute.hon`](../source/project/execute.hon), owning one invocation |
+| command selection and native artifact compilation | [`source/main.hon`](../source/main.hon) and [`source/native/native.hon`](../source/native/native.hon) |
 
-the executor consumes the validated plan. compilation and linking stay internal. the existing [`process.run`](../std/process/process.hon) supplies shell-free spawning, but needs child working-directory, environment, timeout and process-group support for this contract.
+the executor consumes the validated plan. compilation and linking stay internal. [`process.run_with_options`](../std/process/process.hon) provides shell-free spawning with child working-directory and environment overrides, deadlines and process-group cleanup. command timeouts must be positive.
 
 adopting this API requires explicit configuration migration and a matching compiler and project-vendored `std/build` upgrade. builds never refresh vendored libraries. keep compiler and production dependencies buildable by the retained bootstrap and preserve the required bootstrap rollout policy.
 
@@ -168,4 +172,4 @@ adopting this API requires explicit configuration migration and a matching compi
 
 artifact identity and default selection are shared across producer kinds. selecting individual outputs as the project default is out of scope.
 
-recommended: checks run through explicit `honey check`, including in CI. `honey build` builds only the selected artifact and its prerequisites. whether checks should also run automatically during ordinary builds remains a workflow choice for review.
+checks run through explicit `honey check`, including in CI. `honey build` builds only the selected artifact and its prerequisites.
