@@ -46,65 +46,42 @@ load_project proc(allocator mem.Allocator, runtime io.Io, input []u8, required b
     }
     declarations :: try config_declarations(allocator, runtime, build_path)
     if (declarations.legacy_config) {
-        try io.write_all(io.stderr(runtime), "honey build: legacy config declarations are unsupported; migrate to artifacts with build.Artifact and build.Executable\n")
+        try io.write_all(io.stderr(runtime), "honey build: legacy config/artifacts/checks/translate_c declarations are unsupported; migrate to configure(b @mut build.Context) void ! build.Error and build.executable/translate_c/generate/check\n")
         return .invalid_config
     }
-    if (!declarations.artifacts and !declarations.checks and !declarations.installation and !declarations.translate_c and !declarations.lint) return config
+    if (!declarations.configure and !declarations.installation and !declarations.lint) return config
     session := compilation.init(allocator)
     defer compilation.deinit(&session)
     store := diagnostics.init(allocator)
     defer diagnostics.deinit(&store)
     project_package :: try compilation.load(&session, runtime, build_path, &store)
     build_package :: try compilation.load(&session, runtime, try config_path(&config, "std/build"), &store)
-    shape :: if (declarations.artifacts) try config_artifact_shape(&session, runtime, &store, build_package, project_package) else ArtifactShape{ count = 0, producer_variants = 2 }
-    count_buffer [32]mut u8 := undefined
-    count_length :: c.snprintf(ptrcast!(count_buffer[..].ptr), c_ulong(count_buffer.len), "%llu", c_ulonglong(shape.count))
-    if (count_length <= 0 or usize(count_length) >= count_buffer.len) return .invalid_config
+    counts :: if (declarations.configure) try config_graph_counts(&session, runtime, &store, build_package, project_package) else GraphCounts{}
     bytes := arraylist.init(u8, allocator)
     defer arraylist.deinit(&bytes)
-    # only declared settings reference their public types, preserving reduced vendored build libraries.
-    artifact_types :: if (declarations.artifacts)
-        "Artifact :: alias __honey_build.Artifact\n"
-        else "Artifact :: struct {}\n"
-    check_type :: if (declarations.checks) "Check :: alias __honey_build.Check\n" else "Check :: struct {}\n"
-    translation_type :: if (declarations.translate_c) "TranslateCConfig :: alias __honey_build.TranslateCConfig\n" else "TranslateCConfig :: struct { name []u8\n omit_prefix [][]u8 }\n"
-    executable_reader :: if (declarations.artifacts) executable_snapshot_source else ""
-    installation_reader :: if (declarations.installation)
-        "installation_snapshot proc(value __honey_build.InstallConfig, result @mut Snapshot) void {\n result.install_version = value.version\n result.install_self_hosted = value.self_hosted\n result.install_bootstrap = value.bootstrap\n}\n"
-        else ""
-    lint_reader :: if (declarations.lint)
-        "lint_snapshot proc(value __honey_build.LintConfig, result @mut Snapshot) void {\n result.lint_on_build = value.on_build\n result.lint_fail_on_violation = value.fail_on_violation\n result.lint_redundant_capture_parens = value.rules.redundant_capture_parens\n}\n"
-        else ""
-    artifact_values :: if (declarations.artifacts and shape.producer_variants == 1)
-        " result.artifacts = __honey_project.artifacts\n for result.artifacts |artifact, index| {\n  match artifact.producer {\n   .executable |value|: result.executables[index] = executable_snapshot(value),\n  }\n }\n"
-        else if (declarations.artifacts)
-        " result.artifacts = __honey_project.artifacts\n for result.artifacts |artifact, index| {\n  match artifact.producer {\n   .executable |value|: result.executables[index] = executable_snapshot(value),\n   else: {},\n  }\n }\n"
-        else ""
-    check_values :: if (declarations.checks) " result.checks = __honey_project.checks\n" else ""
-    installation_values :: if (declarations.installation) " installation_snapshot(__honey_project.installation, &result)\n" else ""
-    translation_values :: if (declarations.translate_c) " result.translate_c = __honey_project.translate_c\n" else ""
-    lint_values :: if (declarations.lint) " lint_snapshot(__honey_project.lint, &result)\n" else ""
-    parts [18][]u8 :: [
-        "__honey_build :: import \"build\"\n__honey_project :: import \"project\"\n",
-        artifact_types, "artifact_count :: ", count_buffer[..usize(count_length)], "\n", check_type, translation_type, snapshot_source, executable_reader,
-        installation_reader, lint_reader,
-        "snapshot_entry proc() Snapshot {\n executables [artifact_count]mut ExecutableSnapshot := undefined\n result := Snapshot{executables = executables}\n",
-        artifact_values, check_values, installation_values, translation_values, lint_values,
-        " return result\n}\n",
-    ]
-    for parts |part| {
-        for part |byte| try arraylist.append(&bytes, byte)
+    try append_config_source(&bytes, "__honey_build :: import \"build\"\n__honey_project :: import \"project\"\n")
+    try append_config_source(&bytes, (if (declarations.configure) graph_snapshot_source else "GraphSnapshot :: struct {}\n"))
+    try append_config_source(&bytes, snapshot_source)
+    if (declarations.installation) try append_config_source(&bytes,
+        "installation_snapshot proc(value __honey_build.InstallConfig, result @mut Snapshot) void {\n result.install_version = value.version\n result.install_self_hosted = value.self_hosted\n result.install_bootstrap = value.bootstrap\n}\n")
+    if (declarations.lint) try append_config_source(&bytes,
+        "lint_snapshot proc(value __honey_build.LintConfig, result @mut Snapshot) void {\n result.lint_on_build = value.on_build\n result.lint_fail_on_violation = value.fail_on_violation\n result.lint_redundant_capture_parens = value.rules.redundant_capture_parens\n}\n")
+    try append_config_source(&bytes, "snapshot_entry proc() Snapshot {\n result := Snapshot{}\n")
+    if (declarations.configure) {
+        try append_graph_pool(&bytes, "nodes", "__honey_build.GraphNode", counts.nodes)
+        try append_graph_pool(&bytes, "checks", "__honey_build.Check", counts.checks)
+        try append_graph_pool(&bytes, "refs", "__honey_build.Ref", counts.refs)
+        try append_graph_pool(&bytes, "args", "__honey_build.Arg", counts.args)
+        try append_graph_pool(&bytes, "env", "__honey_build.Env", counts.env)
+        try append_graph_pool(&bytes, "texts", "[]u8", counts.texts)
+        try append_graph_pool(&bytes, "bindings", "__honey_build.BindingsRef", counts.bindings)
+        try append_graph_pool(&bytes, "bytes", "u8", counts.bytes)
+        try append_config_source(&bytes, graph_fill_source)
     }
-    runner :: try compilation.add_package(&session)
-    file :: try compilation.add_source(&session, runner, "<honey-build-config>", &bytes, &store)
-    packages [2]compilation.PackageId :: [build_package, project_package]
-    for packages |package, index| {
-        declaration :: compilation.declaration(&session, file, index)
-        try arraylist.append(&session.imports, compilation.Import{ node = declaration.node, target = package })
-    }
-    runner_tree :: ast.view(&session.builder, compilation.source(&session, file).root)
-    entry :: compilation.declaration(&session, file, ast.package_decl_count(&runner_tree) - 1)
-    module := try compilation.compile_evaluation(&session, entry, &store)
+    if (declarations.installation) try append_config_source(&bytes, " installation_snapshot(__honey_project.installation, &result)\n")
+    if (declarations.lint) try append_config_source(&bytes, " lint_snapshot(__honey_project.lint, &result)\n")
+    try append_config_source(&bytes, " return result\n}\n")
+    module := try config_evaluation_module(&session, &store, build_package, project_package, bytes.items)
     defer ir.deinit(&module)
     if (diagnostics.count(&store) != 0) {
         try report_config_diagnostics(runtime, &session, &store)
@@ -121,8 +98,8 @@ load_project proc(allocator mem.Allocator, runtime io.Io, input []u8, required b
     return config
 }
 
-#! loads metadata and selects an executable default when available.
-#! required loads reject absent or command-produced defaults; optional metadata reads leave source empty.
+#! loads project metadata; required loads also select the executable default.
+#! optional loads leave native settings unselected until source matching.
 #! library file selection is skipped when resolve_libraries is false.
 load_config proc(allocator mem.Allocator, runtime io.Io, input []u8, required, resolve_libraries bool) Config ! Error {
     config := try load_project(allocator, runtime, input, required)
@@ -130,11 +107,6 @@ load_config proc(allocator mem.Allocator, runtime io.Io, input []u8, required, r
     if (required) {
         index :: try require_default(&config, runtime)
         try select_executable(&config, runtime, index, resolve_libraries)
-    } else if (config.default_artifact) |index| {
-        match config.artifacts[index].producer {
-            .executable: try select_executable(&config, runtime, index, resolve_libraries)
-            .command: {}
-        }
     }
     return config
 }
@@ -142,12 +114,12 @@ load_config proc(allocator mem.Allocator, runtime io.Io, input []u8, required, r
 #! returns the executable default index or reports why an implicit native operation cannot select one.
 require_default proc(config @Config, runtime io.Io) usize ! Error {
     index :: config.default_artifact orelse {
-        try io.write_all(io.stderr(runtime), "honey build: artifacts must declare one default artifact for this command\n")
+        try io.write_all(io.stderr(runtime), "honey build: register a default executable in configure for this command\n")
         return .invalid_config
     }
     match config.artifacts[index].producer {
         .executable: return index
-        .command: {
+        .command, .translate_c: {
             try io.print("honey build: default artifact '{s}' must have an executable producer for this command\n", io.stderr(runtime), {config.artifacts[index].name})
             return .invalid_config
         }
@@ -161,7 +133,7 @@ select_executable proc(config @mut Config, runtime io.Io, index usize, resolve_l
     artifact :: config.artifacts[index]
     executable :: match artifact.producer {
         .executable |value|: value
-        .command: {
+        .command, .translate_c: {
             try io.print("honey build: artifact '{s}' must have an executable producer for this command\n", io.stderr(runtime), {artifact.name})
             return .invalid_config
         }
@@ -195,54 +167,69 @@ select_executable proc(config @mut Config, runtime io.Io, index usize, resolve_l
 }
 
 @hide:file
+append_config_source proc(bytes @mut arraylist.ArrayList(u8), source []u8) void ! Error {
+    for source |byte| try arraylist.append(bytes, byte)
+}
+
+@hide:file
+append_graph_pool proc(bytes @mut arraylist.ArrayList(u8), name, type_name []u8, count usize) void ! Error {
+    buffer [32]mut u8 := undefined
+    length :: c.snprintf(ptrcast!(buffer[..].ptr), c_ulong(buffer.len), "%llu", c_ulonglong(count))
+    if (length <= 0 or usize(length) >= buffer.len) return .invalid_config
+    parts [7][]u8 :: [" ", name, " [", buffer[..usize(length)], "]mut ", type_name, " := undefined\n"]
+    for parts |part| try append_config_source(bytes, part)
+}
+
+@hide:file
 snapshot_source ::
-    `ExecutableSnapshot :: struct {
-    ` source []u8
-    ` macos_deployment_target []u8
-    ` libraries [][]u8
-    ` lib_paths [][]u8
-    ` includes [][]u8
-    ` defines [][]u8
-    ` links [][]u8
-    ` frameworks [][]u8
-    ` rpaths [][]u8
-    ` linkage u8
-    `}
     `Snapshot :: struct {
-    ` artifacts []Artifact = &[]
-    ` checks []Check = &[]
-    ` executables [artifact_count]mut ExecutableSnapshot
     ` install_version []u8 = "0.0.0-dev"
     ` install_self_hosted bool = false
     ` install_bootstrap []u8 = ""
-    ` translate_c []TranslateCConfig = &[]
     ` lint_on_build bool = false
     ` lint_fail_on_violation bool = true
     ` lint_redundant_capture_parens bool = true
+    ` failure u8 = 0
+    ` graphs []GraphSnapshot = &[]
     `}
     `
 
 @hide:file
-executable_snapshot_source ::
-    `executable_snapshot proc(value __honey_build.Executable) ExecutableSnapshot {
-    ` return ExecutableSnapshot{
-    `  source = value.source,
-    `  macos_deployment_target = value.macos_deployment_target,
-    `  libraries = value.libraries,
-    `  lib_paths = value.lib_paths,
-    `  includes = value.includes,
-    `  defines = value.defines,
-    `  links = value.links,
-    `  frameworks = value.frameworks,
-    `  rpaths = value.rpaths,
-    `  linkage = match value.linkage { .automatic: u8(0), .static: u8(1), .shared: u8(2) },
-    ` }
+graph_snapshot_source ::
+    `GraphSnapshot :: struct {
+    ` owner @u8
+    ` nodes []__honey_build.GraphNode
+    ` checks []__honey_build.Check
+    ` deployment []u8
     `}
+    `
+
+@hide:file
+graph_fill_source ::
+    ` b := __honey_build.Context{
+    `  counting = false, nodes = nodes, checks = checks, refs = refs,
+    `  args = args, env = env, texts = texts, bindings = bindings, bytes = bytes,
+    ` }
+    ` __honey_project.configure(&b) catch |err| {
+    `  result.failure = match err { .invalid_handle: u8(1), .invalid_config: u8(2), .capacity_exceeded: u8(3) }
+    `  return result
+    ` }
+    ` if (b.counts.nodes != nodes.len or b.counts.checks != checks.len
+    `  or b.counts.refs != refs.len or b.counts.args != args.len
+    `  or b.counts.env != env.len or b.counts.texts != texts.len
+    `  or b.counts.bindings != bindings.len or b.counts.bytes != bytes.len) {
+    `  result.failure = 3
+    `  return result
+    ` }
+    ` result.graphs = &[GraphSnapshot{
+    `  owner = ptrcast!(@u8, &b), nodes = b.nodes, checks = b.checks,
+    `  deployment = b.target.macos_deployment_target,
+    ` }]
     `
 
 @hide
 report_invalid_deployment_target proc(runtime io.Io) void ! Error {
-    try io.write_all(io.stderr(runtime), "honey build: executable.macos_deployment_target must be decimal major.minor[.patch], at least 11.0 for Apple Silicon (major <= 65535, minor/patch <= 255); for example \"15.0\"\n")
+    try io.write_all(io.stderr(runtime), "honey build: set_target.macos_deployment_target must be decimal major.minor[.patch], at least 11.0 for Apple Silicon (major <= 65535, minor/patch <= 255); for example \"15.0\"\n")
 }
 
 @hide:file
@@ -319,7 +306,7 @@ select_library proc(config @mut Config, runtime io.Io, paths [][;0]u8, library [
     return .missing_library
 }
 
-@hide:file
+@hide
 report_config_diagnostics proc(runtime io.Io, session @compilation.Compilation, store @diagnostics.Store) void ! Error {
     for store.list.items |diagnostic| {
         try diagnostics.render(io.stderr(runtime), compilation.source_files(session), diagnostic, "build config")
@@ -328,10 +315,8 @@ report_config_diagnostics proc(runtime io.Io, session @compilation.Compilation, 
 
 @hide:file
 ConfigDeclarations :: struct {
-    artifacts bool = false
-    checks bool = false
+    configure bool = false
     installation bool = false
-    translate_c bool = false
     lint bool = false
     legacy_config bool = false
 }
@@ -360,12 +345,12 @@ config_declarations proc(allocator mem.Allocator, runtime io.Io, build_path []u8
             else: continue
         }
         declaration_name :: ast.source_text(&tree, name)
-        if mem.eql(declaration_name, "artifacts") result.artifacts = true
-        if mem.eql(declaration_name, "checks") result.checks = true
-        if mem.eql(declaration_name, "installation") result.installation = true
-        if mem.eql(declaration_name, "translate_c") result.translate_c = true
-        if mem.eql(declaration_name, "lint") result.lint = true
-        if (ast.decl_kind(&tree, declaration) == .statement and mem.eql(declaration_name, "config")) result.legacy_config = true
+        if (mem.eql(declaration_name, "configure")) result.configure = true
+        if (mem.eql(declaration_name, "installation")) result.installation = true
+        if (mem.eql(declaration_name, "lint")) result.lint = true
+        if (ast.decl_kind(&tree, declaration) == .statement
+            and (mem.eql(declaration_name, "config") or mem.eql(declaration_name, "artifacts")
+                or mem.eql(declaration_name, "checks") or mem.eql(declaration_name, "translate_c"))) result.legacy_config = true
     }
     return result
 }

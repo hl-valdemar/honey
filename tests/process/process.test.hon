@@ -137,6 +137,12 @@ cancellation_kills_descendants_and_restores_signal_mask test {
     }
 }
 
+owner_hard_death_kills_descendants test {
+    context := support.init("process owner death") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    check_group_cleanup(&context, "KILL") catch |_| { return .expectation_failed }
+}
+
 successful_commands_do_not_leave_descendants_running test {
     context := support.init("process normal completion") catch |_| { return .expectation_failed }
     defer support.deinit(&context)
@@ -166,13 +172,23 @@ check_group_cleanup proc(context @mut support.Context, signal [;0]u8) void ! sup
         `close($writer);
         `read($reader, my $ready, 1) == 1 or die $!;
         `exit 0 if $ARGV[2] eq 'EXIT';
-        `kill($ARGV[2], getppid()) == 1 or die $! if length($ARGV[2]);
+        `kill($ARGV[2], $ENV{HONEY_PROCESS_TEST_OWNER}) == 1 or die $! if length($ARGV[2]);
         `sleep 60;
         `waitpid($child, 0);
         `exit 20;
         ,
         lock_path, group_path, signal,
     ]
+    try check_cleanup(context, arguments[..], signal, lock_path, group_path, {
+        process_group = true, timeout_seconds = (if (signal.len == 0) 1 else 3),
+    }, 0)
+}
+
+@hide:file
+check_cleanup proc(
+    context @mut support.Context, arguments [][;0]u8, signal [;0]u8,
+    lock_path, group_path [;0]u8, options process.Options, expected_status i32,
+) void ! support.Error {
     # isolate cancellation so a broken implementation cannot signal the test runner.
     supervisor :: c.fork()
     if (supervisor < 0) return .system_failed
@@ -190,9 +206,19 @@ check_group_cleanup proc(context @mut support.Context, signal [;0]u8) void ! sup
             c._exit(21)
             return .system_failed
         }
-        result :: process.run_with_options(mem.c_allocator, arguments[..], process.Options{
-            process_group = true, timeout_seconds = if (signal.len == 0) 1 else 3,
-        }) catch |err| {
+        owner :: support.number(context, usize(c.getpid())) catch |_| {
+            c._exit(21)
+            return .system_failed
+        }
+        environment :: mem.alloc(process.Env, mem.c_allocator, options.env.len + 1) catch |_| {
+            c._exit(21)
+            return .system_failed
+        }
+        for options.env |entry, index| environment[index] = entry
+        environment[options.env.len] = { name = "HONEY_PROCESS_TEST_OWNER", value = owner }
+        child_options := options
+        child_options.env = environment
+        result :: process.run_with_options(mem.c_allocator, arguments, child_options) catch |err| {
             expected :: if (signal.len == 0) err == .timed_out else err == .interrupted
             after [1]mut c.sigset_t := [0]
             restored :: c.pthread_sigmask(c.SIG_BLOCK, null, after[..].ptr) == 0 and before[0] == after[0]
@@ -200,7 +226,7 @@ check_group_cleanup proc(context @mut support.Context, signal [;0]u8) void ! sup
             c._exit(exit_status)
             return .system_failed
         }
-        if (mem.eql(signal, "EXIT") and result == 0) {
+        if ((mem.eql(signal, "EXIT") or mem.eql(signal, "STANDALONE")) and result == expected_status) {
             after [1]mut c.sigset_t := [0]
             restored :: c.pthread_sigmask(c.SIG_BLOCK, null, after[..].ptr) == 0 and before[0] == after[0]
             exit_status c_int :: if (restored) 0 else 22
@@ -233,16 +259,20 @@ check_group_cleanup proc(context @mut support.Context, signal [;0]u8) void ! sup
         if (waited < 0 and c.__error()?^ != c.EINTR) return .system_failed
         _ = c.usleep(1000)
     }
-    try support.expect(context, completed and status[0] == 0, "process timeout/cancellation outcome differs")
+    expected :: if (mem.eql(signal, "KILL")) c_int(9) else c_int(0)
+    try support.expect(context, completed and status[0] == expected, "process timeout/cancellation outcome differs")
+    try expect_lock_released(context, lock_path)
+    passed = true
+}
+
+@hide:file
+expect_lock_released proc(context @mut support.Context, lock_path [;0]u8) void ! support.Error {
     try support.expect(context, mem.eql(try support.read(context, lock_path), "ready"), "descendant did not acquire its lock")
     descriptor :: c.open(ptrcast!(lock_path.ptr), c.O_RDWR)
     if (descriptor < 0) return .system_failed
     defer _ = c.close(descriptor)
     for 0..usize(1000) |_| {
-        if (c.flock(descriptor, 6) == 0) {
-            passed = true
-            return
-        }
+        if (c.flock(descriptor, 6) == 0) return
         _ = c.usleep(1000)
     }
     try support.expect(context, false, "descendant still holds its lock after timeout/cancellation")
@@ -253,4 +283,305 @@ cleanup_group proc(context @mut support.Context, group_path [;0]u8) void {
     bytes :: support.read(context, group_path) catch |_| { return }
     group :: strconv.parse_int(c_int, bytes) catch |_| { return }
     if (group > 0) _ = c.kill(-group, c.SIGKILL)
+}
+
+nested_timeouts_release_locks_before_wrappers_continue_after_session_changes test {
+    for ["INHERITED", "SESSION"] |mode| {
+        context := support.init("nested process timeout") catch |_| { return .expectation_failed }
+        defer support.deinit(&context)
+        check_nested_timeout(&context, mode) catch |_| { return .expectation_failed }
+    }
+}
+
+@hide:file
+check_nested_timeout proc(context @mut support.Context, mode [;0]u8) void ! support.Error {
+    project :: try support.path(context, context.temporary, "project")
+    try support.directory(context, project)
+    for ["std", "ffi"] |package| {
+        try support.symlink(context, try support.path(context, context.root, package), try support.path(context, project, package))
+    }
+    _ = try support.put(context, project, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    try build.check(b, { name = "inner", command = {
+        `        tool = build.external("/usr/bin/perl"),
+        `        args = &[build.arg("worker.pl")], timeout_seconds = 1,
+        `    } })
+        `}
+        `
+    )
+    lock_path :: try support.path(context, project, "worker.lock")
+    group_path :: try support.path(context, project, "worker.group")
+    _ = try support.put(context, project, "worker.pl",
+        `open(my $group, '>', 'worker.group') or die $!;
+        `print $group getpgrp(0); close($group) or die $!;
+        `pipe(my $reader, my $writer) or die $!;
+        `my $child = fork(); defined($child) or die $!;
+        `if (!$child) {
+        `    close($reader);
+        `    open(my $lock, '>', 'worker.lock') or die $!;
+        `    flock($lock, 2) or die $!; syswrite($lock, 'ready') == 5 or die $!;
+        `    syswrite($writer, 'r') == 1 or die $!; close($writer);
+        `    sleep 60; exit 19;
+        `}
+        `close($writer); read($reader, my $ready, 1) == 1 or die $!;
+        `sleep 60;
+        `
+    )
+    wrapper :: try support.put(context, project, "wrapper.pl",
+        `use POSIX ();
+        `if ($ARGV[1] eq 'SESSION') {
+        `    my $child = fork(); defined($child) or die $!;
+        `    if ($child) { waitpid($child, 0); exit($? >> 8); }
+        `    POSIX::setsid() >= 0 or die $!;
+        `}
+        `open(STDOUT, '>', 'inner.stdout') or die $!;
+        `open(STDERR, '>', 'inner.stderr') or die $!;
+        `system($ARGV[0], 'check', 'inner');
+        `exit 10 unless $? == 256;
+        `open(my $lock, '+<', 'worker.lock') or die $!;
+        `for (1..1000) {
+        `    if (flock($lock, 6)) { exit 0; }
+        `    select(undef, undef, undef, 0.001);
+        `}
+        `exit 11;
+        `
+    )
+    arguments [4][;0]u8 :: ["/usr/bin/perl", wrapper, context.compiler, mode]
+    passed := false
+    defer { if (!passed) cleanup_group(context, group_path) }
+    status :: process.run_with_options(mem.c_allocator, arguments[..], {
+        cwd = project, process_group = true, timeout_seconds = 5,
+    }) catch |_| { return .expectation_failed }
+    try support.expect(context, status == 0, "nested timeout leaves a locked worker while its wrapper continues")
+    try expect_lock_released(context, lock_path)
+    passed = true
+}
+
+nested_clang_retains_outer_cleanup_on_cancellation_and_wrapper_exit test {
+    for ["INT", "TERM", "EXIT"] |signal| {
+        context := support.init("nested Clang cleanup") catch |_| { return .expectation_failed }
+        defer support.deinit(&context)
+        check_clang_cleanup(&context, signal) catch |_| { return .expectation_failed }
+    }
+}
+
+standalone_translation_cancellation_kills_clang_descendants test {
+    context := support.init("standalone Clang cleanup") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    check_clang_cleanup(&context, "STANDALONE") catch |_| { return .expectation_failed }
+}
+
+support_supervisor_timeout_kills_nested_clang test {
+    context := support.init("support Clang cleanup") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    check_clang_cleanup(&context, "SUPPORT") catch |_| { return .expectation_failed }
+}
+
+@hide:file
+check_clang_cleanup proc(context @mut support.Context, signal [;0]u8) void ! support.Error {
+    project :: try support.path(context, context.temporary, "project")
+    try support.directory(context, try support.path(context, project, "source"))
+    _ = try support.put(context, project, "build.hon", "# project-root marker\n")
+    header :: try support.put(context, project, "api.h", "typedef int Value;\n")
+    lock_path :: try support.path(context, context.temporary, "Clang lock")
+    group_path :: try support.path(context, context.temporary, "Clang group")
+    clang :: try support.put(context, context.temporary, "clang",
+        `#!/usr/bin/perl
+        `$SIG{INT} = 'IGNORE'; $SIG{TERM} = 'IGNORE';
+        `open(my $group, '>', $ENV{HONEY_PROCESS_TEST_GROUP}) or die $!;
+        `print $group getpgrp(0); close($group) or die $!;
+        `open(my $lock, '>', $ENV{HONEY_PROCESS_TEST_LOCK}) or die $!;
+        `flock($lock, 2) or die $!;
+        `syswrite($lock, 'ready') == 5 or die $!;
+        `kill('TERM', $ENV{HONEY_PROCESS_TEST_COMPILER}) == 1 or die $! if $ENV{HONEY_PROCESS_TEST_MODE} eq 'STANDALONE';
+        `sleep 60;
+        `
+    )
+    executable :: try support.run(context, ["/bin/chmod", "700", clang], {})
+    try support.expect_result(context, executable, 0, "", "")
+    environment [3]process.Env :: [
+        { name = "HONEY_PROCESS_TEST_LOCK", value = lock_path },
+        { name = "HONEY_PROCESS_TEST_GROUP", value = group_path },
+        { name = "HONEY_PROCESS_TEST_MODE", value = signal },
+    ]
+    if (mem.eql(signal, "SUPPORT")) {
+        passed := false
+        defer { if (!passed) cleanup_group(context, group_path) }
+        arguments [18][;0]u8 :: [
+            "/usr/bin/perl", "-e",
+            "@ENV{qw(HONEY_PROCESS_TEST_LOCK HONEY_PROCESS_TEST_GROUP HONEY_PROCESS_TEST_MODE)} = splice(@ARGV, 0, 3); exec @ARGV; die $!",
+            lock_path, group_path, signal,
+            context.compiler, "translate-c", "api", "--project", project,
+            "--target", "arm64-apple-macos11", "--header", header, "--all", "--clang", clang,
+        ]
+        _ = support.run(context, arguments[..], { timeout_seconds = 1, ready_file = lock_path }) catch |err| {
+            if (err != .timed_out) return err
+            try expect_lock_released(context, lock_path)
+            passed = true
+            return
+        }
+        return .expectation_failed
+    }
+    if (mem.eql(signal, "STANDALONE")) {
+        arguments [15][;0]u8 :: [
+            "/usr/bin/perl", "-e", "$ENV{HONEY_PROCESS_TEST_COMPILER} = $$; exec @ARGV; die $!",
+            context.compiler, "translate-c", "api", "--project", project,
+            "--target", "arm64-apple-macos11", "--header", header, "--all", "--clang", clang,
+        ]
+        return try check_cleanup(context, arguments[..], signal, lock_path, group_path, {
+            env = environment[..], timeout_seconds = 3,
+        }, 1)
+    }
+    arguments [8][;0]u8 :: [
+        "/usr/bin/perl", "-e",
+        `my $child = fork(); defined($child) or die $!;
+        `if (!$child) {
+        `    exec $ARGV[1], 'translate-c', 'api', '--project', $ARGV[2],
+        `        '--target', 'arm64-apple-macos11', '--header', $ARGV[3], '--all', '--clang', $ARGV[4];
+        `    die $!;
+        `}
+        `for (1..2000) {
+        `    last if -s $ENV{HONEY_PROCESS_TEST_LOCK};
+        `    select(undef, undef, undef, 0.001);
+        `}
+        `die 'Clang did not acquire its lock' unless -s $ENV{HONEY_PROCESS_TEST_LOCK};
+        `exit 0 if $ARGV[0] eq 'EXIT';
+        `kill($ARGV[0], $ENV{HONEY_PROCESS_TEST_OWNER}) == 1 or die $!;
+        `sleep 60;
+        ,
+        signal, context.compiler, project, header, clang,
+    ]
+    try check_cleanup(context, arguments[..], signal, lock_path, group_path, {
+        env = environment[..], process_group = true, timeout_seconds = 3,
+    }, 0)
+}
+
+grouped_launch_preserves_streams_and_survives_concurrent_native_spawns test {
+    context := support.init("guarded launch boundaries") catch |_| { return .expectation_failed }
+    defer support.deinit(&context)
+    for ["std", "ffi"] |package| {
+        support.symlink(&context, support.path(&context, context.root, package) catch |_| { return .expectation_failed }, support.path(&context, context.temporary, package) catch |_| { return .expectation_failed }) catch |_| { return .expectation_failed }
+    }
+    _ = support.put(&context, context.temporary, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    _ = try build.executable(b, { name = "probe", default = true, source = "source", links = &["probe.c"] })
+        `}
+        `
+    ) catch |_| { return .expectation_failed }
+    _ = support.put(&context, context.temporary, "probe.c",
+        `#include <pthread.h>
+        `#include <stdatomic.h>
+        `#include <spawn.h>
+        `#include <crt_externs.h>
+        `#include <sys/wait.h>
+        `#include <fcntl.h>
+        `#include <unistd.h>
+        `#include <errno.h>
+        `static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        `static pthread_t thread;
+        `static atomic_int running, callbacks;
+        `static int descriptors[100], note;
+        `static void prepare(void) { pthread_mutex_lock(&lock); atomic_fetch_add(&callbacks, 1); }
+        `static void parent(void) { pthread_mutex_unlock(&lock); }
+        `static void child(void) {
+        `    char text[32]; unsigned n = sizeof(text); unsigned pid = getpid();
+        `    do { text[--n] = '0' + pid % 10; pid /= 10; } while (pid);
+        `    (void)write(note, text + n, sizeof(text) - n);
+        `}
+        `static void *spawn_others(void *unused) {
+        `    (void)unused;
+        `    while (atomic_load(&running)) {
+        `        pid_t pid; char *args[] = { "true", 0 };
+        `        if (!posix_spawn(&pid, "/usr/bin/true", 0, 0, args, *_NSGetEnviron()))
+        `            while (waitpid(pid, 0, 0) < 0 && errno == EINTR) {}
+        `        usleep(10000);
+        `    }
+        `    return 0;
+        `}
+        `int begin_probe(const char *path) {
+        `    note = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        `    if (note < 0) return 1;
+        `    for (unsigned i = 0; i < 100; ++i) {
+        `        descriptors[i] = open("/dev/null", O_RDONLY);
+        `        if (descriptors[i] < 0) return 2;
+        `    }
+        `    if (pthread_atfork(prepare, parent, child)) return 3;
+        `    atomic_store(&running, 1);
+        `    return pthread_create(&thread, 0, spawn_others, 0);
+        `}
+        `int finish_probe(void) {
+        `    atomic_store(&running, 0); pthread_join(thread, 0);
+        `    for (unsigned i = 0; i < 100; ++i) close(descriptors[i]);
+        `    close(note);
+        `    return atomic_load(&callbacks);
+        `}
+        `
+    ) catch |_| { return .expectation_failed }
+    _ = support.put(&context, context.temporary, "source/main.hon",
+        `import "@std/process"
+        `import "@std/mem"
+        `import "@ffi/c"
+        `begin_probe c_func(_ *c_char) c_int
+        `finish_probe c_func() c_int
+        `deadline proc() i32 {
+        `    args [2][;0]u8 :: ["/bin/sleep", "60"]
+        `    _ = process.run_with_options(mem.c_allocator, args[..], { process_group = true, timeout_seconds = 1 }) catch |err| {
+        `        return if (err == .timed_out) 0 else 10
+        `    }
+        `    return 11
+        `}
+        `main proc(init process.Init) i32 {
+        `    if (init.args.len != 3) return 2
+        `    mode :: init.args[1]
+        `    if mem.eql(mode, "native") {
+        `        if (begin_probe(ptrcast!(init.args[2].ptr)) != 0) return 3
+        `        result :: deadline()
+        `        if (finish_probe() != 0) return 4
+        `        return result
+        `    }
+        `    if mem.eql(mode, "closed") {
+        `        _ = c.close(4)
+        `        args [4][;0]u8 :: ["/usr/bin/perl", "-e", "open(my $f, '>', $ARGV[0]) or die $!; print $f getpgrp(0); close($f); sleep 60;", init.args[2]]
+        `        _ = process.run_with_options(mem.c_allocator, args[..], { stdout = 4, process_group = true, timeout_seconds = 1 }) catch |err| {
+        `            return if (err == .spawn_failed) 0 else 5
+        `        }
+        `        return 6
+        `    }
+        `    if mem.eql(mode, "path") {
+        `        args [1][;0]u8 :: ["true"]
+        `        return process.run_with_options(mem.c_allocator, args[..], { process_group = true }) catch |_| { return 7 }
+        `    }
+        `    groups [2]bool :: [false, true]
+        `    for groups |grouped| {
+        `        input :: mem.eql(mode, "input")
+        `        if (input and c.lseek(0, 0, c.SEEK_SET) < 0) return 8
+        `        script :: if (input) "read(STDIN, my $v, 1) == 1 or exit 9; print STDOUT $v;" else "$| = 1; print STDOUT qq(out\\n); print STDERR qq(err\\n);"
+        `        args [3][;0]u8 :: ["/usr/bin/perl", "-e", script]
+        `        status :: process.run_with_options(mem.c_allocator, args[..], { stdout = if (input) 0 else 2, process_group = grouped }) catch |_| { return 12 }
+        `        if (status != 0) return status
+        `    }
+        `    return 0
+        `}
+        `
+    ) catch |_| { return .expectation_failed }
+    built :: support.run(&context, [context.compiler, "build"], { cwd = context.temporary }) catch |_| { return .expectation_failed }
+    support.expect_result(&context, built, 0, "", "") catch |_| { return .expectation_failed }
+    program :: support.path(&context, context.temporary, "build/probe") catch |_| { return .expectation_failed }
+    group_path :: support.path(&context, context.temporary, "guard.group") catch |_| { return .expectation_failed }
+    defer cleanup_group(&context, group_path)
+    streams :: support.run(&context, [program, "streams", group_path], {}) catch |_| { return .expectation_failed }
+    support.expect_result(&context, streams, 0, "", "out\nerr\nout\nerr\n") catch |_| { return .expectation_failed }
+    input :: support.run(&context, [program, "input", group_path], { input = "z" }) catch |_| { return .expectation_failed }
+    support.expect_result(&context, input, 0, "", "") catch |_| { return .expectation_failed }
+    for ["closed", "native"] |mode| {
+        result :: support.run(&context, [program, mode, group_path], { timeout_seconds = 8 }) catch |_| { return .expectation_failed }
+        support.expect_result(&context, result, 0, "", "") catch |_| { return .expectation_failed }
+    }
+    loop :: support.path(&context, context.temporary, "true") catch |_| { return .expectation_failed }
+    support.symlink(&context, "true", loop) catch |_| { return .expectation_failed }
+    search :: support.concat(&context, ["PATH=", context.temporary, ":/usr/bin"]) catch |_| { return .expectation_failed }
+    looked_up :: support.run(&context, ["/usr/bin/env", search, program, "path", group_path], {}) catch |_| { return .expectation_failed }
+    support.expect_result(&context, looked_up, 0, "", "") catch |_| { return .expectation_failed }
 }

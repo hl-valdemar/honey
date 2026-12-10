@@ -26,8 +26,9 @@ def run(evidence, label, *command, cwd=ROOT, expected=0, env=None, echo=True, ow
     record = {"argv": command, "cwd": str(cwd), "expected_status": expected}
     (evidence / (label + ".json")).write_text(json.dumps(record, indent=2) + "\n")
     print(f"+ [{cwd}] {shlex.join(command)}", flush=True)
+    environment = (os.environ if env is None else env).copy()
     with (evidence / (label + ".stdout")).open("wb") as stdout, (evidence / (label + ".stderr")).open("wb") as stderr:
-        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=own_group)
+        process = subprocess.Popen(command, cwd=cwd, env=environment, stdout=stdout, stderr=stderr, start_new_session=own_group)
         try:
             status = process.wait(timeout=300)
         except BaseException:

@@ -6,10 +6,14 @@ import "@std/io"
 import "@std/process"
 import "@std/strconv"
 import "@std/sort"
-import "@source/project"
+import "@source/compilation"
+import "@source/ast"
+import "@source/diagnostics"
+import "@source/strpool"
+import "@source/loader"
 
 Failure :: enum { invalid_options, clang_failed, invalid_clang_output, unsupported_declaration, conflicting_declaration, unsafe_output, filesystem_failed }
-Error :: alias (Failure | mem.AllocError | fs.ReadFileError | io.WriteError | io.OpenError | io.CloseError | process.RunError)
+Error :: alias (Failure | mem.AllocError | fs.ReadFileError | io.WriteError | io.OpenError | io.CloseError | process.RunError | loader.Error)
 
 @hide:file
 Storage :: struct { allocator mem.Allocator, owned arraylist.ArrayList([]mut u8) }
@@ -120,6 +124,17 @@ package_name proc(text []u8) bool {
     return true
 }
 @hide:file
+reserved_package proc(text []u8) bool {
+    if (text.len == 1) return text[0] == 'c' or text[0] == 'C'
+    reserved :: "__c_types"
+    if (text.len != reserved.len) return false
+    for text |byte, index| {
+        lower :: if (byte >= 'A' and byte <= 'Z') byte + u8(32) else byte
+        if (lower != reserved[index]) return false
+    }
+    return true
+}
+@hide:file
 escaped proc(storage @mut Storage, name []u8) []u8 ! Error {
     if (!identifier(name)) return .unsupported_declaration
     keywords [70][]u8 :: ["proc", "c_func", "null", "undefined", "return", "yield", "break", "continue", "unreachable", "try", "catch", "orelse", "defer", "errdefer", "if", "for", "inline", "else", "while", "true", "false", "and", "or", "xor", "mut", "struct", "c_struct", "opaque", "enum", "union", "distinct", "alias", "match", "import", "test", "int", "float", "bool", "string", "void", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "uint", "isize", "usize", "anyopaque", "c_char", "c_schar", "c_uchar", "c_short", "c_ushort", "c_int", "c_uint", "c_long", "c_ulong", "c_longlong", "c_ulonglong", "c_float", "c_double", "c_longdouble", "type", "noreturn"]
@@ -183,14 +198,6 @@ make_directory proc(storage @mut Storage, path []u8) void ! Error {
     if (c.__error()?^ == c.EEXIST and try fs.kind(storage.allocator, path) == .directory) return
     return .filesystem_failed
 }
-@hide:file
-posix_spawn_file_actions_init c_func(actions ?*mut c.posix_spawn_file_actions_t) c_int
-@hide:file
-posix_spawn_file_actions_destroy c_func(actions ?*mut c.posix_spawn_file_actions_t) c_int
-@hide:file
-posix_spawn_file_actions_adddup2 c_func(actions ?*mut c.posix_spawn_file_actions_t, source, destination c_int) c_int
-@hide:file
-posix_spawn_file_actions_addclose c_func(actions ?*mut c.posix_spawn_file_actions_t, descriptor c_int) c_int
 
 @hide:file
 Temporary :: struct { descriptor c_int, path [;0]u8 }
@@ -209,27 +216,16 @@ remove_temporary proc(file Temporary) void {
 
 @hide:file
 capture proc(storage @mut Storage, runtime io.Io, arguments [][;0]u8) []u8 ! Error {
-    if (arguments.len == 0 or arguments[0].len == 0) return .invalid_options
-    if (arguments.len == maxval!(usize)) return .out_of_memory
-    for (arguments) |argument| {
-        for (argument) |byte| { if (byte == 0) return .invalid_options }
-    }
     output :: try temporary(storage)
     defer remove_temporary(output)
-    actions [1]mut c.posix_spawn_file_actions_t := [null]
-    if (posix_spawn_file_actions_init(actions[..].ptr) != 0) return .filesystem_failed
-    defer _ = posix_spawn_file_actions_destroy(actions[..].ptr)
-    if (posix_spawn_file_actions_adddup2(actions[..].ptr, output.descriptor, 1) != 0) return .filesystem_failed
-    if (posix_spawn_file_actions_addclose(actions[..].ptr, output.descriptor) != 0) return .filesystem_failed
-    argv :: try mem.alloc(?*mut c_char, storage.allocator, arguments.len + 1)
-    defer mem.free(storage.allocator, argv)
-    for arguments |argument, i| argv[i] = ptrcast!(constcast!(argument).ptr)
-    argv[arguments.len] = null
-    pid [1]mut c_int := [0]
-    if (c.posix_spawnp(pid[..].ptr, ptrcast!(arguments[0].ptr), actions[..].ptr, null, argv.ptr, c._NSGetEnviron()?^) != 0) return .spawn_failed
-    status [1]mut c_int := [0]
-    while (c.waitpid(pid[0], status[..].ptr, 0) < 0) { if (c.__error()?^ != c.EINTR) return .wait_failed }
-    if (status[0] != 0) return .clang_failed
+    status :: process.run_with_options(storage.allocator, arguments, {
+        process_group = true,
+        stdout = output.descriptor,
+    }) catch |err| {
+        if (err == .invalid_arguments) return .invalid_options
+        return err
+    }
+    if (status != 0) return .clang_failed
     return try read_text(storage, runtime, output.path)
 }
 
@@ -376,6 +372,7 @@ qual_type proc(json @Json, node usize) []u8 { return json_text(json, property(js
 Options :: struct {
     name []u8 = ""
     project []u8 = "."
+    destination []u8 = ""
     target []u8 = ""
     clang [;0]u8 = "clang"
     sysroot []u8 = ""
@@ -387,87 +384,27 @@ Options :: struct {
     omit_prefix [][]u8 = &[]
 }
 
-#! CLI entry point; accepts the complete process argument vector, including translate-c.
-#! prints actionable errors, returns 0 on success, 1 on translation failure, 2 on invalid options.
-#! all temporary and generated text is released before returning.
-command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 {
-    storage := storage_init(allocator)
-    defer storage_deinit(&storage)
-    return command_inner(&storage, runtime, args) catch |err| {
-        message []u8 :: match err {
-            .invalid_options: "invalid options; use: honey translate-c <name> --header <header> (--all | --symbol <declaration>) [--target <target>] [--project <directory>] [-I <directory>] [-D <definition>] [--sysroot <directory>] [--clang <executable>] (repeat header/symbol/-I/-D)"
-            .clang_failed: "Clang rejected the headers or selected constant; see its diagnostic above"
-            .invalid_clang_output: "cannot decode Clang output; use a Clang installation supporting -ast-dump=json"
-            .unsupported_declaration: "selected declaration or required type is unsupported; see diagnostic above"
-            .conflicting_declaration: "conflicting binding names or incompatible C declarations across binding packages; see diagnostic above"
-            .unsafe_output: "refusing to overwrite an unowned or modified generated file; restore its exact generated contents or choose a fresh package/project"
-            .spawn_failed: "cannot start Clang; install Clang or specify --clang"
-            .wait_failed: "cannot wait for Clang"
-            .out_of_memory: "out of memory"
-            else: "cannot access binding inputs or outputs (check paths and permissions)"
-        }
-        io.print("translate-c: {s}\n", io.stderr(runtime), {message}) catch |_| {}
-        return if (err == .invalid_options) 2 else 1
+#! shared diagnostics for standalone export and build-graph translation.
+failure_message proc(err Error) []u8 {
+    return match err {
+        .invalid_options: "invalid options; use: honey translate-c <name> --header <header> (--all | --symbol <declaration>) [--omit-prefix <prefix>] [--target <target>] [--project <directory>] [-I <directory>] [-D <definition>] [--sysroot <directory>] [--clang <executable>] (repeat header/symbol/omit-prefix/-I/-D)"
+        .clang_failed: "Clang rejected the headers or selected constant; see its diagnostic above"
+        .invalid_clang_output: "cannot decode Clang output; use a Clang installation supporting -ast-dump=json"
+        .unsupported_declaration: "selected declaration or required type is unsupported; see diagnostic above"
+        .conflicting_declaration: "conflicting binding names or incompatible C declarations across binding packages; see diagnostic above"
+        .unsafe_output: "refusing to overwrite an unowned or modified generated file; restore its exact generated contents or choose a fresh package/project"
+        .spawn_failed: "cannot start Clang; install Clang or specify --clang"
+        .wait_failed: "cannot wait for Clang"
+        .interrupted: "Clang generation was interrupted"
+        .timed_out: "Clang generation timed out"
+        .out_of_memory: "out of memory"
+        else: "cannot access binding inputs or outputs (check paths and permissions)"
     }
 }
 
-@hide:file
-command_inner proc(storage @mut Storage, runtime io.Io, args process.Args) i32 ! Error {
-    if (args.len < 3) return .invalid_options
-    options := Options{ name = args[2] }
-    has_target := false
-    headers := arraylist.init([]u8, storage.allocator)
-    defer arraylist.deinit(&headers)
-    symbols := arraylist.init([]u8, storage.allocator)
-    defer arraylist.deinit(&symbols)
-    includes := arraylist.init([]u8, storage.allocator)
-    defer arraylist.deinit(&includes)
-    defines := arraylist.init([]u8, storage.allocator)
-    defer arraylist.deinit(&defines)
-    cursor := usize(3)
-    while (cursor < args.len) {
-        flag :: args[cursor]
-        cursor += 1
-        if (mem.eql(flag, "--all")) {
-            options.all = true
-            continue
-        }
-        if (cursor == args.len) return .invalid_options
-        argument :: args[cursor]
-        cursor += 1
-        if mem.eql(flag, "--header") try arraylist.append(&headers, argument)
-        else if mem.eql(flag, "--symbol") try arraylist.append(&symbols, argument)
-        else if mem.eql(flag, "-I") try arraylist.append(&includes, argument)
-        else if mem.eql(flag, "-D") try arraylist.append(&defines, argument)
-        else if mem.eql(flag, "--project") options.project = argument
-        else if (mem.eql(flag, "--target")) {
-            if (argument.len == 0) return .invalid_options
-            options.target = argument
-            has_target = true
-        } else if mem.eql(flag, "--clang") options.clang = argument
-        else if mem.eql(flag, "--sysroot") options.sysroot = argument
-        else return .invalid_options
-    }
-    options.headers = headers.items
-    options.symbols = symbols.items
-    options.includes = includes.items
-    options.defines = defines.items
-    config := project.load_config(storage.allocator, runtime, options.project, !has_target, false) catch |_| {
-        try io.write_all(io.stderr(runtime), "translate-c: cannot read project settings; fix build.hon (or supply --target if no config is declared)\n")
-        return .invalid_options
-    }
-    defer project.deinit_config(&config)
-    if (!has_target) options.target = config.target
-    for config.translate_c |rule| {
-        if mem.eql(rule.name, options.name) options.omit_prefix = rule.omit_prefix
-    }
-    try generate_inner(storage, runtime, options)
-    return 0
-}
-
-#! generate ffi/<name>/bindings.hon and the shared ffi/__c_types module beside source/.
+#! generate packages and shared C declarations in `options.destination`, or project ffi/ when empty.
 #! package names retain their spelling and accept identifier characters plus hyphens.
-#! `options.project` must contain source/ and a build.hon/build.bro project-root marker.
+#! `options.project` needs a build.hon/build.bro marker; standalone export additionally requires source/.
 #! errors never authorize replacing handwritten or edited output. inputs are borrowed until return.
 #! generated declarations do not imply ownership, lifetime, callback threading or library initialization contracts.
 generate proc(allocator mem.Allocator, runtime io.Io, options Options) void ! Error {
@@ -522,7 +459,7 @@ c_string_literal proc(storage @mut Storage, text []u8) []u8 ! Error {
 
 @hide:file
 generate_inner proc(storage @mut Storage, runtime io.Io, options Options) void ! Error {
-    if (!package_name(options.name) or mem.eql(options.name, "c") or mem.eql(options.name, "__c_types")) return .invalid_options
+    if (!package_name(options.name) or reserved_package(options.name)) return .invalid_options
     for (options.omit_prefix) |part| {
         if (!identifier(part)) return .invalid_options
     }
@@ -532,7 +469,7 @@ generate_inner proc(storage @mut Storage, runtime io.Io, options Options) void !
         return .invalid_options
     }
     source_parts [2][]u8 :: [options.project, "/source"]
-    if (try fs.kind(storage.allocator, try join(storage, source_parts[..])) != .directory) {
+    if (options.destination.len == 0 and try fs.kind(storage.allocator, try join(storage, source_parts[..])) != .directory) {
         try io.write_all(io.stderr(runtime), "translate-c: --project must contain source/ (run honey init first)\n")
         return .invalid_options
     }
@@ -783,7 +720,7 @@ lookup_type proc(context @Context, name []u8, expected []u8) ?usize {
 @hide:file
 assign_record_names proc(context @mut Context) void ! Error {
     storage :: context.storage
-    shared_parts [2][]u8 :: [context.options.project, "/ffi/__c_types"]
+    shared_parts [2][]u8 :: [try output_root(storage, context.options), "/__c_types"]
     previous :: try read_manifest(context, try join(storage, shared_parts[..]))
     defer {
         if (previous) |saved| {
@@ -2191,13 +2128,13 @@ merge_manifest proc(context @Context, parsed @Json, common, symbols @mut arrayli
     }
 }
 @hide:file
-atomic_write proc(context @Context, path [;0]u8, text []u8) void ! Error {
+atomic_write proc(storage @mut Storage, runtime io.Io, path [;0]u8, text []u8) void ! Error {
     parts [2][]u8 :: [path, ".tmp-XXXXXX"]
-    temporary_path :: try join(context.storage, parts[..])
+    temporary_path :: try join(storage, parts[..])
     descriptor :: c.mkstemp(ptrcast!(constcast!(temporary_path).ptr))
     if (descriptor < 0) return .filesystem_failed
     defer _ = c.unlink(ptrcast!(temporary_path.ptr))
-    file :: io.File{ io = context.runtime, handle = io.Handle{ file_desc = descriptor } }
+    file :: io.File{ io = runtime, handle = io.Handle{ file_desc = descriptor } }
     closing := false
     defer { if (!closing) io.close(file) catch |_| {} }
     try io.write_all(io.writer(file), text)
@@ -2207,12 +2144,195 @@ atomic_write proc(context @Context, path [;0]u8, text []u8) void ! Error {
     if (c.rename(ptrcast!(temporary_path.ptr), ptrcast!(path.ptr)) != 0) return .filesystem_failed
 }
 @hide:file
+output_root proc(storage @mut Storage, options Options) [;0]u8 ! Error {
+    if (options.destination.len != 0) return try join(storage, &[options.destination])
+    return try join(storage, &[options.project, "/ffi"])
+}
+
+@hide:file
+private_root proc(storage @mut Storage, project_root, destination []u8) void ! Error {
+    resolved :: try fs.canonical(storage.allocator, destination)
+    defer mem.free(storage.allocator, resolved)
+    project_path :: try fs.canonical(storage.allocator, project_root)
+    defer mem.free(storage.allocator, project_path)
+    vendored :: try join(storage, &[project_path, "/ffi"])
+    if (mem.eql(resolved, vendored) or prefix(resolved, try join(storage, &[vendored, "/"]))) return .unsafe_output
+    if (try fs.kind(storage.allocator, vendored) == .directory) {
+        actual :: try fs.canonical(storage.allocator, vendored)
+        defer mem.free(storage.allocator, actual)
+        if (mem.eql(resolved, actual) or prefix(resolved, try join(storage, &[actual, "/"]))) return .unsafe_output
+    }
+}
+
+#! copy handwritten Honey files into an owned private package; never import old generated output.
+#! inputs are borrowed; all temporary storage is released before returning.
+prepare_companions proc(
+    allocator mem.Allocator, runtime io.Io, project_root, ffi_root, name []u8,
+) void ! Error {
+    if (!package_name(name) or reserved_package(name) or ffi_root.len == 0) return .invalid_options
+    storage := storage_init(allocator)
+    defer storage_deinit(&storage)
+    _ = try regular_or_missing(&storage, ffi_root, true)
+    try make_directory(&storage, ffi_root)
+    try private_root(&storage, project_root, ffi_root)
+    try copy_companions(&storage, runtime, project_root, ffi_root, name)
+    try copy_companions(&storage, runtime, project_root, ffi_root, "__c_types")
+}
+
+@hide:file
+copy_companions proc(storage @mut Storage, runtime io.Io, project_root, ffi_root, name []u8) void ! Error {
+    source :: try join(storage, &[project_root, "/ffi/", name])
+    if (try fs.kind(storage.allocator, source) == .missing) return
+    destination :: try join(storage, &[ffi_root, "/", name])
+    _ = try regular_or_missing(storage, destination, true)
+    files := try loader.source_files(storage.allocator, source, true)
+    defer {
+        for files.items |path| mem.free(storage.allocator, path)
+        arraylist.deinit(&files)
+    }
+    manifest_path :: try join(storage, &[source, "/.honey-cimport"])
+    owned := false
+    if (try fs.kind(storage.allocator, manifest_path) == .file) {
+        parsed := try json_parse(storage, try read_text(storage, runtime, manifest_path))
+        defer arraylist.deinit(&parsed.nodes)
+        if (!mem.eql(json_text(&parsed, 1, "generator"), "honey-cimport-2")) return .unsafe_output
+        owned = true
+    }
+    for files.items |path| {
+        filename :: path[source.len + 1..]
+        if (mem.eql(filename, "bindings.hon")) {
+            if (!owned) return .unsafe_output
+            continue
+        }
+        target :: try join(storage, &[destination, "/", filename])
+        if (try regular_or_missing(storage, target, false)) {
+            if (!mem.eql(try read_text(storage, runtime, target), try read_text(storage, runtime, path))) return .unsafe_output
+        }
+    }
+    try make_directory(storage, destination)
+    for files.items |path| {
+        filename :: path[source.len + 1..]
+        if (mem.eql(filename, "bindings.hon")) continue
+        target :: try join(storage, &[destination, "/", filename])
+        if (!try regular_or_missing(storage, target, false)) try atomic_write(storage, runtime, target, try read_text(storage, runtime, path))
+    }
+}
+
+@hide:file
+check_companions proc(context @Context, directory, generated []u8) void ! Error {
+    parsed := compilation.init(context.storage.allocator)
+    defer compilation.deinit(&parsed)
+    store := diagnostics.init(context.storage.allocator)
+    defer diagnostics.deinit(&store)
+    package :: try compilation.add_package(&parsed)
+    generated_bytes := arraylist.init(u8, context.storage.allocator)
+    defer arraylist.deinit(&generated_bytes)
+    try append_parts(&generated_bytes, &[generated])
+    generated_path :: try join(context.storage, &[directory, "/bindings.hon"])
+    _ = compilation.add_source(
+        &parsed, package, generated_path,
+        &generated_bytes, &store,
+    ) catch |err| {
+        if (err == .out_of_memory) return .out_of_memory
+        try report(context, generated_path, "cannot parse generated declarations")
+        return .conflicting_declaration
+    }
+    if (diagnostics.count(&store) != 0) {
+        try report(context, generated_path, "cannot parse generated declarations")
+        return .conflicting_declaration
+    }
+    files := arraylist.init([]u8, context.storage.allocator)
+    package_directory []u8 := directory
+    if (try fs.kind(context.storage.allocator, directory) != .missing) {
+        package_directory = try keep(context.storage, try fs.canonical(context.storage.allocator, directory))
+        files = try loader.source_files(context.storage.allocator, directory, false)
+    }
+    defer {
+        for files.items |path| mem.free(context.storage.allocator, path)
+        arraylist.deinit(&files)
+    }
+    names := arraylist.init(Entry, context.storage.allocator)
+    defer arraylist.deinit(&names)
+    for files.items |path| {
+        if (suffix(path, "/bindings.hon")) continue
+        bytes := try fs.read_file(context.storage.allocator, context.runtime, path, 268435456)
+        defer arraylist.deinit(&bytes)
+        _ = compilation.add_source(&parsed, package, path, &bytes, &store) catch |err| {
+            if (err == .out_of_memory) return .out_of_memory
+            try report(context, path, "cannot parse handwritten companion")
+            return .conflicting_declaration
+        }
+        if (diagnostics.count(&store) != 0) {
+            try report(context, path, "cannot parse handwritten companion")
+            return .conflicting_declaration
+        }
+    }
+    for parsed.sources.items |file| {
+        path :: file.path
+        tree :: ast.view(&parsed.builder, file.root)
+        for (0..ast.package_decl_count(&tree)) |index| {
+            declaration :: ast.package_decl(&tree, index)
+            id :: match ast.decl_kind(&tree, declaration) {
+                .statement, .function: ast.name_id(&tree, declaration)
+                .import: import_name: {
+                    imported :: ast.import_decl(&tree, declaration)
+                    if (imported.test_only) continue
+                    if imported.namespace |explicit| yield :import_name explicit
+                    import_path :: ast.source_text(&tree, imported.path)
+                    resolved ?[]u8 :: resolved_import: {
+                        yield :resolved_import loader.resolve(
+                            context.storage.allocator, context.options.project, package_directory,
+                            import_path, context.options.destination,
+                        ) catch |err| {
+                            if (err == .path_failed) yield :resolved_import null
+                            return err
+                        }
+                    }
+                    defer { if resolved |bytes| mem.free(context.storage.allocator, bytes) }
+                    implicit :: compilation.implicit_import_name(&parsed, resolved orelse import_path) catch |err| {
+                        if (err == .out_of_memory) return .out_of_memory
+                        return .conflicting_declaration
+                    }
+                    yield :import_name implicit orelse {
+                        try report(context, path, "invalid handwritten companion import alias")
+                        return .conflicting_declaration
+                    }
+                }
+                else: continue
+            }
+            name :: strpool.get_str(&parsed.strings, id)?
+            if (mem.eql(name, "_") and ast.decl_kind(&tree, declaration) != .import) {
+                name_span :: match ast.decl_kind(&tree, declaration) {
+                    .statement: ast.statement_decl(&tree, declaration).name
+                    .function: ast.function_decl(&tree, declaration).name
+                    else: unreachable
+                }
+                if (mem.eql(ast.source_text(&tree, name_span), "_")) continue
+            }
+            local :: ast.file_local(&tree, declaration) or ast.decl_kind(&tree, declaration) == .import
+            conflict := false
+            for names.items |previous| {
+                if (mem.eql(name, previous.key) and (!local or previous.text.len == 0 or mem.eql(previous.text, path))) conflict = true
+            }
+            if (conflict) {
+                try report(context, name, "handwritten companion conflicts with a generated or handwritten declaration")
+                return .conflicting_declaration
+            }
+            try arraylist.append(&names, Entry{
+                key = try join(context.storage, &[name]),
+                text = if (local) path else "",
+            })
+        }
+    }
+}
+
+@hide:file
 install proc(context @mut Context) void ! Error {
     storage :: context.storage
-    root_parts [2][]u8 :: [context.options.project, "/ffi"]
-    root :: try join(storage, root_parts[..])
+    root :: try output_root(storage, context.options)
     _ = try regular_or_missing(storage, root, true)
     try make_directory(storage, root)
+    if (context.options.destination.len != 0) try private_root(storage, context.options.project, root)
     lock_parts [2][]u8 :: [root, "/.honey-cimport-lock"]
     lock :: try join(storage, lock_parts[..])
     if (c.mkdir(ptrcast!(lock.ptr), 448) != 0) {
@@ -2276,15 +2396,17 @@ install proc(context @mut Context) void ! Error {
     shared_source :: try source_text(storage, merged_common.items, true, context.namespace)
     package_manifest :: try manifest(context, context.options.name, package_source, context.common.items, context.symbols.items)
     shared_manifest :: try manifest(context, "__c_types", shared_source, merged_common.items, merged_symbols.items)
+    try check_companions(context, package, package_source)
+    try check_companions(context, shared, shared_source)
     # All collisions, ownership and modification checks finish before the first output write.
     try make_directory(storage, package)
     try make_directory(storage, shared)
     shared_source_parts [2][]u8 :: [shared, "/bindings.hon"]
-    try atomic_write(context, try join(storage, shared_source_parts[..]), shared_source)
+    try atomic_write(storage, context.runtime, try join(storage, shared_source_parts[..]), shared_source)
     shared_manifest_parts [2][]u8 :: [shared, "/.honey-cimport"]
-    try atomic_write(context, try join(storage, shared_manifest_parts[..]), shared_manifest)
+    try atomic_write(storage, context.runtime, try join(storage, shared_manifest_parts[..]), shared_manifest)
     package_source_parts [2][]u8 :: [package, "/bindings.hon"]
-    try atomic_write(context, try join(storage, package_source_parts[..]), package_source)
+    try atomic_write(storage, context.runtime, try join(storage, package_source_parts[..]), package_source)
     package_manifest_parts [2][]u8 :: [package, "/.honey-cimport"]
-    try atomic_write(context, try join(storage, package_manifest_parts[..]), package_manifest)
+    try atomic_write(storage, context.runtime, try join(storage, package_manifest_parts[..]), package_manifest)
 }

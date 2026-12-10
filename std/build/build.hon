@@ -1,30 +1,16 @@
-#! declarative artifacts and checks for project build.hon; evaluation cannot execute foreign functions.
-#! paths are project-relative; builds never refresh vendored sources.
-Linkage :: enum { automatic, static, shared }
-
-Executable :: struct {
-    source []u8
-    # decimal major.minor[.patch], at least 11.0 for Apple Silicon.
-    macos_deployment_target []u8 = "11.0"
-    libraries [][]u8 = &[]
-    lib_paths [][]u8 = &[]
-    includes [][]u8 = &[]
-    defines [][]u8 = &[]
-    links [][]u8 = &[]
-    frameworks [][]u8 = &[]
-    rpaths [][]u8 = &[]
-    # automatic uses the platform linker search; static/shared select matching library files.
-    linkage Linkage = .automatic
-}
-
-OutputRef :: struct { artifact []u8, path []u8 }
-Ref :: union(enum) {
-    file []u8
-    tree []u8
-    artifact []u8
-    output OutputRef
-}
-Tool :: union(enum) { external []u8, executable Ref }
+#! constructs a bounded, foreign-call-free project graph. retained inputs are copied.
+#! paths are project-relative; defining a node never executes it.
+Error :: enum { invalid_handle, invalid_config, capacity_exceeded }
+Linkage :: enum(u8) { automatic = 0, static = 1, shared = 2 }
+NodeKind :: enum(u8) { executable = 0, generated = 1, bindings = 2 }
+#! identity fields are evaluator internals; obtain handles only from graph constructors.
+Identity :: struct { owner @u8, index usize, kind NodeKind }
+ExecutableRef :: struct { identity Identity }
+GeneratedRef :: struct { identity Identity }
+BindingsRef :: struct { identity Identity }
+OutputRef :: struct { artifact Identity, path []u8 }
+Ref :: union(enum) { file []u8, tree []u8, artifact Identity, output OutputRef }
+Tool :: union(enum) { external []u8, executable ExecutableRef }
 Arg :: union(enum) { text []u8, path Ref, destination void }
 Env :: struct { name []u8, value []u8 }
 Command :: struct {
@@ -34,57 +20,322 @@ Command :: struct {
     env []Env = &[]
     timeout_seconds u32 = 300
 }
-Generate :: struct {
-    command Command
-    inputs []Ref
-    outputs [][]u8
-}
-Producer :: union(enum) { executable Executable, command Generate }
-Artifact :: struct {
+Executable :: struct {
     name []u8
     default bool = false
-    producer Producer
+    source []u8
+    bindings []BindingsRef = &[]
+    libraries [][]u8 = &[]
+    lib_paths [][]u8 = &[]
+    includes [][]u8 = &[]
+    defines [][]u8 = &[]
+    links [][]u8 = &[]
+    frameworks [][]u8 = &[]
+    rpaths [][]u8 = &[]
+    linkage Linkage = .automatic
 }
-Check :: struct {
+Selection :: union(enum) { all void, symbols [][]u8 }
+TranslateC :: struct {
     name []u8
+    default bool = false
+    headers []Ref
+    selection Selection
+    omit_prefix [][]u8 = &[]
+    includes []Ref = &[]
+    defines [][]u8 = &[]
+    clang []u8 = "clang"
+    sysroot []u8 = ""
+}
+Generate :: struct {
+    name []u8
+    default bool = false
     command Command
     inputs []Ref = &[]
+    outputs [][]u8
+}
+Check :: struct { name []u8, command Command, inputs []Ref = &[] }
+Target :: struct { macos_deployment_target []u8 = "11.0" }
+
+GraphNode :: union(enum) { executable Executable, command Generate, translate_c TranslateC }
+GraphCounts :: struct {
+    nodes usize = 0
+    checks usize = 0
+    refs usize = 0
+    args usize = 0
+    env usize = 0
+    texts usize = 0
+    bindings usize = 0
+    bytes usize = 0
+}
+Context :: struct {
+    counting bool = true
+    counts GraphCounts = GraphCounts{}
+    nodes []mut GraphNode = &[]
+    checks []mut Check = &[]
+    refs []mut Ref = &[]
+    args []mut Arg = &[]
+    env []mut Env = &[]
+    texts []mut []u8 = &[]
+    bindings []mut BindingsRef = &[]
+    bytes []mut u8 = &[]
+    target Target = Target{}
+    kind_counts [3]mut usize = [0, 0, 0]
+    # Mach-O deployment versions contain a 16-bit major and 8-bit minor and patch.
+    target_storage [13]mut u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+@hide:file
+reserve proc($T type, b @Context, pool []mut T, used @mut usize, count usize) []mut T ! Error {
+    start :: used^
+    if (count > maxval!(usize) - start) return .capacity_exceeded
+    end :: start + count
+    if (!b.counting and end > pool.len) return .capacity_exceeded
+    used^ = end
+    if (b.counting) return &[]
+    return pool[start..end]
+}
+
+@hide:file
+copy_text proc(b @mut Context, value []u8) []u8 ! Error {
+    result :: try reserve(b, b.bytes, &b.counts.bytes, value.len)
+    if (!b.counting) {
+        for value |byte, index| result[index] = byte
+    }
+    return result
+}
+
+@hide:file
+copy_texts proc(b @mut Context, values [][]u8) [][]u8 ! Error {
+    result :: try reserve(b, b.texts, &b.counts.texts, values.len)
+    for values |value, index| {
+        copied :: try copy_text(b, value)
+        if (!b.counting) result[index] = copied
+    }
+    return result
+}
+
+@hide:file
+kind_index proc(kind NodeKind) usize {
+    return match kind { .executable: usize(0), .generated: usize(1), .bindings: usize(2) }
+}
+
+@hide:file
+validate_identity proc(b @Context, value Identity, kind NodeKind) void ! Error {
+    if (value.owner != ptrcast!(@u8, b) or value.kind != kind) return .invalid_handle
+    tag :: kind_index(kind)
+    if (rem!(value.index, usize(3)) != tag or divtrunc!(value.index, usize(3)) >= b.kind_counts[tag]) return .invalid_handle
+}
+
+@hide:file
+next_identity proc(b @Context, kind NodeKind) Identity ! Error {
+    tag :: kind_index(kind)
+    ordinal :: b.kind_counts[tag]
+    if (ordinal > divtrunc!(maxval!(usize) - tag, usize(3))) return .capacity_exceeded
+    return Identity{ owner = ptrcast!(@u8, b), index = ordinal * 3 + tag, kind = kind }
+}
+
+@hide:file
+validate_ref proc(b @Context, value Ref) void ! Error {
+    match value {
+        .file, .tree: {}
+        .artifact |identity|: try validate_identity(b, identity, identity.kind)
+        .output |reference|: try validate_identity(b, reference.artifact, .generated)
+    }
+}
+
+@hide:file
+validate_refs proc(b @Context, values []Ref) void ! Error {
+    for values |value| try validate_ref(b, value)
+}
+
+@hide:file
+validate_command proc(b @Context, value Command) void ! Error {
+    match value.tool {
+        .external: {}
+        .executable |reference|: try validate_identity(b, reference.identity, .executable)
+    }
+    for value.args |argument| {
+        match argument {
+            .text, .destination: {}
+            .path |reference|: try validate_ref(b, reference)
+        }
+    }
+}
+
+@hide:file
+copy_ref proc(b @mut Context, value Ref) Ref ! Error {
+    return match value {
+        .file |text|: .file{try copy_text(b, text)}
+        .tree |text|: .tree{try copy_text(b, text)}
+        .artifact |identity|: .artifact{identity}
+        .output |reference|: .output{OutputRef{ artifact = reference.artifact, path = try copy_text(b, reference.path) }}
+    }
+}
+
+@hide:file
+copy_refs proc(b @mut Context, values []Ref) []Ref ! Error {
+    result :: try reserve(b, b.refs, &b.counts.refs, values.len)
+    for values |value, index| {
+        copied :: try copy_ref(b, value)
+        if (!b.counting) result[index] = copied
+    }
+    return result
+}
+
+@hide:file
+copy_command proc(b @mut Context, value Command) Command ! Error {
+    command_tool Tool :: match value.tool {
+        .external |name|: .external{try copy_text(b, name)}
+        .executable |reference|: .executable{reference}
+    }
+    arguments :: try reserve(b, b.args, &b.counts.args, value.args.len)
+    for value.args |argument, index| {
+        copied Arg :: match argument {
+            .text |text|: .text{try copy_text(b, text)}
+            .path |reference|: .path{try copy_ref(b, reference)}
+            .destination: .destination{}
+        }
+        if (!b.counting) arguments[index] = copied
+    }
+    environment :: try reserve(b, b.env, &b.counts.env, value.env.len)
+    for value.env |entry, index| {
+        copied :: Env{ name = try copy_text(b, entry.name), value = try copy_text(b, entry.value) }
+        if (!b.counting) environment[index] = copied
+    }
+    return Command{
+        tool = command_tool, args = arguments, cwd = try copy_text(b, value.cwd),
+        env = environment, timeout_seconds = value.timeout_seconds,
+    }
+}
+
+set_target proc(b @mut Context, value Target) void ! Error {
+    if (b.counts.nodes != 0 or b.counts.checks != 0) return .invalid_config
+    text :: value.macos_deployment_target
+    storage [13]mut u8 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    length := usize(0)
+    cursor := usize(0)
+    for (usize(0)..usize(3)) |component| {
+        start := cursor
+        number := u32(0)
+        limit :: if (component == 0) u32(65535) else u32(255)
+        while (cursor < text.len and text[cursor] >= '0' and text[cursor] <= '9') {
+            number = number * 10 + u32(text[cursor] - '0')
+            if (number > limit) return .invalid_config
+            cursor += 1
+        }
+        if (cursor == start or (component == 0 and number < 11)) return .invalid_config
+        while (start + 1 < cursor and text[start] == '0') start += 1
+        for text[start..cursor] |byte| {
+            storage[length] = byte
+            length += 1
+        }
+        if (cursor == text.len) {
+            if (component == 0) return .invalid_config
+            b.target_storage = storage
+            b.target = Target{ macos_deployment_target = b.target_storage[..length] }
+            return
+        }
+        if (text[cursor] != '.' or component == 2) return .invalid_config
+        storage[length] = '.'
+        length += 1
+        cursor += 1
+    }
+    return .invalid_config
+}
+
+executable proc(b @mut Context, value Executable) ExecutableRef ! Error {
+    for value.bindings |reference| try validate_identity(b, reference.identity, .bindings)
+    counts :: b.counts
+    errdefer b.counts = counts
+    retained_bindings :: try reserve(b, b.bindings, &b.counts.bindings, value.bindings.len)
+    for value.bindings |reference, index| {
+        if (!b.counting) retained_bindings[index] = reference
+    }
+    copied :: Executable{
+        name = try copy_text(b, value.name), default = value.default,
+        source = try copy_text(b, value.source), bindings = retained_bindings,
+        libraries = try copy_texts(b, value.libraries), lib_paths = try copy_texts(b, value.lib_paths),
+        includes = try copy_texts(b, value.includes), defines = try copy_texts(b, value.defines),
+        links = try copy_texts(b, value.links), frameworks = try copy_texts(b, value.frameworks),
+        rpaths = try copy_texts(b, value.rpaths), linkage = value.linkage,
+    }
+    identity :: try next_identity(b, .executable)
+    slot :: try reserve(b, b.nodes, &b.counts.nodes, 1)
+    if (!b.counting) slot[0] = .executable{copied}
+    b.kind_counts[0] += 1
+    return ExecutableRef{ identity = identity }
+}
+
+translate_c proc(b @mut Context, value TranslateC) BindingsRef ! Error {
+    try validate_refs(b, value.headers)
+    try validate_refs(b, value.includes)
+    counts :: b.counts
+    errdefer b.counts = counts
+    selection Selection :: match value.selection {
+        .all: .all{}
+        .symbols |symbols|: .symbols{try copy_texts(b, symbols)}
+    }
+    copied :: TranslateC{
+        name = try copy_text(b, value.name), default = value.default,
+        headers = try copy_refs(b, value.headers), selection = selection,
+        omit_prefix = try copy_texts(b, value.omit_prefix), includes = try copy_refs(b, value.includes),
+        defines = try copy_texts(b, value.defines), clang = try copy_text(b, value.clang),
+        sysroot = try copy_text(b, value.sysroot),
+    }
+    identity :: try next_identity(b, .bindings)
+    slot :: try reserve(b, b.nodes, &b.counts.nodes, 1)
+    if (!b.counting) slot[0] = .translate_c{copied}
+    b.kind_counts[2] += 1
+    return BindingsRef{ identity = identity }
+}
+
+generate proc(b @mut Context, value Generate) GeneratedRef ! Error {
+    try validate_command(b, value.command)
+    try validate_refs(b, value.inputs)
+    counts :: b.counts
+    errdefer b.counts = counts
+    copied :: Generate{
+        name = try copy_text(b, value.name), default = value.default,
+        command = try copy_command(b, value.command), inputs = try copy_refs(b, value.inputs),
+        outputs = try copy_texts(b, value.outputs),
+    }
+    identity :: try next_identity(b, .generated)
+    slot :: try reserve(b, b.nodes, &b.counts.nodes, 1)
+    if (!b.counting) slot[0] = .command{copied}
+    b.kind_counts[1] += 1
+    return GeneratedRef{ identity = identity }
+}
+
+check proc(b @mut Context, value Check) void ! Error {
+    try validate_command(b, value.command)
+    try validate_refs(b, value.inputs)
+    counts :: b.counts
+    errdefer b.counts = counts
+    copied :: Check{
+        name = try copy_text(b, value.name), command = try copy_command(b, value.command),
+        inputs = try copy_refs(b, value.inputs),
+    }
+    slot :: try reserve(b, b.checks, &b.counts.checks, 1)
+    if (!b.counting) slot[0] = copied
 }
 
 file proc(value []u8) Ref { return .file{value} }
 tree proc(value []u8) Ref { return .tree{value} }
-artifact proc(name []u8) Ref { return .artifact{name} }
-output proc(name, file_path []u8) Ref { return .output{OutputRef{ artifact = name, path = file_path }} }
+artifact proc($T type, value T) Ref { return .artifact{value.identity} }
+output proc(value GeneratedRef, file_path []u8) Ref { return .output{OutputRef{ artifact = value.identity, path = file_path }} }
 external proc(name []u8) Tool { return .external{name} }
-executable proc(value Ref) Tool { return .executable{value} }
+tool proc(value ExecutableRef) Tool { return .executable{value} }
 arg proc(value []u8) Arg { return .text{value} }
 path proc(value Ref) Arg { return .path{value} }
 destination proc() Arg { return .destination{} }
 
-#! optional top-level `installation :: build.InstallConfig{...}` settings for honey install.
-#! bootstrap is project-relative or absolute; it is used only for self-hosted builds.
-#! version is a declared label; installation appends its own sequence without changing it.
-#! self_hosted builds and validates two Honey compiler generations with matching vendored libraries.
+#! optional top-level installation settings; bootstrap is project-relative or absolute.
 InstallConfig :: struct {
     version []u8 = "0.0.0-dev"
     self_hosted bool = false
     bootstrap []u8 = ""
 }
-
-#! optional top-level `translate_c :: &[build.TranslateCConfig{...}]` naming rules.
-#! name selects the exact translate-c package; omit_prefix removes the first matching leading prefix.
-#! prefixes must be nonempty C identifiers; package names must be valid and unique.
-TranslateCConfig :: struct {
-    name []u8
-    omit_prefix [][]u8
-}
-
-#! rules checked by honey lint and the optional build pass.
-LintRules :: struct {
-    redundant_capture_parens bool = true
-}
-
-#! optional top-level `lint :: build.LintConfig{...}` settings for honey lint and build.
+LintRules :: struct { redundant_capture_parens bool = true }
 #! explicit lint ignores on_build; nonfatal violations still produce diagnostics.
 LintConfig :: struct {
     on_build bool = false

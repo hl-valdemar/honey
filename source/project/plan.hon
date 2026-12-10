@@ -62,7 +62,7 @@ reference_dependency proc(config @Config, runtime io.Io, reference BuildRef, exe
             if (executable) {
                 match config.artifacts[index].producer {
                     .executable: {}
-                    .command: return plan_failure(runtime, name, "command-produced artifact is a directory, not an executable tool; select an output")
+                    .command, .translate_c: return plan_failure(runtime, name, "generated artifact is a directory, not an executable tool")
                 }
             }
             return index
@@ -70,7 +70,7 @@ reference_dependency proc(config @Config, runtime io.Io, reference BuildRef, exe
         .output |value|: {
             index :: artifact_index(config, value.artifact) orelse return plan_failure(runtime, value.artifact, "unknown artifact in output reference")
             match config.artifacts[index].producer {
-                .executable: return plan_failure(runtime, value.artifact, "executable artifacts do not have named generated outputs")
+                .executable, .translate_c: return plan_failure(runtime, value.artifact, "only command generators have declared output references")
                 .command |generator|: {
                     for generator.outputs |declared| {
                         if (mem.eql(declared, value.path)) return index
@@ -126,6 +126,23 @@ save_dependencies proc(config @mut Config, values []usize) []mut usize ! Error {
     return result
 }
 
+@hide:file
+translation_reference proc(config @Config, runtime io.Io, reference BuildRef, directory bool) void ! Error {
+    valid :: match reference {
+        .file: !directory
+        .tree: directory
+        .output: !directory
+        .artifact |name|: {
+            index :: artifact_index(config, name) orelse return plan_failure(runtime, name, "unknown artifact reference")
+            yield match config.artifacts[index].producer {
+                .executable: !directory
+                .command, .translate_c: directory
+            }
+        }
+    }
+    if (!valid) return plan_failure(runtime, "translate_c", (if (directory) "include references must be directories" else "header references must be files"))
+}
+
 @hide
 make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
     if (config.plan) |cached| return cached
@@ -144,10 +161,13 @@ make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
         values := arraylist.init(usize, config.allocator)
         defer arraylist.deinit(&values)
         match artifact.producer {
-            .executable: {}
+            .executable |executable|: {
+                for (executable.bindings) |dependency|
+                    try add_reference(config, runtime, &values, .artifact{config.artifacts[dependency].name}, false)
+            }
             .command |generator|: {
-                if (generator.inputs.len == 0 or generator.outputs.len == 0)
-                    return plan_failure(runtime, artifact.name, "command producer inputs and outputs must be nonempty")
+                if (generator.outputs.len == 0)
+                    return plan_failure(runtime, artifact.name, "command producer outputs must be nonempty")
                 for generator.outputs |declared, output_index| {
                     if (!safe_output(declared)) return plan_failure(runtime, declared, "invalid output path")
                     for generator.outputs[..output_index] |previous| {
@@ -156,6 +176,16 @@ make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
                 }
                 try command_dependencies(config, runtime, &values, generator.command, true)
                 for generator.inputs |reference| try add_reference(config, runtime, &values, reference, false)
+            }
+            .translate_c |translation|: {
+                for (translation.headers) |reference| {
+                    try translation_reference(config, runtime, reference, false)
+                    try add_reference(config, runtime, &values, reference, false)
+                }
+                for (translation.includes) |reference| {
+                    try translation_reference(config, runtime, reference, true)
+                    try add_reference(config, runtime, &values, reference, false)
+                }
             }
         }
         for values.items |dependency| {

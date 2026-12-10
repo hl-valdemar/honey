@@ -350,20 +350,22 @@ install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, r
     io.print("Building two compiler generations in {s}\n", io.stdout(runtime), {release}) catch |_| {}
     # the retained compiler sees no configuration and uses its debug default.
     try install_build(allocator, bootstrap, source, stage1, "")
-    configuration :: try join(allocator, config.root, "build.hon")
-    defer free_text(allocator, configuration)
-    try install_remove_tree(allocator, marker)
-    try install_copy_file(configuration, marker)
-    try install_build(allocator, stage1, source, target, mode)
-    tests [3][;0]u8 :: [target.ptr[..target.len;0], "test", source.ptr[..source.len;0]]
-    test_status :: process.run(allocator, tests[..]) catch |_| return .install_check_failed
-    if (test_status != 0) return .install_check_failed
+    try install_build(allocator, stage1, config.source, target, mode)
+    tests [3][;0]u8 :: [target.ptr[..target.len;0], "test", config.source]
+    test_status :: process.run(allocator, tests[..]) catch |_| {
+        io.write_all(io.stderr(runtime), "honey install: cannot start candidate tests\n") catch |_| {}
+        return .install_check_failed
+    }
+    if (test_status != 0) {
+        io.print("honey install: candidate tests exited with status {}\n", io.stderr(runtime), {test_status}) catch |_| {}
+        return .install_check_failed
+    }
     try install_remove_tree(allocator, stage1)
-    try install_smoke(allocator, target, mode)
+    try install_smoke(allocator, runtime, target, mode)
 }
 
 @hide:file
-install_smoke proc(allocator mem.Allocator, compiler []u8, mode [;0]u8) void ! InstallError {
+install_smoke proc(allocator mem.Allocator, runtime io.Io, compiler []u8, mode [;0]u8) void ! InstallError {
     # /tmp keeps the smoke project outside the checkout, regardless of PREFIX.
     temporary :: try install_temp_directory(allocator, "/tmp", "honey-install-smoke.XXXXXX")
     defer free_text(allocator, temporary)
@@ -371,24 +373,36 @@ install_smoke proc(allocator mem.Allocator, compiler []u8, mode [;0]u8) void ! I
     smoke :: try join(allocator, temporary, "smoke")
     defer free_text(allocator, smoke)
     new_arguments [3][;0]u8 :: [compiler.ptr[..compiler.len;0], "new", smoke.ptr[..smoke.len;0]]
-    new_status :: process.run(allocator, new_arguments[..]) catch |_| return .install_check_failed
-    if (new_status != 0) return .install_check_failed
+    new_status :: process.run(allocator, new_arguments[..]) catch |_| {
+        io.write_all(io.stderr(runtime), "honey install: cannot start standalone project creation\n") catch |_| {}
+        return .install_check_failed
+    }
+    if (new_status != 0) {
+        io.print("honey install: standalone project creation exited with status {}\n", io.stderr(runtime), {new_status}) catch |_| {}
+        return .install_check_failed
+    }
     build_arguments [4][;0]u8 :: [compiler.ptr[..compiler.len;0], "build", smoke.ptr[..smoke.len;0], mode]
-    build_status :: process.run(allocator, build_arguments[..]) catch |_| return .install_check_failed
-    if (build_status != 0) return .install_check_failed
+    build_status :: process.run(allocator, build_arguments[..]) catch |_| {
+        io.write_all(io.stderr(runtime), "honey install: cannot start standalone project build\n") catch |_| {}
+        return .install_check_failed
+    }
+    if (build_status != 0) {
+        io.print("honey install: standalone project build exited with status {}\n", io.stderr(runtime), {build_status}) catch |_| {}
+        return .install_check_failed
+    }
     executable :: try join(allocator, smoke, "build/app")
     defer free_text(allocator, executable)
     native_arguments [1][;0]u8 :: [executable.ptr[..executable.len;0]]
-    try install_check_output(allocator, native_arguments[..])
+    try install_check_output(allocator, runtime, native_arguments[..])
     source :: try join(allocator, smoke, "source")
     defer free_text(allocator, source)
     run_arguments [3][;0]u8 :: [compiler.ptr[..compiler.len;0], "run", source.ptr[..source.len;0]]
-    try install_check_output(allocator, run_arguments[..])
+    try install_check_output(allocator, runtime, run_arguments[..])
 }
 
 # capture stdout without a shell or mutating the parent's descriptors or working directory.
 @hide:file
-install_check_output proc(allocator mem.Allocator, arguments [][;0]u8) void ! InstallError {
+install_check_output proc(allocator mem.Allocator, runtime io.Io, arguments [][;0]u8) void ! InstallError {
     descriptors :: try mem.alloc(?*mut c_char, allocator, arguments.len + 1)
     defer mem.free(allocator, descriptors)
     for arguments |argument, index| descriptors[index] = ptrcast!(constcast!(argument).ptr)
@@ -418,11 +432,16 @@ install_check_output proc(allocator mem.Allocator, arguments [][;0]u8) void ! In
             break
         }
         if (count == 0) break
+        if (valid) io.print("honey install: expected silent output from {s}; received:\n", io.stderr(runtime), {arguments[0][..]}) catch |_| {}
+        io.write_all(io.stderr(runtime), buffer[..usize(count)]) catch |_| {}
         valid = false
     }
     status [1]mut c_int := undefined
     while (c.waitpid(pid[0], status[..].ptr, 0) < 0) {
         if (c.__error()?^ != c.EINTR) return .install_check_failed
     }
-    if (!valid or status[0] != 0) return .install_check_failed
+    if (!valid or status[0] != 0) {
+        io.print("honey install: standalone validation of {s} failed (wait status {})\n", io.stderr(runtime), {arguments[0][..], status[0]}) catch |_| {}
+        return .install_check_failed
+    }
 }

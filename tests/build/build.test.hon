@@ -21,15 +21,15 @@ executable_defaults_and_named_builds test {
     _ = try support.put(&context, root, "other/main.hon", "main proc() i32 { return 7 }\n")
     config :: try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `artifacts :: &[
-        `    build.Artifact{ name = "app", default = true, producer = .executable{build.Executable{ source = "source" }} },
-        `    build.Artifact{ name = "other", producer = .executable{build.Executable{ source = "other" }} },
-        `    build.Artifact{ name = "unused", producer = .command{build.Generate{
-        `        command = build.Command{ tool = build.external("honey-acceptance-absent-tool") },
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    app :: try build.executable(b, { name = "app", default = true, source = "source" })
+        `    _ = try build.executable(b, { name = "other", source = "other" })
+        `    _ = try build.generate(b, {
+        `        name = "unused", command = { tool = build.external("honey-acceptance-absent-tool") },
         `        inputs = &[build.file("source/main.hon")], outputs = &["unused"],
-        `    }} },
-        `]
-        `checks :: &[build.Check{ name = "app_runs", command = build.Command{ tool = build.executable(build.artifact("app")) } }]
+        `    })
+        `    try build.check(b, { name = "app_runs", command = { tool = build.tool(app) } })
+        `}
         `
     )
     built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
@@ -48,6 +48,24 @@ executable_defaults_and_named_builds test {
     })
     try support.expect(&context, missing_compiler.status == 2 and support.contains(missing_compiler.stderr, "other") and support.contains(missing_compiler.stderr, "cannot start native compiler"), "artifact failures retain the declaration name and native compiler cause")
     text :: try support.read(&context, config)
+    try support.write(&context, config, try support.replace(&context, text, "source = \"source\"", "source = \"source\", libraries = &[\"honey_absent_default_library\"], linkage = .static"))
+    explicit_output :: try support.path(&context, context.temporary, "explicit-other")
+    explicit :: try support.run(&context, [context.compiler, "build", "other/main.hon", "-o", explicit_output], { cwd = root })
+    try support.expect_result(&context, explicit, 0, "", "")
+    explicit_run :: try support.run(&context, [explicit_output], {})
+    try support.expect_result(&context, explicit_run, 7, "", "")
+    _ = try support.put(&context, root, "other/answer.test.hon", "import \"@std/testing\"\nanswer test { try testing.expect(main() == 7) }\n")
+    explicit_test :: try support.run(&context, [context.compiler, "test", "other"], { cwd = root })
+    try support.expect(&context, explicit_test.status == 0 and support.contains(explicit_test.stderr, "1 passed, 0 failed"), "explicit sources do not resolve an unrelated default executable's static libraries")
+    _ = try support.put(&context, root, "standalone/main.hon", "main proc() i32 { return 13 }\n")
+    standalone_output :: try support.path(&context, context.temporary, "standalone")
+    standalone :: try support.run(&context, [context.compiler, "build", "standalone/main.hon", "-o", standalone_output], { cwd = root })
+    try support.expect_result(&context, standalone, 0, "", "")
+    standalone_run :: try support.run(&context, [standalone_output], {})
+    try support.expect_result(&context, standalone_run, 13, "", "")
+    _ = try support.put(&context, root, "standalone/answer.test.hon", "import \"@std/testing\"\nanswer test { try testing.expect(main() == 13) }\n")
+    standalone_test :: try support.run(&context, [context.compiler, "test", "standalone"], { cwd = root })
+    try support.expect(&context, standalone_test.status == 0 and support.contains(standalone_test.stderr, "1 passed, 0 failed"), "unmatched explicit sources do not inherit default linker arguments")
     try support.write(&context, config, try support.replace(&context, text, "default = true", "default = false"))
     no_default :: try support.run(&context, [context.compiler, "build", "--artifact", "app"], { cwd = root })
     try support.expect_result(&context, no_default, 0, "", "")
@@ -56,7 +74,7 @@ executable_defaults_and_named_builds test {
         missing :: try support.run(&context, ["/usr/bin/env", prefix, context.compiler, command], { cwd = root })
         try support.expect(&context, missing.status == 2 and support.contains(missing.stderr, "default"), "implicit executable consumers require an explicit default")
     }
-    try support.write(&context, config, try support.replace(&context, text, "name = \"other\", producer", "name = \"other\", default = true, producer"))
+    try support.write(&context, config, try support.replace(&context, text, "name = \"other\", source", "name = \"other\", default = true, source"))
     multiple :: try support.run(&context, [context.compiler, "build", "--artifact", "other"], { cwd = root })
     try support.expect(&context, multiple.status == 2 and support.contains(multiple.stderr, "default"), "multiple defaults are invalid even for a named build")
 }
@@ -68,14 +86,15 @@ command_defaults_have_private_outputs_and_no_executable_source test {
     seed :: try support.put(&context, root, "seed", "original\n")
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `artifacts :: &[build.Artifact{ name = "copy", default = true, producer = .command{build.Generate{
-        `    command = build.Command{ tool = build.external("/bin/cp"), args = &[build.path(build.file("seed")), build.destination()] },
-        `    inputs = &[build.file("seed")], outputs = &["seed"],
-        `}} }]
-        `checks :: &[
-        `    build.Check{ name = "matches", command = build.Command{ tool = build.external("/usr/bin/cmp"), args = &[build.path(build.output("copy", "seed")), build.path(build.file("seed"))] } },
-        `    build.Check{ name = "directory", command = build.Command{ tool = build.external("/bin/test"), args = &[build.arg("-d"), build.path(build.artifact("copy"))] } },
-        `]
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    copy :: try build.generate(b, {
+        `        name = "copy", default = true,
+        `        command = { tool = build.external("/bin/cp"), args = &[build.path(build.file("seed")), build.destination()] },
+        `        inputs = &[build.file("seed")], outputs = &["seed"],
+        `    })
+        `    try build.check(b, { name = "matches", command = { tool = build.external("/usr/bin/cmp"), args = &[build.path(build.output(copy, "seed")), build.path(build.file("seed"))] } })
+        `    try build.check(b, { name = "directory", command = { tool = build.external("/bin/test"), args = &[build.arg("-d"), build.path(build.artifact(copy))] } })
+        `}
         `
     )
     built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
@@ -90,47 +109,65 @@ command_defaults_have_private_outputs_and_no_executable_source test {
     }
 }
 
-references_infer_dependencies_in_either_declaration_order test {
+references_infer_dependencies_and_share_prerequisites test {
     context := try support.init("artifact dependencies")
     defer support.deinit(&context)
     root :: try fixture(&context, "project")
     _ = try support.put(&context, root, "data/expected", "payload\n")
     _ = try support.put(&context, root, "seed.sh", "printf 'seed\\n'\ncp data/expected \"$1/value\"\n")
-    _ = try support.put(&context, root, "tool.sh", "printf 'tool\\n'\ncp runner.sh \"$1/runner\"\nchmod +x \"$1/runner\"\n")
-    _ = try support.put(&context, root, "runner.sh", "#!/bin/sh\nset -e\nprintf 'leaf\\n'\ncmp \"$1\" \"$2\"\ncp \"$1\" \"$3/result\"\n")
     config :: try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `leaf :: build.Artifact{ name = "leaf", producer = .command{build.Generate{
-        `    command = build.Command{ tool = build.executable(build.output("tool", "runner")), args = &[build.path(build.output("seed", "value")), build.path(build.file("data/expected")), build.destination()] },
-        `    inputs = &[build.artifact("seed"), build.tree("data")], outputs = &["result"],
-        `}} }
-        `tool :: build.Artifact{ name = "tool", producer = .command{build.Generate{
-        `    command = build.Command{ tool = build.external("/bin/sh"), args = &[build.path(build.file("tool.sh")), build.destination()] },
-        `    inputs = &[build.file("runner.sh")], outputs = &["runner"],
-        `}} }
-        `seed :: build.Artifact{ name = "seed", producer = .command{build.Generate{
-        `    command = build.Command{ tool = build.external("/bin/sh"), args = &[build.path(build.file("seed.sh")), build.destination()] },
-        `    inputs = &[build.file("data/expected")], outputs = &["value"],
-        `}} }
-        `artifacts :: &[leaf, tool, seed]
-        `checks :: &[
-        `    build.Check{ name = "matches", command = build.Command{ tool = build.external("/usr/bin/cmp"), args = &[build.path(build.output("leaf", "result")), build.path(build.file("data/expected"))] }, inputs = &[build.artifact("seed")] },
-        `    build.Check{ name = "second", command = build.Command{ tool = build.external("/usr/bin/printf"), args = &[build.arg("second\n")] }, inputs = &[build.output("leaf", "result")] },
-        `]
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    tool :: try build.executable(b, { name = "tool", source = "tool" })
+        `    seed :: try build.generate(b, {
+        `        name = "seed",
+        `        command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("seed.sh")), build.destination()] },
+        `        inputs = &[build.file("data/expected")], outputs = &["value"],
+        `    })
+        `    leaf :: try build.generate(b, {
+        `        name = "leaf",
+        `        command = { tool = build.tool(tool), args = &[build.path(build.output(seed, "value")), build.path(build.file("data/expected")), build.destination()] },
+        `        inputs = &[build.artifact(seed), build.tree("data")], outputs = &["result"],
+        `    })
+        `    try build.check(b, { name = "matches", command = { tool = build.external("/usr/bin/cmp"), args = &[build.path(build.output(leaf, "result")), build.path(build.file("data/expected"))] }, inputs = &[build.artifact(seed)] })
+        `    try build.check(b, { name = "second", command = { tool = build.external("/usr/bin/printf"), args = &[build.arg("second\n")] }, inputs = &[build.output(leaf, "result")] })
+        `}
         `
     )
-    original :: try support.read(&context, config)
-    for [false, true] |forward| {
-        if (forward) try support.write(&context, config, try support.replace(&context, original, "&[leaf, tool, seed]", "&[seed, tool, leaf]"))
-        all :: try support.run(&context, [context.compiler, "check"], { cwd = root })
-        try support.expect(&context, all.status == 0 and all.stderr.len == 0 and support.count(all.stdout, "seed\n") == 1 and support.count(all.stdout, "tool\n") == 1 and support.count(all.stdout, "leaf\n") == 1 and support.count(all.stdout, "second\n") == 1, "all checks infer tool, argument and input dependencies and share prerequisites once")
-        input_only :: try support.run(&context, [context.compiler, "check", "second"], { cwd = root })
-        try support.expect(&context, input_only.status == 0 and support.count(input_only.stdout, "seed\n") == 1 and support.count(input_only.stdout, "tool\n") == 1 and support.count(input_only.stdout, "leaf\n") == 1 and support.count(input_only.stdout, "second\n") == 1, "a named check's inputs alone select all required producers")
-        selected :: try support.run(&context, [context.compiler, "check", "matches"], { cwd = root })
-        try support.expect(&context, selected.status == 0 and selected.stderr.len == 0 and support.count(selected.stdout, "seed\n") == 1 and support.count(selected.stdout, "leaf\n") == 1 and !support.contains(selected.stdout, "second\n"), "named checks run only their closure and rerun prerequisites in a new invocation")
-        named :: try support.run(&context, [context.compiler, "build", "--artifact", "leaf"], { cwd = root })
-        try support.expect(&context, named.status == 0 and support.count(named.stdout, "seed\n") == 1 and support.count(named.stdout, "leaf\n") == 1, "named command artifacts build without a default")
-    }
+    _ = try support.put(&context, root, "tool/main.hon",
+        `import "@std/process"
+        `import "@std/io"
+        `import "@std/fs"
+        `import "@std/mem"
+        `import "@std/arraylist"
+        `import "@ffi/c"
+        `main proc(init process.Init) i32 ! (fs.ReadFileError | io.WriteError | mem.AllocError) {
+        `    if (init.args.len != 4) return 2
+        `    try io.write_all(io.stdout(init.io), "leaf\n")
+        `    data := try fs.read_file(mem.c_allocator, init.io, init.args[1], 1024)
+        `    defer arraylist.deinit(&data)
+        `    expected := try fs.read_file(mem.c_allocator, init.io, init.args[2], 1024)
+        `    defer arraylist.deinit(&expected)
+        `    if (!mem.eql(data.items, expected.items)) return 3
+        `    path [4096]mut u8 := undefined
+        `    size :: c.snprintf(ptrcast!(path[..].ptr), c_ulong(path.len), "%s/result", init.args[3].ptr)
+        `    if (size < 0 or usize(size) >= path.len) return 4
+        `    output :: c.fopen(ptrcast!(path[..].ptr), "wb") orelse return 5
+        `    wrote :: c.fwrite(data.items.ptr, 1, c_ulong(data.items.len), output)
+        `    closed :: c.fclose(output)
+        `    if (wrote != c_ulong(data.items.len) or closed != 0) return 6
+        `    return 0
+        `}
+        `
+    )
+    all :: try support.run(&context, [context.compiler, "check"], { cwd = root })
+    try support.expect(&context, all.status == 0 and all.stderr.len == 0 and support.count(all.stdout, "seed\n") == 1 and support.count(all.stdout, "leaf\n") == 1 and support.count(all.stdout, "second\n") == 1, "all checks infer tool, argument and input dependencies and share prerequisites once")
+    input_only :: try support.run(&context, [context.compiler, "check", "second"], { cwd = root })
+    try support.expect(&context, input_only.status == 0 and support.count(input_only.stdout, "seed\n") == 1 and support.count(input_only.stdout, "leaf\n") == 1 and support.count(input_only.stdout, "second\n") == 1, "a named check's inputs alone select all required producers")
+    selected :: try support.run(&context, [context.compiler, "check", "matches"], { cwd = root })
+    try support.expect(&context, selected.status == 0 and selected.stderr.len == 0 and support.count(selected.stdout, "seed\n") == 1 and support.count(selected.stdout, "leaf\n") == 1 and !support.contains(selected.stdout, "second\n"), "named checks run only their closure and rerun prerequisites in a new invocation")
+    named :: try support.run(&context, [context.compiler, "build", "--artifact", "leaf"], { cwd = root })
+    try support.expect(&context, named.status == 0 and support.count(named.stdout, "seed\n") == 1 and support.count(named.stdout, "leaf\n") == 1, "named command artifacts build without a default")
     for ["build", "check"] |command| {
         arguments [][;0]u8 :: if (mem.eql(command, "build")) {
             yield &[context.compiler, command, "--artifact", "absent"]
@@ -140,7 +177,7 @@ references_infer_dependencies_in_either_declaration_order test {
         unknown :: try support.run(&context, arguments, { cwd = root })
         try support.expect(&context, unknown.status == 2 and unknown.stdout.len == 0 and support.contains(unknown.stderr, "absent"), "unknown selections fail before executing prerequisites")
     }
-    try support.write(&context, config, "# no checks declared\n")
+    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {}\n")
     empty :: try support.run(&context, [context.compiler, "check"], { cwd = root })
     try support.expect(&context, empty.status == 2 and support.contains(empty.stderr, "check"), "no declared checks is not a successful CI run")
 }
@@ -153,40 +190,71 @@ invalid_graphs_fail_before_any_command test {
     marker :: try support.path(&context, root, "executed")
     prefix ::
         `import "@std/build"
-        `make proc(name []u8, inputs []build.Ref, outputs [][]u8) build.Artifact {
-        `    return { name = name, producer = .command{build.Generate{
-        `        command = build.Command{ tool = build.external("/bin/sh"), args = &[build.path(build.file("probe.sh")), build.destination()] },
+        `make proc(b @mut build.Context, name []u8, inputs []build.Ref, outputs [][]u8) build.GeneratedRef ! build.Error {
+        `    return try build.generate(b, {
+        `        name = name,
+        `        command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("probe.sh")), build.destination()] },
         `        inputs = inputs, outputs = outputs,
-        `    }} }
+        `    })
         `}
-        `probe :: build.Artifact{ name = "probe", default = true, producer = .command{build.Generate{
-        `    command = build.Command{ tool = build.external("/bin/sh"), args = &[build.path(build.file("probe.sh")), build.destination()] },
-        `    inputs = &[build.file("probe.sh")], outputs = &["done"],
-        `}} }
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    probe :: try build.generate(b, {
+        `        name = "probe", default = true,
+        `        command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("probe.sh")), build.destination()] },
+        `        inputs = &[build.file("probe.sh")], outputs = &["done"],
+        `    })
+        `    _ = probe
         `
     cases :: [
-        "artifacts :: &[probe, make(\"bad\", &[build.artifact(\"absent\")], &[\"done\"])]\n",
-        "artifacts :: &[probe, make(\"bad\", &[build.output(\"probe\", \"unlisted\")], &[\"done\"])]\n",
-        "artifacts :: &[probe, make(\"bad\", &[build.artifact(\"bad\")], &[\"done\"])]\n",
-        "artifacts :: &[probe, make(\"a\", &[build.artifact(\"b\")], &[\"done\"]), make(\"b\", &[build.artifact(\"a\")], &[\"done\"])]\n",
-        "artifacts :: &[probe, make(\"probe\", &[build.file(\"probe.sh\")], &[\"done\"])]\n",
-        "artifacts :: &[probe]\nchecks :: &[build.Check{ name = \"bad\", command = build.Command{ tool = build.executable(build.artifact(\"probe\")) } }]\n",
-        "artifacts :: &[probe]\nchecks :: &[build.Check{ name = \"bad\", command = build.Command{ tool = build.external(\"/bin/true\"), args = &[build.path(build.artifact(\"absent\"))] } }]\n",
-        "artifacts :: &[probe]\nchecks :: &[build.Check{ name = \"bad\", command = build.Command{ tool = build.executable(build.artifact(\"absent\")) } }]\n",
-        "artifacts :: &[probe]\nchecks :: &[build.Check{ name = \"same\", command = build.Command{ tool = build.external(\"/bin/true\") } }, build.Check{ name = \"same\", command = build.Command{ tool = build.external(\"/bin/true\") } }]\n",
+        "_ = try make(b, \"bad\", &[build.output(probe, \"unlisted\")], &[\"done\"])\n",
+        "_ = try make(b, \"probe\", &[build.file(\"probe.sh\")], &[\"done\"])\n",
+        "try build.check(b, { name = \"bad\", command = { tool = build.tool(probe) } })\n",
+        "try build.check(b, { name = \"same\", command = { tool = build.external(\"/bin/true\") } })\ntry build.check(b, { name = \"same\", command = { tool = build.external(\"/bin/true\") } })\n",
+        "other := build.Context{}\nforeign :: try make(&other, \"foreign\", &[build.file(\"probe.sh\")], &[\"done\"])\n_ = try make(b, \"bad\", &[build.output(foreign, \"done\")], &[\"done\"])\n",
+        "_ = try make(b, \"collision\", &[build.file(\"probe.sh\")], &[\"same\", \"same/child\"])\n",
     ]
     for cases |declaration| {
-        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [prefix, declaration]))
+        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [prefix, declaration, "}\n"]))
         rejected :: try support.run(&context, [context.compiler, "build"], { cwd = root })
-        try support.expect(&context, rejected.status == 2 and rejected.stderr.len != 0 and rejected.stdout.len == 0 and !try support.exists(&context, marker), "invalid references, kinds, duplicate names and cycles reject the whole configuration before effects")
+        try support.expect(&context, rejected.status == 2 and rejected.stderr.len != 0 and rejected.stdout.len == 0 and !try support.exists(&context, marker), "invalid outputs, handle kinds and duplicate names reject the whole configuration before effects")
         try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "build")), "preflight does not create output directories")
     }
     for ["", "/absolute", "../escape", "nested/../escape"] |output| {
-        declaration :: try support.concat(&context, ["artifacts :: &[probe, make(\"bad\", &[build.file(\"probe.sh\")], &[\"", output, "\"])]\n"])
-        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [prefix, declaration]))
+        declaration :: try support.concat(&context, ["_ = try make(b, \"bad\", &[build.file(\"probe.sh\")], &[\"", output, "\"])\n"])
+        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [prefix, declaration, "}\n"]))
         rejected :: try support.run(&context, [context.compiler, "build"], { cwd = root })
         try support.expect(&context, rejected.status == 2 and support.contains(rejected.stderr, "output") and !try support.exists(&context, marker), "unsafe output paths fail before the selected producer runs")
     }
+}
+
+preflight_inspection_errors_name_declaration_and_path test {
+    context := try support.init("artifact inspection failures")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    loop :: try support.path(&context, root, "loop")
+    try support.symlink(&context, "loop", loop)
+    config :: try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    _ = try build.translate_c(b, { name = "broken_headers", headers = &[build.file("loop/api.h")], selection = .all{} })
+        `}
+        `
+    )
+    headers :: try support.run(&context, [context.compiler, "build", "--artifact", "broken_headers"], { cwd = root })
+    try support.expect(&context, headers.status == 2 and headers.stdout.len == 0 and support.contains(headers.stderr, "broken_headers: cannot inspect input file 'loop/api.h'"), headers.stderr)
+    try support.write(&context, config,
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    try build.check(b, { name = "broken_cwd", command = { tool = build.external("/usr/bin/touch"), cwd = "loop", args = &[build.arg("executed")] } })
+        `    try build.check(b, { name = "broken_tree", inputs = &[build.tree("loop")], command = { tool = build.external("/usr/bin/touch"), args = &[build.arg("executed")] } })
+        `}
+        `
+    )
+    cwd :: try support.run(&context, [context.compiler, "check", "broken_cwd"], { cwd = root })
+    try support.expect(&context, cwd.status == 2 and cwd.stdout.len == 0 and support.contains(cwd.stderr, try support.concat(&context, ["broken_cwd: cannot inspect command working directory '", loop, "'"])), cwd.stderr)
+    tree :: try support.run(&context, [context.compiler, "check", "broken_tree"], { cwd = root })
+    try support.expect(&context, tree.status == 2 and tree.stdout.len == 0 and support.contains(tree.stderr, "broken_tree: cannot inspect input tree 'loop'"), tree.stderr)
+    try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "executed")) and !try support.exists(&context, try support.path(&context, root, "build")), "inspection errors stop preflight before commands or artifact directory creation")
 }
 
 commands_preserve_argv_and_scope_cwd_and_environment_to_children test {
@@ -200,13 +268,13 @@ commands_preserve_argv_and_scope_cwd_and_environment_to_children test {
     inherited :: try support.environment(&context, "HONEY_BUILD_ACCEPTANCE")
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `checks :: &[
-        `    build.Check{ name = "options", command = build.Command{
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    try build.check(b, { name = "options", command = {
         `        tool = build.external("/bin/sh"), cwd = "working directory", env = &[build.Env{ name = "HONEY_BUILD_ACCEPTANCE", value = "child only" }],
         `        args = &[build.path(build.file("inspect.sh")), build.arg(""), build.arg("two words"), build.arg("λ;$(touch injected)"), build.path(build.file("input"))],
-        `    } },
-        `    build.Check{ name = "inherited", command = build.Command{ tool = build.external("/bin/sh"), args = &[build.path(build.file("inherited.sh"))] } },
-        `]
+        `    } })
+        `    try build.check(b, { name = "inherited", command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("inherited.sh"))] } })
+        `}
         `
     )
     result :: try support.run(&context, [context.compiler, "check"], { cwd = root })
@@ -223,13 +291,9 @@ missing_outputs_failed_prerequisites_and_timeouts_stop_dependents test {
     _ = try support.put(&context, root, "input", "input\n")
     prefix ::
         `import "@std/build"
-        `artifacts :: &[
-        `    build.Artifact{ name = "dependent", default = true, producer = .command{build.Generate{
-        `        command = build.Command{ tool = build.external("/usr/bin/printf"), args = &[build.arg("dependent ran\n")] },
-        `        inputs = &[build.output("prerequisite", "result")], outputs = &["result"],
-        `    }} },
-        `    build.Artifact{ name = "prerequisite", producer = .command{build.Generate{
-        `        inputs = &[build.file("input")], outputs = &["result"],
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    prerequisite :: try build.generate(b, {
+        `        name = "prerequisite", inputs = &[build.file("input")], outputs = &["result"],
         `
     commands :: [
         "command = build.Command{ tool = build.external(\"/usr/bin/true\") },\n",
@@ -237,7 +301,8 @@ missing_outputs_failed_prerequisites_and_timeouts_stop_dependents test {
         "command = build.Command{ tool = build.external(\"/bin/sleep\"), args = &[build.arg(\"5\")], timeout_seconds = 1 },\n",
     ]
     for commands |command, index| {
-        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [prefix, command, "}} },\n]\n"]))
+        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [prefix, command,
+            "})\n_ = try build.generate(b, { name = \"dependent\", default = true, command = { tool = build.external(\"/usr/bin/printf\"), args = &[build.arg(\"dependent ran\\n\")] }, inputs = &[build.output(prerequisite, \"result\")], outputs = &[\"result\"] })\n}\n"]))
         failed :: try support.run(&context, [context.compiler, "build"], { cwd = root, timeout_seconds = 10 })
         try support.expect(&context, failed.status != 0 and support.contains(failed.stderr, "prerequisite") and !support.contains(failed.stdout, "dependent ran"), "missing outputs, nonzero exits and timeouts prevent dependent execution")
         if (index == 0) try support.expect(&context, support.contains(failed.stderr, "result"), "missing-output diagnostics name the declared output")
@@ -253,11 +318,10 @@ check_configuration_cannot_execute_foreign_functions test {
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
         `system c_func(command ?*c_char) c_int
-        `settings proc() []build.Check {
+        `configure proc(b @mut build.Context) void ! build.Error {
         `    result :: system("touch configuration-executed")
-        `    return &[build.Check{ name = if (result == 0) "effect" else "failed", command = build.Command{ tool = build.external("/usr/bin/printf"), args = &[build.arg("check ran\n")] } }]
+        `    try build.check(b, { name = if (result == 0) "effect" else "failed", command = { tool = build.external("/usr/bin/printf"), args = &[build.arg("check ran\n")] } })
         `}
-        `checks :: $settings()
         `
     )
     rejected :: try support.run(&context, [context.compiler, "check"], { cwd = root })
@@ -270,12 +334,19 @@ legacy_configuration_reports_migration_for_explicit_builds test {
     defer support.deinit(&context)
     root :: try fixture(&context, "project")
     source :: try support.put(&context, root, "source/main.hon", "main proc() i32 { return 0 }\n")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfig :: build.BuildConfig{ name = \"old\", source = \"source\" }\n")
     output :: try support.path(&context, root, "unexpected")
-    built :: try support.run(&context, [context.compiler, "build", source, "-o", output], {})
-    emitted :: try support.run(&context, [context.compiler, "emit-llvm", source], {})
-    for [built, emitted] |result| {
-        try support.expect(&context, result.status == 2 and result.stdout.len == 0 and support.contains(result.stderr, "migrate"), "legacy declarations fail rather than silently discarding native settings")
+    for [
+        "config :: build.BuildConfig{ name = \"old\", source = \"source\" }\n",
+        "artifacts :: &[]\n",
+        "checks :: &[]\n",
+        "translate_c :: &[]\n",
+    ] |declaration| {
+        _ = try support.put(&context, root, "build.hon", try support.concat(&context, ["import \"@std/build\"\n", declaration]))
+        built :: try support.run(&context, [context.compiler, "build", source, "-o", output], {})
+        emitted :: try support.run(&context, [context.compiler, "emit-llvm", source], {})
+        for [built, emitted] |result| {
+            try support.expect(&context, result.status == 2 and result.stdout.len == 0 and support.contains(result.stderr, "migrate"), "legacy declarations fail rather than silently discarding native settings")
+        }
     }
     try support.expect(&context, !try support.exists(&context, output), "legacy config rejection does not produce an executable")
 }
@@ -292,10 +363,12 @@ generated_publications_support_symlinked_build_and_reject_replaced_directories t
     script :: try support.put(&context, root, "generate.sh", "cp \"$1\" \"$2/result\"\n")
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `artifacts :: &[build.Artifact{ name = "assets", default = true, producer = .command{build.Generate{
-        ` inputs = &[build.file("input"), build.file("generate.sh")], outputs = &["result"],
-        ` command = build.Command{ tool = build.external("/bin/sh"), args = &[build.path(build.file("generate.sh")), build.path(build.file("input")), build.destination(), build.path(build.tree("outside"))] },
-        `}} }]
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    _ = try build.generate(b, { name = "assets", default = true,
+        `        inputs = &[build.file("input"), build.file("generate.sh")], outputs = &["result"],
+        `        command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("generate.sh")), build.path(build.file("input")), build.destination(), build.path(build.tree("outside"))] },
+        `    })
+        `}
         `
     )
     for ["first\n", "second\n"] |contents| {
@@ -332,13 +405,14 @@ artifact_names_must_not_alias_on_the_output_filesystem test {
     _ = try support.put(&context, root, "input", "input\n")
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `make proc(name []u8) build.Artifact {
-        ` return build.Artifact{ name = name, producer = .command{build.Generate{
-        `  inputs = &[build.file("input")], outputs = &["result"],
-        `  command = build.Command{ tool = build.external("/bin/sh"), args = &[build.arg("-c"), build.arg("touch producer-ran; cp input \"$1/result\""), build.arg("sh"), build.destination()] },
-        ` }} }
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    for ["Grammar", "grammar"] |name| {
+        `        _ = try build.generate(b, { name = name,
+        `            inputs = &[build.file("input")], outputs = &["result"],
+        `            command = { tool = build.external("/bin/sh"), args = &[build.arg("-c"), build.arg("touch producer-ran; cp input \"$1/result\""), build.arg("sh"), build.destination()] },
+        `        })
+        `    }
         `}
-        `artifacts :: &[make("Grammar"), make("grammar")]
         `
     )
     sensitive :: c.pathconf(ptrcast!(root.ptr), c._PC_CASE_SENSITIVE)
@@ -367,7 +441,7 @@ compatibility_helper_descendants_share_the_native_check_lifetime test {
     )
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `checks :: &[build.Check{ name = "held", command = build.Command{ tool = build.external("/usr/bin/python3"), args = &[build.path(build.file("runner.py"))] } }]
+        `configure proc(b @mut build.Context) void ! build.Error { try build.check(b, { name = "held", command = { tool = build.external("/usr/bin/python3"), args = &[build.path(build.file("runner.py"))] } }) }
         `
     )
     checked :: try support.run(&context, ["/usr/bin/python3", "-c",
@@ -414,13 +488,14 @@ publication_refuses_backup_and_other_artifact_links test {
     _ = try support.put(&context, root, "result", "input\n")
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `make proc(name []u8) build.Artifact {
-        ` return build.Artifact{ name = name, producer = .command{build.Generate{
-        `  inputs = &[build.file("result")], outputs = &["result"],
-        `  command = build.Command{ tool = build.external("/bin/cp"), args = &[build.path(build.file("result")), build.destination()] },
-        ` }} }
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    for ["first", "second", "backup"] |name| {
+        `        _ = try build.generate(b, { name = name,
+        `            inputs = &[build.file("result")], outputs = &["result"],
+        `            command = { tool = build.external("/bin/cp"), args = &[build.path(build.file("result")), build.destination()] },
+        `        })
+        `    }
         `}
-        `artifacts :: &[make("first"), make("second"), make("backup")]
         `
     )
     built :: try support.run(&context, [context.compiler, "build", "--artifact", "first"], { cwd = root })

@@ -29,6 +29,7 @@ Options :: struct {
     env []Env = &[]
     timeout_seconds u32 = 0
     process_group bool = false
+    stdout ?c_int = null
 }
 
 #! run synchronously without a shell, searching PATH for `arguments[0]`.
@@ -46,11 +47,11 @@ run proc(allocator mem.Allocator, arguments [][;0]u8) i32 ! (mem.AllocError | Ru
 #! environment names must be nonempty without '='; names, values, cwd and arguments
 #! cannot contain NUL. repeated environment names use the last override.
 #! zero timeout waits indefinitely; deadlines use the monotonic clock.
-#! process_group creates a private group and handles SIGINT/SIGTERM cancellation
-#! while waiting, restoring the calling thread's original signal mask on return.
-#! timeout, cancellation and wait failures kill and reap the child; with process_group
-#! they also kill its descendants that remain in that group.
-#! inherits stdin/stdout/stderr and returns exit code or 128 plus terminating signal.
+#! process_group creates an independently supervised private group for each command.
+#! the supervisor also terminates that group if its Honey owner exits or is killed.
+#! cancellation restores the calling thread's original signal mask on return.
+#! timeout, cancellation and wait failures kill and reap the child.
+#! stdout optionally borrows a descriptor for child output.
 run_with_options proc(
     allocator mem.Allocator,
     arguments [][;0]u8,
@@ -64,6 +65,9 @@ run_with_options proc(
     for options.env |entry| {
         if (entry.name.len == 0 or contains_nul(entry.name) or contains_nul(entry.value)) return .invalid_arguments
         for entry.name |byte| { if (byte == '=') return .invalid_arguments }
+    }
+    if options.stdout |descriptor| {
+        if (c.fcntl(descriptor, c.F_GETFD) < 0) return .spawn_failed
     }
     if (arguments.len == maxval!(usize)) return .out_of_memory
 
@@ -83,8 +87,8 @@ run_with_options proc(
         if inherited |values| {
             while (values[inherited_count] != null) inherited_count += 1
         }
-        if (inherited_count == maxval!(usize) or options.env.len > maxval!(usize) - inherited_count - 1) return .out_of_memory
-        environment_descriptors = try mem.alloc(?*mut c_char, allocator, inherited_count + options.env.len + 1)
+        if (inherited_count > maxval!(usize) - 2 or options.env.len > maxval!(usize) - inherited_count - 2) return .out_of_memory
+        environment_descriptors = try mem.alloc(?*mut c_char, allocator, inherited_count + options.env.len + 2)
         byte_count := usize(0)
         for options.env |entry| {
             if (entry.name.len > maxval!(usize) - byte_count) return .out_of_memory
@@ -134,44 +138,27 @@ run_with_options proc(
         environment_descriptors[count] = null
         environment = environment_descriptors.ptr
     }
+    if (options.process_group) return try run_grouped(allocator, arguments, descriptors, environment, options)
 
     directory []mut u8 := &[]
     defer mem.free(allocator, directory)
     actions c.posix_spawn_file_actions_t := null
     action_pointer ?*c.posix_spawn_file_actions_t := null
     defer { if (actions != null) _ = c.posix_spawn_file_actions_destroy(&actions) }
-    if (options.cwd.len != 0) {
-        if (options.cwd.len == maxval!(usize)) return .out_of_memory
-        directory = try mem.alloc(u8, allocator, options.cwd.len + 1)
-        memcopy!(directory[..options.cwd.len], options.cwd)
-        directory[options.cwd.len] = 0
+    if (options.cwd.len != 0 or options.stdout != null) {
+        if (options.cwd.len != 0) {
+            if (options.cwd.len == maxval!(usize)) return .out_of_memory
+            directory = try mem.alloc(u8, allocator, options.cwd.len + 1)
+            memcopy!(directory[..options.cwd.len], options.cwd)
+            directory[options.cwd.len] = 0
+        }
         if (c.posix_spawn_file_actions_init(&actions) != 0) return .spawn_failed
-        if (c.posix_spawn_file_actions_addchdir_np(&actions, ptrcast!(directory.ptr)) != 0) return .spawn_failed
+        if (options.cwd.len != 0 and c.posix_spawn_file_actions_addchdir_np(&actions, ptrcast!(directory.ptr)) != 0) return .spawn_failed
+        if options.stdout |descriptor| {
+            if (posix_spawn_file_actions_adddup2(&actions, descriptor, 1) != 0) return .spawn_failed
+            if (descriptor > 2 and posix_spawn_file_actions_addclose(&actions, descriptor) != 0) return .spawn_failed
+        }
         action_pointer = &actions
-    }
-
-    attributes c.posix_spawnattr_t := null
-    attribute_pointer ?*c.posix_spawnattr_t := null
-    defer { if (attributes != null) _ = c.posix_spawnattr_destroy(&attributes) }
-    # Darwin sigset_t uses bit (signal - 1): SIGINT and SIGTERM.
-    cancellation [1]mut c.sigset_t := [16386]
-    original_mask [1]mut c.sigset_t := [0]
-    if (options.process_group) {
-        if (c.pthread_sigmask(c.SIG_BLOCK, cancellation[..].ptr, original_mask[..].ptr) != 0) return .wait_failed
-    }
-    defer {
-        if (options.process_group) _ = c.pthread_sigmask(c.SIG_SETMASK, original_mask[..].ptr, null)
-    }
-    if (options.process_group) {
-        # signals already blocked by the caller are not cancellation requests.
-        cancellation[0] = cancellation[0] & (maxval!(c.sigset_t) - original_mask[0])
-        if (c.posix_spawnattr_init(&attributes) != 0) return .spawn_failed
-        if (
-            c.posix_spawnattr_setflags(&attributes, c.POSIX_SPAWN_SETPGROUP | c.POSIX_SPAWN_SETSIGMASK) != 0
-            or c.posix_spawnattr_setpgroup(&attributes, 0) != 0
-            or c.posix_spawnattr_setsigmask(&attributes, original_mask[..].ptr) != 0
-        ) return .spawn_failed
-        attribute_pointer = &attributes
     }
 
     executable_is_path := false
@@ -215,7 +202,7 @@ run_with_options proc(
             candidate[length + 1 + arguments[0].len] = 0
             result :: c.posix_spawn(
                 pid[..].ptr, ptrcast!(candidate.ptr), action_pointer,
-                attribute_pointer, descriptors.ptr, environment,
+                null, descriptors.ptr, environment,
             )
             if (result == 0) {
                 spawned = true
@@ -228,45 +215,21 @@ run_with_options proc(
     } else {
         if (c.posix_spawnp(
             pid[..].ptr, ptrcast!(arguments[0].ptr), action_pointer,
-            attribute_pointer, descriptors.ptr, environment,
+            null, descriptors.ptr, environment,
         ) != 0) return .spawn_failed
     }
     active := true
     defer {
         if (active) {
-            target := pid[0]
-            if (options.process_group) target = -target
-            if (options.process_group) {
-                _ = c.kill(target, c.SIGTERM)
-                for (0..usize(1000)) |_| {
-                    if (child_exited(pid[0]) catch |_| true) break
-                    _ = c.usleep(1000)
-                }
-            }
-            _ = c.kill(target, c.SIGKILL)
+            _ = c.kill(pid[0], c.SIGKILL)
             reap(pid[0])
         }
     }
-    polling :: options.process_group or options.timeout_seconds != 0
+    polling :: options.timeout_seconds != 0
     status [1]mut c_int := [0]
     while true {
-        if (options.process_group and cancellation[0] != 0) {
-            pending [1]mut c.sigset_t := [0]
-            if (c.sigpending(pending[..].ptr) != 0) return .wait_failed
-            if ((pending[0] & cancellation[0]) != 0) {
-                received [1]mut c_int := [0]
-                if (c.sigwait(cancellation[..].ptr, received[..].ptr) != 0) return .wait_failed
-                return .interrupted
-            }
-        }
         flags :: if (polling) c.WNOHANG else 0
-        waited := c_int(0)
-        if (options.process_group) {
-            if (try child_exited(pid[0])) {
-                _ = c.kill(-pid[0], c.SIGKILL)
-                waited = c.waitpid(pid[0], status[..].ptr, 0)
-            }
-        } else waited = c.waitpid(pid[0], status[..].ptr, flags)
+        waited :: c.waitpid(pid[0], status[..].ptr, flags)
         if (waited < 0) {
             if (c.__error()?^ == c.EINTR) continue
             return .wait_failed
@@ -288,6 +251,293 @@ run_with_options proc(
         if (polling) _ = c.usleep(1000)
     }
 }
+
+@hide:file
+run_grouped proc(
+    allocator mem.Allocator, arguments [][;0]u8, descriptors []mut ?*mut c_char,
+    environment ?*mut ?*mut c_char, options Options,
+) i32 ! (mem.AllocError | RunError) {
+    directory []mut u8 := &[]
+    defer mem.free(allocator, directory)
+    if (options.cwd.len != 0) {
+        if (options.cwd.len == maxval!(usize)) return .out_of_memory
+        directory = try mem.alloc(u8, allocator, options.cwd.len + 1)
+        memcopy!(directory[..options.cwd.len], options.cwd)
+        directory[options.cwd.len] = 0
+    }
+
+    executable_is_path := false
+    for arguments[0] |byte| { if (byte == '/') executable_is_path = true }
+    search_path :: c.getenv("PATH")
+    path := if (search_path) |value| c_string(value) else "/usr/bin:/bin"
+    for options.env |entry| { if mem.eql(entry.name, "PATH") path = entry.value }
+    path_count := usize(1)
+    path_bytes := usize(0)
+    if (!executable_is_path) {
+        for path |byte| { if (byte == ':') path_count += 1 }
+        if (arguments[0].len > maxval!(usize) - 3) return .out_of_memory
+        suffix :: arguments[0].len + 3
+        if (path_count > divtrunc!(maxval!(usize) - path.len, suffix)) return .out_of_memory
+        path_bytes = path.len + path_count * suffix
+    }
+    paths :: try mem.alloc(?*mut c_char, allocator, path_count)
+    defer mem.free(allocator, paths)
+    bytes :: try mem.alloc(u8, allocator, path_bytes)
+    defer mem.free(allocator, bytes)
+    if (executable_is_path) paths[0] = descriptors[0]
+    else {
+        start := usize(0)
+        offset := usize(0)
+        count := usize(0)
+        for 0..(path.len + 1) |index| {
+            if (index != path.len and path[index] != ':') continue
+            paths[count] = ptrcast!(bytes[offset..].ptr)
+            count += 1
+            if (index == start) {
+                bytes[offset] = '.'
+                offset += 1
+            } else {
+                memcopy!(bytes[offset..offset + index - start], path[start..index])
+                offset += index - start
+            }
+            bytes[offset] = '/'
+            offset += 1
+            memcopy!(bytes[offset..offset + arguments[0].len], arguments[0])
+            offset += arguments[0].len
+            bytes[offset] = 0
+            offset += 1
+            start = index + 1
+        }
+    }
+
+    # shutdown requests cleanup even if a concurrent exec retained the owner endpoint.
+    channels [6]mut c_int := [-1, -1, -1, -1, -1, -1]
+    defer { for channels |descriptor| { if (descriptor >= 0) _ = c.close(descriptor) } }
+    if (socketpair(1, 1, 0, channels[..].ptr) != 0) return .spawn_failed
+    for 1..usize(3) |index| {
+        if (c.pipe(channels[index * 2..].ptr) != 0) return .spawn_failed
+    }
+    for channels |descriptor, index| {
+        if (descriptor < 3) {
+            replacement :: c.fcntl(descriptor, c.F_DUPFD_CLOEXEC, c_int(3))
+            if (replacement < 0) return .spawn_failed
+            _ = c.close(descriptor)
+            channels[index] = replacement
+        } else if (c.fcntl(descriptor, c.F_SETFD, c.FD_CLOEXEC) < 0) return .spawn_failed
+    }
+    poll_descriptors [2]c_int :: [channels[0], channels[2]]
+    for poll_descriptors |descriptor| {
+        flags :: c.fcntl(descriptor, c.F_GETFL)
+        if (flags < 0 or c.fcntl(descriptor, c.F_SETFL, flags | c.O_NONBLOCK) < 0) return .spawn_failed
+    }
+    # Darwin sigset_t uses bit (signal - 1): SIGINT and SIGTERM.
+    cancellation [1]mut c.sigset_t := [16386]
+    original_mask [1]mut c.sigset_t := [0]
+    if (c.pthread_sigmask(c.SIG_BLOCK, cancellation[..].ptr, original_mask[..].ptr) != 0) return .wait_failed
+    defer _ = c.pthread_sigmask(c.SIG_SETMASK, original_mask[..].ptr, null)
+    cancellation[0] = cancellation[0] & (maxval!(c.sigset_t) - original_mask[0])
+    started :: if (options.timeout_seconds != 0) try monotonic_nanoseconds() else u64(0)
+    owner :: c.getpid()
+    guard :: __fork()
+    if (guard < 0) return .spawn_failed
+    if (guard == 0) {
+        supervise_group(paths, descriptors.ptr, environment, directory, options.stdout, original_mask[0], owner, channels[..])
+        c._exit(127)
+        return .spawn_failed
+    }
+    close_indices [4]usize :: [0, 3, 4, 5]
+    for close_indices |index| {
+        _ = c.close(channels[index])
+        channels[index] = -1
+    }
+    defer {
+        _ = shutdown(channels[1], 1)
+        _ = c.close(channels[1])
+        channels[1] = -1
+        reap(guard)
+    }
+    while true {
+        if (cancellation[0] != 0) {
+            pending [1]mut c.sigset_t := [0]
+            if (c.sigpending(pending[..].ptr) != 0) return .wait_failed
+            if ((pending[0] & cancellation[0]) != 0) {
+                received [1]mut c_int := [0]
+                if (c.sigwait(cancellation[..].ptr, received[..].ptr) != 0) return .wait_failed
+                return .interrupted
+            }
+        }
+        exited :: try child_exited(guard)
+        status [1]mut c_int := [0]
+        amount :: c.read(channels[2], status[..].ptr, c_ulong(sizeof!(c_int)))
+        if (amount == c_long(sizeof!(c_int))) {
+            if (status[0] == -1) return .spawn_failed
+            if (status[0] == -2) return .wait_failed
+            signal :: status[0] & 127
+            if (signal == 0) return i32(divtrunc!(status[0], 256) & 255)
+            return i32(128 + signal)
+        }
+        if (amount == 0) return .wait_failed
+        if (exited) return .wait_failed
+        if (amount < 0 and c.__error()?^ != c.EAGAIN and c.__error()?^ != c.EINTR) return .wait_failed
+        if (
+            options.timeout_seconds != 0
+            and try monotonic_nanoseconds() - started >= u64(options.timeout_seconds) * 1000000000
+        ) return .timed_out
+        # ponytail: 1 ms polling for deadlines/signals; use kqueue if wait overhead matters.
+        _ = c.usleep(1000)
+    }
+}
+
+@hide:file
+supervise_group proc(
+    paths []?*mut c_char, arguments ?*?*mut c_char, environment ?*?*mut c_char,
+    directory []u8, stdout ?c_int, original_mask c.sigset_t, owner c_int, channels []c_int,
+) void {
+    # only async-signal-safe C operations and kernel calls below this fork boundary.
+    retained [8]c_int :: [0, 1, 2, channels[0], channels[3], channels[4], channels[5], stdout orelse 1]
+    if (c.setpgid(0, 0) != 0 or !close_inherited_descriptors(retained[..])) {
+        report_group_status(channels[3], -1)
+        return
+    }
+    alive [1]mut u8 := [0]
+    if (c.getppid() != owner or c.read(channels[0], alive[..].ptr, 1) == 0) return
+    child :: __fork()
+    if (child < 0) {
+        report_group_status(channels[3], -1)
+        return
+    }
+    if (child == 0) {
+        _ = c.close(channels[0])
+        _ = c.close(channels[3])
+        _ = c.close(channels[4])
+        exec_group_command(paths, arguments, environment, directory, stdout, original_mask, channels[5])
+        c._exit(127)
+        return
+    }
+    _ = c.close(channels[5])
+    _ = c.close(0)
+    _ = c.close(1)
+    _ = c.close(2)
+    if stdout |descriptor| { if (descriptor > 2) _ = c.close(descriptor) }
+    # the child also sets its group before exec; either side may win this race.
+    _ = c.setpgid(child, child)
+    failed := false
+    owner_gone := false
+    pause [1]c.timespec :: [{ tv_sec = 0, tv_nsec = 1000000 }]
+    while true {
+        exited :: child_exited(child) catch |_| {
+            failed = true
+            break
+        }
+        if (exited) break
+        amount :: c.read(channels[0], alive[..].ptr, 1)
+        if (c.getppid() != owner or amount == 0 or (amount < 0 and c.__error()?^ != c.EAGAIN and c.__error()?^ != c.EINTR)) {
+            owner_gone = true
+            _ = c.kill(-child, c.SIGTERM)
+            grace_started :: monotonic_nanoseconds() catch |_| { break }
+            while true {
+                if (child_exited(child) catch |_| true) break
+                now :: monotonic_nanoseconds() catch |_| { break }
+                if (now - grace_started >= 1000000000) break
+                _ = nanosleep(pause[..].ptr, null)
+            }
+            break
+        }
+        _ = nanosleep(pause[..].ptr, null)
+    }
+    # WNOWAIT keeps the group leader's PID reserved until the last group signal.
+    _ = c.kill(-child, c.SIGKILL)
+    status [1]mut c_int := [0]
+    while (c.waitpid(child, status[..].ptr, 0) < 0) {
+        if (c.__error()?^ != c.EINTR) {
+            failed = true
+            break
+        }
+    }
+    exec_failure [1]mut u8 := [0]
+    amount := c_long(0)
+    while true {
+        amount = c.read(channels[4], exec_failure[..].ptr, 1)
+        if (amount >= 0 or c.__error()?^ != c.EINTR) break
+    }
+    if (!owner_gone) {
+        result := status[0]
+        if (failed or amount < 0) result = -2
+        else if (amount != 0) result = -1
+        report_group_status(channels[3], result)
+    }
+}
+
+@hide:file
+exec_group_command proc(
+    paths []?*mut c_char, arguments ?*?*mut c_char, environment ?*?*mut c_char,
+    directory []u8, stdout ?c_int, original_mask c.sigset_t, failure c_int,
+) void {
+    mask [1]c.sigset_t :: [original_mask]
+    ready := c.setpgid(0, 0) == 0 and sigprocmask(c.SIG_SETMASK, mask[..].ptr, null) == 0
+    if (ready and directory.len != 0) ready = c.chdir(ptrcast!(directory.ptr)) == 0
+    if (ready) {
+        if stdout |descriptor| {
+            ready = c.dup2(descriptor, 1) >= 0 and c.fcntl(1, c.F_SETFD, c_int(0)) >= 0
+            if (descriptor > 2) _ = c.close(descriptor)
+        }
+    }
+    if (ready) {
+        for paths |path| {
+            _ = c.execve(path, arguments, environment)
+            error :: c.__error()?^
+            if (error != c.ENOENT and error != c.ENOTDIR and error != c.EACCES and error != c.ELOOP and error != c.ENAMETOOLONG) break
+        }
+    }
+    byte [1]u8 :: [1]
+    while (c.write(failure, byte[..].ptr, 1) < 0 and c.__error()?^ == c.EINTR) {}
+}
+
+@hide:file
+DescriptorInfo :: c_struct { descriptor c_int, kind c_uint }
+
+@hide:file
+close_inherited_descriptors proc(retained []c_int) bool {
+    # Darwin proc_info lists descriptors without libc allocation, including other
+    # active guards' pipe writers. ponytail: repeated scans bound stack use;
+    # enlarge batches if FD-heavy launches become costly.
+    entries [32]mut DescriptorInfo := undefined
+    while true {
+        amount :: syscall(336, c_int(2), c.getpid(), c_int(1), u64(0), entries[..].ptr, c_int(sizeof!(DescriptorInfo) * entries.len))
+        if (amount < 0) {
+            if (c.__error()?^ == c.EINTR) continue
+            return false
+        }
+        closed := false
+        for 0..usize(divtrunc!(amount, c_int(sizeof!(DescriptorInfo)))) |index| {
+            descriptor :: entries[index].descriptor
+            keep := false
+            for retained |value| { if (value == descriptor) keep = true }
+            if (!keep) {
+                if (c.close(descriptor) != 0 and c.__error()?^ != c.EINTR) return false
+                closed = true
+            }
+        }
+        if (!closed) return true
+    }
+}
+
+@hide:file
+report_group_status proc(descriptor, value c_int) void {
+    status [1]c_int :: [value]
+    while (c.write(descriptor, status[..].ptr, c_ulong(sizeof!(c_int))) < 0 and c.__error()?^ == c.EINTR) {}
+}
+
+@hide:file
+sigprocmask c_func(how c_int, mask ?*c.sigset_t, previous ?*mut c.sigset_t) c_int
+@hide:file
+syscall c_func(number c_int, ...) c_int
+@hide:file
+__fork c_func() c_int
+@hide:file
+socketpair c_func(domain, kind, protocol c_int, descriptors *mut c_int) c_int
+@hide:file
+shutdown c_func(descriptor, how c_int) c_int
 
 @hide:file
 child_exited proc(pid c_int) bool ! RunError {
@@ -331,3 +581,10 @@ reap proc(pid c_int) void {
     status [1]mut c_int := [0]
     while (c.waitpid(pid, status[..].ptr, 0) < 0 and c.__error()?^ == c.EINTR) {}
 }
+
+@hide:file
+posix_spawn_file_actions_adddup2 c_func(actions ?*mut c.posix_spawn_file_actions_t, source, destination c_int) c_int
+@hide:file
+posix_spawn_file_actions_addclose c_func(actions ?*mut c.posix_spawn_file_actions_t, descriptor c_int) c_int
+@hide:file
+nanosleep c_func(request ?*c.timespec, remaining ?*mut c.timespec) c_int

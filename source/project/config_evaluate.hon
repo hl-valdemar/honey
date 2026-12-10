@@ -7,16 +7,24 @@ import "@source/ir"
 import "@source/interpreter"
 
 @hide
-ArtifactShape :: struct { count usize, producer_variants usize }
+GraphCounts :: struct {
+    nodes usize = 0
+    checks usize = 0
+    refs usize = 0
+    args usize = 0
+    env usize = 0
+    texts usize = 0
+    bindings usize = 0
+    bytes usize = 0
+}
 
 @hide
-config_artifact_shape proc(session @mut compilation.Compilation, runtime io.Io, store @mut diagnostics.Store, build_package, project_package compilation.PackageId) ArtifactShape ! Error {
-    source :: "__honey_build :: import \"build\"\n__honey_project :: import \"project\"\nentry proc() []__honey_build.Artifact { return __honey_project.artifacts }\n"
+config_evaluation_module proc(session @mut compilation.Compilation, store @mut diagnostics.Store, build_package, project_package compilation.PackageId, source []u8) ir.Module ! Error {
     bytes := arraylist.init(u8, session.allocator)
     defer arraylist.deinit(&bytes)
     for source |byte| try arraylist.append(&bytes, byte)
     package :: try compilation.add_package(session)
-    file :: try compilation.add_source(session, package, "<honey-artifact-count>", &bytes, store)
+    file :: try compilation.add_source(session, package, "<honey-build-config>", &bytes, store)
     packages [2]compilation.PackageId :: [build_package, project_package]
     for packages |target, index| {
         declaration :: compilation.declaration(session, file, index)
@@ -24,26 +32,64 @@ config_artifact_shape proc(session @mut compilation.Compilation, runtime io.Io, 
     }
     tree :: ast.view(&session.builder, compilation.source(session, file).root)
     entry :: compilation.declaration(session, file, ast.package_decl_count(&tree) - 1)
-    module := try compilation.compile_evaluation(session, entry, store)
+    return try compilation.compile_evaluation(session, entry, store)
+}
+
+@hide
+config_graph_counts proc(session @mut compilation.Compilation, runtime io.Io, store @mut diagnostics.Store, build_package, project_package compilation.PackageId) GraphCounts ! Error {
+    module := try config_evaluation_module(session, store, build_package, project_package, graph_count_source)
     defer ir.deinit(&module)
-    if (diagnostics.count(store) == 0) {
-        outcome := try interpreter.run_evaluation(session.allocator, &module, store)
-        defer interpreter.deinit(&outcome)
-        if (outcome.trap == null and diagnostics.count(store) == 0) {
-            if (outcome.value.type != .record or outcome.value.uninitialized) return .invalid_config
-            slice :: module.arrays.items[usize(outcome.value.array_type)]
-            if (slice.fields.len != 2 or slice.element != .record) return .invalid_config
-            artifact :: module.arrays.items[usize(slice.element_array)]
-            if (artifact.fields.len != 3 or artifact.fields[2].type != .record) return .invalid_config
-            producer :: module.arrays.items[usize(artifact.fields[2].array_type)]
-            if (!producer.is_union or (producer.fields.len != 1 and producer.fields.len != 2)) return .invalid_config
-            count :: ir.aggregate_item(&module, outcome.value, 1)
-            if (count.uninitialized or count.type != .usize or count.data.unsigned > 65536) return .invalid_config
-            return ArtifactShape{ count = usize(count.data.unsigned), producer_variants = producer.fields.len }
-        }
+    if (diagnostics.count(store) != 0) {
+        try report_config_diagnostics(runtime, session, store)
+        return .invalid_config
     }
-    for store.list.items |diagnostic| {
-        try diagnostics.render(io.stderr(runtime), compilation.source_files(session), diagnostic, "build config")
+    outcome := try interpreter.run_evaluation(session.allocator, &module, store)
+    defer interpreter.deinit(&outcome)
+    if (outcome.trap != null or diagnostics.count(store) != 0) {
+        try report_config_diagnostics(runtime, session, store)
+        return .invalid_config
     }
+    if (!record_fields(&module, outcome.value, 2)) return .invalid_config
+    try config_evaluation_failure(runtime, ir.aggregate_item(&module, outcome.value, 0))
+    value :: ir.aggregate_item(&module, outcome.value, 1)
+    if (!record_fields(&module, value, 8)) return .invalid_config
+    counts [8]mut usize := undefined
+    for counts[..] |@count, index| {
+        field :: ir.aggregate_item(&module, value, index)
+        if (field.uninitialized or field.type != .usize) return .invalid_config
+        limit :: if (index == 7) u64(1048576) else u64(65536)
+        if (field.data.unsigned > limit) return .invalid_config
+        count^ = usize(field.data.unsigned)
+    }
+    return GraphCounts{
+        nodes = counts[0], checks = counts[1], refs = counts[2], args = counts[3],
+        env = counts[4], texts = counts[5], bindings = counts[6], bytes = counts[7],
+    }
+}
+
+@hide
+config_evaluation_failure proc(runtime io.Io, value ir.Value) void ! Error {
+    if (value.uninitialized or value.type != .u8) return .invalid_config
+    if (value.data.unsigned == 0) return
+    message :: match value.data.unsigned {
+        1: "honey build: configure rejected a foreign-context or wrong-kind handle\n"
+        2: "honey build: configure rejected invalid graph settings; set_target must precede registration and macos_deployment_target must be decimal major.minor[.patch], at least 11.0 for Apple Silicon (major <= 65535, minor/patch <= 255)\n"
+        else: "honey build: configuration exceeded its counted storage or changed between evaluation passes\n"
+    }
+    try io.write_all(io.stderr(runtime), message)
     return .invalid_config
 }
+
+@hide:file
+graph_count_source ::
+    `__honey_build :: import "build"
+    `__honey_project :: import "project"
+    `CountSnapshot :: struct { failure u8 = 0, counts __honey_build.GraphCounts = __honey_build.GraphCounts{} }
+    `entry proc() CountSnapshot {
+    ` b := __honey_build.Context{}
+    ` __honey_project.configure(&b) catch |err| {
+    `  return CountSnapshot{failure = match err { .invalid_handle: u8(1), .invalid_config: u8(2), .capacity_exceeded: u8(3) }}
+    ` }
+    ` return CountSnapshot{counts = b.counts}
+    `}
+    `

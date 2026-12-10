@@ -4,6 +4,11 @@ import "@tests/support"
 
 @hide:file
 translate proc(context @mut support.Context, project [;0]u8, package [;0]u8, header [;0]u8, selections [][;0]u8) support.Result ! support.Error {
+    return try translate_omitting(context, project, package, header, selections, &[])
+}
+
+@hide:file
+translate_omitting proc(context @mut support.Context, project [;0]u8, package [;0]u8, header [;0]u8, selections [][;0]u8, prefixes [][;0]u8) support.Result ! support.Error {
     arguments := arraylist.init([;0]u8, context.allocator)
     defer arraylist.deinit(&arguments)
     initial [9][;0]u8 :: [context.compiler, "translate-c", package, "--project", project, "--target", "arm64-apple-macos11", "--header", header]
@@ -11,6 +16,10 @@ translate proc(context @mut support.Context, project [;0]u8, package [;0]u8, hea
     for (selections) |selection| {
         try arraylist.append(&arguments, "--symbol")
         try arraylist.append(&arguments, selection)
+    }
+    for prefixes |prefix| {
+        try arraylist.append(&arguments, "--omit-prefix")
+        try arraylist.append(&arguments, prefix)
     }
     return try support.run(context, arguments.items, support.RunOptions{})
 }
@@ -84,7 +93,7 @@ hyphenated_package_names_preserve_paths test {
     try support.directory(&context, try support.path(&context, project, "source"))
     _ = try support.put(&context, project, "build.hon", "# project-root marker\n")
     header :: try support.path(&context, context.root, "tests/cimport/fixtures/bindings.h")
-    rejected [12][;0]u8 :: ["", ".", "..", "../escape", "nested/package", "nested\\package", "with space", "bad.name", "bad@name", "1package", "c", "__c_types"]
+    rejected [15][;0]u8 :: ["", ".", "..", "../escape", "nested/package", "nested\\package", "with space", "bad.name", "bad@name", "1package", "c", "__c_types", "C", "__C_TYPES", "__c_Types"]
     for (rejected) |name| {
         result :: try translate(&context, project, name, header, &["ANSWER"])
         try support.expect(&context, result.status == 2, "unsafe or reserved package name was accepted")
@@ -316,7 +325,7 @@ omitted_target_uses_project_configuration_and_override_preserves_validation test
     root :: try support.path(&context, context.temporary, "project")
     created :: try support.run(&context, &[context.compiler, "new", root], {})
     try support.expect_result(&context, created, 0, "", "")
-    config :: try support.put(&context, root, "build.hon", "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\", macos_deployment_target = \"15.0\", libraries = &[\"not_installed\"], linkage = .static }} }]\n")
+    config :: try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\", libraries = &[\"not_installed\"], linkage = .static })\n}\n")
     header :: try support.put(&context, root, "version.h", "#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 150000\ntypedef long Version;\n#else\ntypedef int Version;\n#endif\n")
     source :: try support.put(&context, root, "source/main.hon", "binding :: import \"@ffi/versioned\"\nmain proc() i32 { return i32(sizeof!(binding.Version)) }\n")
     for ([false, true]) |override| {
@@ -339,13 +348,29 @@ omitted_target_uses_project_configuration_and_override_preserves_validation test
         expected i32 :: if (override) 4 else 8
         try support.expect_result(&context, result, expected, "", "")
     }
+    graphs [3][]u8 :: [
+        "",
+        "_ = try build.generate(b, { name = \"files\", default = true, outputs = &[\"unused\"], command = { tool = build.external(\"unused-generator\") } })\n",
+        "_ = try build.translate_c(b, { name = \"headers\", default = true, headers = &[build.file(\"version.h\")], selection = .all{} })\n",
+    ]
+    for graphs |graph| {
+        try support.write(&context, config, try support.concat(&context, &[
+            "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n",
+            graph, "}\n",
+        ]))
+        translated :: try support.run(&context, &[context.compiler, "translate-c", "versioned", "--project", root, "--header", header, "--all"], {})
+        try support.expect_result(&context, translated, 0, "", "")
+        consumed :: try support.run(&context, &[context.compiler, "run", source], {})
+        try support.expect_result(&context, consumed, 8, "", "")
+        try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "build/files")), "standalone translation executed the graph default")
+    }
     bindings :: try support.path(&context, root, "ffi/versioned/bindings.hon")
     original :: try support.read(&context, bindings)
-    try support.write(&context, config, "artifacts ::\n")
+    try support.write(&context, config, "configure proc(\n")
     rejected :: try support.run(&context, &[context.compiler, "translate-c", "versioned", "--project", root, "--header", header, "--symbol", "Version"], {})
     try support.expect(&context, rejected.status == 2 and mem.eql(original, try support.read(&context, bindings)), "invalid configuration must not silently choose a target or change bindings")
     explicit :: try translate(&context, root, "versioned", header, &["Version"])
-    try support.expect(&context, explicit.status == 2 and mem.eql(original, try support.read(&context, bindings)), "explicit target bypassed malformed naming configuration or changed bindings")
+    try support.expect(&context, explicit.status == 2 and mem.eql(original, try support.read(&context, bindings)), "explicit target bypassed malformed project configuration or changed bindings")
     empty :: try support.run(&context, &[context.compiler, "translate-c", "versioned", "--project", root, "--header", header, "--symbol", "Version", "--target", ""], {})
     try support.expect(&context, empty.status == 2, "empty explicit target must not fall back to project configuration")
 }
@@ -577,7 +602,7 @@ fixed_width_types_and_documented_parameters test {
     try expect_native_answer(&context, source, &[implementation])
 }
 
-project_local_prefix_omission_preserves_c_linkage test {
+explicit_prefix_omission_preserves_c_linkage test {
     context := try support.init("cimport_prefix")
     defer support.deinit(&context)
     project :: try support.path(&context, context.temporary, "project")
@@ -585,10 +610,10 @@ project_local_prefix_omission_preserves_c_linkage test {
     try support.expect_result(&context, created, 0, "", "")
     config :: try support.put(&context, project, "build.hon",
         `import "@std/build"
-        `artifacts :: &[build.Artifact{ name = "app", default = true, producer = .executable{build.Executable{ source = "source", macos_deployment_target = "11.0" }} }]
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    _ = try build.executable(b, { name = "app", default = true, source = "source" })
+        `}
         `installation :: build.InstallConfig{ version = "prefix-check" }
-        `prefix proc() [][]u8 { return &["ns_", "NS_", "ns_ns_"] }
-        `translate_c :: &[build.TranslateCConfig{ name = "short", omit_prefix = $prefix() }]
         `
     )
     header :: try support.put(&context, project, "prefix.h",
@@ -613,7 +638,7 @@ project_local_prefix_omission_preserves_c_linkage test {
         `
     )
     selections [14][;0]u8 :: ["ns_move", "ns_proc", "ns_identity", "ns_Tag", "ns_Mode", "ns_ANSWER", "ns_ns_ONCE", "OTHER_KEEP", "before_ns_KEEP", "ns_OBJECT", "ns_TARGET", "ns_Count", "ns_Callback", "ns_Point"]
-    generated :: try translate(&context, project, "short", header, selections[..])
+    generated :: try translate_omitting(&context, project, "short", header, selections[..], &["ns_", "NS_", "ns_ns_"])
     try support.expect_result(&context, generated, 0, "", "")
     bindings_path :: try support.path(&context, project, "ffi/short/bindings.hon")
     common_path :: try support.path(&context, project, "ffi/__c_types/bindings.hon")
@@ -628,13 +653,13 @@ project_local_prefix_omission_preserves_c_linkage test {
     try support.expect(&context, support.contains(bindings, "@\"proc\" :: ns_proc"), "transformed Honey keyword was not escaped")
     try support.expect(&context, support.contains(common, "ns_Point :: c_struct") and support.contains(common, "ns_value c_int") and support.contains(common, "ns_point ns_Point"), "prefix omission changed shared nominal names or fields")
     try support.expect(&context, support.contains(recipe, "\"omit_prefix\":[\"ns_\",\"NS_\",\"ns_ns_\"]") and support.contains(recipe, "ns_move"), "recipe omitted the naming rule or original external name")
-    again :: try translate(&context, project, "short", header, selections[..])
+    again :: try translate_omitting(&context, project, "short", header, selections[..], &["ns_", "NS_", "ns_ns_"])
     try support.expect_result(&context, again, 0, "", "")
     try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "prefix regeneration is not deterministic")
     other :: try translate(&context, project, "shorter", header, &["ns_move"])
     try support.expect_result(&context, other, 0, "", "")
     other_bindings :: try support.read(&context, try support.path(&context, project, "ffi/shorter/bindings.hon"))
-    try support.expect(&context, support.contains(other_bindings, "ns_move c_func") and support.contains(other_bindings, "ns_Point :: alias"), "package rule matching was not exact")
+    try support.expect(&context, support.contains(other_bindings, "ns_move c_func") and support.contains(other_bindings, "ns_Point :: alias"), "standalone prefix options leaked into another export")
     source :: try support.put(&context, project, "source/main.hon",
         `a :: import "@ffi/short"
         `b :: import "@ffi/shorter"
@@ -655,8 +680,8 @@ project_local_prefix_omission_preserves_c_linkage test {
     try support.expect(&context, hidden.status == 1, "original C function remained publicly accessible")
     renamed_selection :: try translate(&context, project, "short", header, &["move"])
     try support.expect(&context, renamed_selection.status == 1 and mem.eql(bindings, try support.read(&context, bindings_path)), "--symbol stopped selecting original C names or failure modified bindings")
-    try support.write(&context, config, "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\", macos_deployment_target = \"15.0\" }} }]\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_n\"] }]\n")
-    changed :: try translate(&context, project, "short", header, selections[..])
+    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n")
+    changed :: try translate_omitting(&context, project, "short", header, selections[..], &["ns_n"])
     try support.expect_result(&context, changed, 0, "", "")
     try support.expect(&context, support.contains(try support.read(&context, bindings_path), "s_ONCE c_int :: 3") and support.contains(try support.read(&context, recipe_path), "\"omit_prefix\":[\"ns_n\"]"), "changing prefix did not regenerate the public API and recipe")
     default_target :: try support.run(&context, &[context.compiler, "translate-c", "default", "--project", project, "--header", header, "--symbol", "ns_TARGET"], {})
@@ -664,11 +689,10 @@ project_local_prefix_omission_preserves_c_linkage test {
     default_project :: try support.path(&context, context.temporary, "default_project")
     initialized :: try support.run(&context, &[context.compiler, "new", default_project], {})
     try support.expect_result(&context, initialized, 0, "", "")
-    _ = try support.put(&context, default_project, "build.hon", "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\", macos_deployment_target = \"15.0\" }} }]\ntranslate_c :: &[build.TranslateCConfig{ name = \"short-lib\", omit_prefix = &[\"ns_\"] }]\n")
-    implicit :: try support.run(&context, &[context.compiler, "translate-c", "short-lib", "--project", default_project, "--header", header, "--symbol", "ns_TARGET"], {})
+    _ = try support.put(&context, default_project, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n")
+    implicit :: try support.run(&context, &[context.compiler, "translate-c", "short-lib", "--project", default_project, "--header", header, "--symbol", "ns_TARGET", "--omit-prefix", "ns_"], {})
     try support.expect_result(&context, implicit, 0, "", "")
-    try support.expect(&context, support.contains(try support.read(&context, try support.path(&context, default_project, "ffi/short-lib/bindings.hon")), "TARGET c_int :: 15"), "project target path did not apply the naming rule to a hyphenated package")
-    try support.write(&context, config, "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[] }]\n")
+    try support.expect(&context, support.contains(try support.read(&context, try support.path(&context, default_project, "ffi/short-lib/bindings.hon")), "TARGET c_int :: 15"), "project target or explicit prefix was ignored for a hyphenated package")
     unchanged :: try translate(&context, project, "short", header, selections[..])
     try support.expect_result(&context, unchanged, 0, "", "")
     try support.expect(&context, support.contains(try support.read(&context, bindings_path), "ns_move c_func") and support.contains(try support.read(&context, recipe_path), "\"omit_prefix\":[]"), "empty prefix list changed C names or recipe")
@@ -680,9 +704,9 @@ prefix_name_failures_preserve_previous_outputs test {
     project :: try support.path(&context, context.temporary, "project")
     created :: try support.run(&context, &[context.compiler, "new", project], {})
     try support.expect_result(&context, created, 0, "", "")
-    _ = try support.put(&context, project, "build.hon", "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_\", \"NS_\"] }]\n")
+    _ = try support.put(&context, project, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n")
     header :: try support.put(&context, project, "prefix.h", "extern int ns_ok(void);\n")
-    generated :: try translate(&context, project, "short", header, &["ns_ok"])
+    generated :: try translate_omitting(&context, project, "short", header, &["ns_ok"], &["ns_", "NS_"])
     try support.expect_result(&context, generated, 0, "", "")
     bindings_path :: try support.path(&context, project, "ffi/short/bindings.hon")
     common_path :: try support.path(&context, project, "ffi/__c_types/bindings.hon")
@@ -702,24 +726,228 @@ prefix_name_failures_preserve_previous_outputs test {
     second_names [6][;0]u8 :: ["value", "value", "ns_ns_value", "ns_", "ns_1bad", "NS_value"]
     for (headers) |text, index| {
         try support.write(&context, header, text)
-        selected :: try translate(&context, project, "short", header, &[first_names[index], second_names[index]])
+        selected :: try translate_omitting(&context, project, "short", header, &[first_names[index], second_names[index]], &["ns_", "NS_"])
         try support.expect(&context, selected.status == 1 and support.contains(selected.stderr, "prefix omission"), "strict selection accepted a colliding, empty, or leading-digit transformed name")
         try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "strict naming failure modified prior outputs")
-        all :: try support.run(&context, &[context.compiler, "translate-c", "short", "--project", project, "--target", "arm64-apple-macos11", "--header", header, "--all"], {})
+        all :: try support.run(&context, &[context.compiler, "translate-c", "short", "--project", project, "--target", "arm64-apple-macos11", "--header", header, "--all", "--omit-prefix", "ns_", "--omit-prefix", "NS_"], {})
         try support.expect(&context, all.status == 1 and support.contains(all.stderr, "prefix omission"), "--all silently skipped a naming conflict")
         try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "--all naming failure modified prior outputs")
     }
-    config :: try support.path(&context, project, "build.hon")
-    try support.write(&context, header, "extern int ns_ok(void);\n")
-    try support.write(&context, config, "import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_\"] }, build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"other_\"] }]\n")
-    duplicate :: try translate(&context, project, "short", header, &["ns_ok"])
-    try support.expect(&context, duplicate.status == 2 and support.contains(duplicate.stderr, "translate_c"), "duplicate package naming rules were accepted")
-    try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "invalid naming configuration changed prior outputs")
     for (["", "bad-", "1bad"]) |prefix| {
-        invalid_config :: try support.concat(&context, &["import \"@std/build\"\nartifacts :: &[build.Artifact{ name = \"app\", default = true, producer = .executable{build.Executable{ source = \"source\" }} }]\ntranslate_c :: &[build.TranslateCConfig{ name = \"short\", omit_prefix = &[\"ns_\", \"", prefix, "\"] }]\n"])
-        try support.write(&context, config, invalid_config)
-        invalid :: try translate(&context, project, "short", header, &["ns_ok"])
-        try support.expect(&context, invalid.status == 2 and support.contains(invalid.stderr, "omit_prefix"), "invalid or empty C prefix was accepted")
+        try support.write(&context, header, "extern int ns_ok(void);\n")
+        invalid :: try translate_omitting(&context, project, "short", header, &["ns_ok"], &["ns_", prefix])
+        try support.expect(&context, invalid.status == 2 and support.contains(invalid.stderr, "--omit-prefix"), "invalid or empty C prefix was accepted")
         try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(recipe, try support.read(&context, recipe_path)), "invalid prefix modified generated bindings")
     }
+}
+
+private_binding_view_preserves_companions_and_project_imports test {
+    context := try support.init("cimport_private_view")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "project")
+    created :: try support.run(&context, &[context.compiler, "new", project], {})
+    try support.expect_result(&context, created, 0, "", "")
+    header :: try support.put(&context, project, "shared.h", "typedef struct Shared { int value; } Shared;\n#define BONUS 2\n#define OBSOLETE 999\n")
+    exported :: try translate(&context, project, "first", header, &["OBSOLETE"])
+    try support.expect_result(&context, exported, 0, "", "")
+    try support.remove_tree(&context, try support.path(&context, project, "source"))
+    old_binding :: try support.path(&context, project, "ffi/first/bindings.hon")
+    old_manifest :: try support.path(&context, project, "ffi/first/.honey-cimport")
+    old_shared :: try support.path(&context, project, "ffi/__c_types/bindings.hon")
+    original_binding :: try support.read(&context, old_binding)
+    original_manifest :: try support.read(&context, old_manifest)
+    original_shared :: try support.read(&context, old_shared)
+    companion :: try support.put(&context, project, "ffi/first/helper.hon", "manual :: import \"../manual\"\n@hide:file amount :: 0\nhelper proc(value Shared) i32 { return value.value + manual.offset + amount }\n")
+    _ = try support.put(&context, project, "ffi/first/identity.hon", "manual :: import \"../manual\"\n@hide:file amount :: manual.offset - 20\nidentity proc(value i32) i32 { return value + amount }\n")
+    _ = try support.put(&context, project, "ffi/manual/manual.hon", "offset :: 20\n")
+    _ = try support.put(&context, project, "src/local/local.hon", "identity proc(value i32) i32 { return value }\n")
+    vendored :: try support.path(&context, project, "ffi/c/stdio.hon")
+    original_vendored :: try support.read(&context, vendored)
+    _ = try support.put(&context, project, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    first :: try build.translate_c(b, { name = "first", headers = &[build.file("shared.h")], selection = .symbols{&["Shared"]} })
+        `    second :: try build.translate_c(b, { name = "second", headers = &[build.file("shared.h")], selection = .symbols{&["Shared", "BONUS"]} })
+        `    _ = try build.executable(b, { name = "app", default = true, source = "src", bindings = &[first, second] })
+        `}
+        `
+    )
+    _ = try support.put(&context, project, "src/main.hon",
+        `a :: import "@ffi/first"
+        `b :: import "@ffi/second"
+        `local :: import "@src/local"
+        `convert proc(value a.Shared) b.Shared { return value }
+        `main proc() i32 { return a.identity(local.identity(convert({ value = a.helper({ value = 20 }) }).value + b.BONUS)) }
+        `
+    )
+    built :: try support.run(&context, &[context.compiler, "build", project], {})
+    try support.expect_result(&context, built, 0, "", "")
+    executable :: try support.path(&context, project, "build/app")
+    result :: try support.run(&context, &[executable], {})
+    try support.expect_result(&context, result, 42, "", "")
+    published_companion :: try support.path(&context, project, "build/first/helper.hon")
+    try support.expect(&context, mem.eql(try support.read(&context, companion), try support.read(&context, published_companion)), "handwritten companion was not published with its binding package")
+    try support.expect(&context, mem.eql(original_binding, try support.read(&context, old_binding)) and mem.eql(original_manifest, try support.read(&context, old_manifest)) and mem.eql(original_shared, try support.read(&context, old_shared)), "build-time translation changed standalone exports")
+    try support.expect(&context, mem.eql(original_vendored, try support.read(&context, vendored)), "build-time translation changed vendored ffi/c")
+    published_first :: try support.path(&context, project, "build/first")
+    published_second :: try support.path(&context, project, "build/second")
+    previous_first_target :: try support.canonical(&context, published_first)
+    previous_second_target :: try support.canonical(&context, published_second)
+    previous_first_bindings :: try support.read(&context, try support.path(&context, published_first, "bindings.hon"))
+    previous_first_recipe :: try support.read(&context, try support.path(&context, published_first, ".honey-cimport"))
+    previous_second_bindings :: try support.read(&context, try support.path(&context, published_second, "bindings.hon"))
+    previous_second_recipe :: try support.read(&context, try support.path(&context, published_second, ".honey-cimport"))
+    actual :: try support.path(&context, project, "ffi/actual")
+    _ = try support.put(&context, actual, "actual.hon", "value :: 0\n")
+    try support.symlink(&context, actual, try support.path(&context, project, "ffi/alias"))
+    underscore :: try support.put(&context, project, "ffi/first/underscore.hon", "@\"_\" :: 1\n")
+    failures [4][]u8 :: ["Shared :: 123\n", "import \"@ffi/alias\"\nactual :: 0\n", "@\"_\" :: 2\n", "broken :: (\n"]
+    for failures |text, index| {
+        try support.write(&context, companion, text)
+        conflict :: try support.run(&context, &[context.compiler, "build", project], {})
+        try support.expect(&context, conflict.status == 1, "invalid handwritten companion was accepted")
+        if (index == 3) {
+            try support.expect(&context, support.contains(conflict.stderr, "/helper.hon: cannot parse handwritten companion") and !support.contains(conflict.stderr, "/bindings.hon: cannot parse handwritten companion"), "companion syntax diagnostic named the wrong source")
+        } else {
+            try support.expect(&context, support.contains(conflict.stderr, "handwritten companion conflicts"), "companion collision escaped translation preflight")
+        }
+        try support.expect(&context, mem.eql(text, try support.read(&context, companion)) and mem.eql(original_binding, try support.read(&context, old_binding)), "invalid handwritten source or standalone exports were overwritten")
+        try support.expect(&context, mem.eql(previous_first_target, try support.canonical(&context, published_first)) and mem.eql(previous_second_target, try support.canonical(&context, published_second)), "failed translation replaced a prior binding publication")
+        try support.expect(&context, mem.eql(previous_first_bindings, try support.read(&context, try support.path(&context, published_first, "bindings.hon"))) and mem.eql(previous_first_recipe, try support.read(&context, try support.path(&context, published_first, ".honey-cimport"))), "failed translation modified the prior first package")
+        try support.expect(&context, mem.eql(previous_second_bindings, try support.read(&context, try support.path(&context, published_second, "bindings.hon"))) and mem.eql(previous_second_recipe, try support.read(&context, try support.path(&context, published_second, ".honey-cimport"))), "failed translation modified the prior second package")
+        previous :: try support.run(&context, &[executable], {})
+        try support.expect_result(&context, previous, 42, "", "")
+    }
+    try support.remove(&context, underscore)
+    try support.write(&context, companion, "manual :: import \"../manual\"\n@hide:file amount :: 0\nhelper proc(value Shared) i32 { return value.value + manual.offset + amount }\n")
+    unowned :: try support.put(&context, project, "ffi/second/bindings.hon", "handwritten :: 123\n")
+    refused :: try support.run(&context, &[context.compiler, "build", project], {})
+    try support.expect(&context, refused.status == 1, "private generation accepted an unowned bindings.hon companion")
+    try support.expect(&context, mem.eql("handwritten :: 123\n", try support.read(&context, unowned)) and mem.eql(original_binding, try support.read(&context, old_binding)), "private generation overwrote an unowned companion or standalone export")
+}
+
+private_and_standalone_c_types_keep_their_own_abi test {
+    context := try support.init("cimport_type_origins")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "project")
+    created :: try support.run(&context, &[context.compiler, "new", project], {})
+    try support.expect_result(&context, created, 0, "", "")
+    header :: try support.put(&context, project, "packet.h", "typedef struct Packet { int value; } Packet;\n")
+    exported :: try translate(&context, project, "legacy", header, &["Packet"])
+    try support.expect_result(&context, exported, 0, "", "")
+    legacy :: try support.path(&context, project, "ffi/legacy")
+    try support.symlink(&context, legacy, try support.path(&context, project, "ffi/linked"))
+    _ = try support.put(&context, project, "ffi/api/helpers/helper.hon", "types :: import \"@ffi/__c_types\"\nsize proc() i32 { return i32(sizeof!(types.Packet)) }\n")
+    _ = try support.put(&context, project, "ffi/api/companion.hon", "types :: import \"@ffi/__c_types\"\nsize proc() i32 { return i32(sizeof!(types.Packet)) }\n")
+    _ = try support.put(&context, project, "source/local/local.hon", "types :: import \"@ffi/__c_types\"\nsize proc() i32 { return i32(sizeof!(types.Packet)) }\n")
+    try support.write(&context, header, "typedef struct Packet { long value; } Packet;\n")
+    _ = try support.put(&context, project, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    try build.set_target(b, { macos_deployment_target = "11.0" })
+        `    api :: try build.translate_c(b, { name = "api", headers = &[build.file("packet.h")], selection = .all{} })
+        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[api] })
+        `}
+        `
+    )
+    _ = try support.put(&context, project, "source/main.hon",
+        `api :: import "@ffi/api"
+        `legacy :: import "@ffi/legacy"
+        `linked :: import "@ffi/linked"
+        `nested :: import "@ffi/api/helpers"
+        `local :: import "@source/local"
+        `original :: import "@ffi/api/../__c_types"
+        `main proc() i32 {
+        `    generated :: i32(sizeof!(api.Packet)) + api.size()
+        `    standalone :: i32(sizeof!(legacy.Packet)) + i32(sizeof!(linked.Packet))
+        `    return generated + standalone + nested.size() + local.size() + i32(sizeof!(original.Packet))
+        `}
+        `
+    )
+    built :: try support.run(&context, &[context.compiler, "build", project], {})
+    try support.expect_result(&context, built, 0, "", "")
+    executable :: try support.path(&context, project, "build/app")
+    result :: try support.run(&context, &[executable], {})
+    try support.expect_result(&context, result, 36, "", "")
+    _ = try support.put(&context, project, "source/main.hon", "api :: import \"@ffi/api\"\nlegacy :: import \"@ffi/legacy\"\nconvert proc(value api.Packet) legacy.Packet { return value }\nmain proc() i32 { return i32(convert({ value = 42 }).value) }\n")
+    incompatible :: try support.run(&context, &[context.compiler, "build", project], {})
+    try support.expect(&context, incompatible.status == 1, "different standalone/generated C layouts became interchangeable")
+}
+
+implicit_companion_imports_precede_generated_packages test {
+    context := try support.init("cimport_implicit_generated_imports")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "project")
+    created :: try support.run(&context, &[context.compiler, "new", project], {})
+    try support.expect_result(&context, created, 0, "", "")
+    _ = try support.put(&context, project, "first.h", "typedef struct Packet { int value; } Packet;\n")
+    _ = try support.put(&context, project, "later.h", "#define OFFSET 2\n")
+    _ = try support.put(&context, project, "ffi/first/helper.hon",
+        `import "@ffi/__c_types"
+        `import "@ffi/later-sibling"
+        `answer proc() i32 { return i32(sizeof!(__c_types.Packet)) + later_sibling.OFFSET }
+        `
+    )
+    _ = try support.put(&context, project, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    first :: try build.translate_c(b, { name = "first", headers = &[build.file("first.h")], selection = .all{} })
+        `    later :: try build.translate_c(b, { name = "later-sibling", headers = &[build.file("later.h")], selection = .all{} })
+        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[first, later] })
+        `}
+        `
+    )
+    _ = try support.put(&context, project, "source/main.hon", "import \"@ffi/first\"\nmain proc() i32 { return first.answer() }\n")
+    built :: try support.run(&context, &[context.compiler, "build", project], {})
+    try support.expect_result(&context, built, 0, "", "")
+    executable :: try support.path(&context, project, "build/app")
+    result :: try support.run(&context, &[executable], {})
+    try support.expect_result(&context, result, 6, "", "")
+}
+
+companion_collisions_use_real_file_and_package_scopes test {
+    context := try support.init("cimport_companion_scopes")
+    defer support.deinit(&context)
+    project :: try support.path(&context, context.temporary, "project")
+    created :: try support.run(&context, &[context.compiler, "new", project], {})
+    try support.expect_result(&context, created, 0, "", "")
+    _ = try support.put(&context, project, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    try build.set_target(b, { macos_deployment_target = "11.0" })
+        `    _ = try build.executable(b, { name = "app", default = true, source = "source" })
+        `}
+        `
+    )
+    header :: try support.put(&context, project, "scope.h", "#define KEEP 42\n")
+    generated :: try translate(&context, project, "api", header, &["KEEP"])
+    try support.expect_result(&context, generated, 0, "", "")
+    bindings_path :: try support.path(&context, project, "ffi/api/bindings.hon")
+    common_path :: try support.path(&context, project, "ffi/__c_types/bindings.hon")
+    recipe_path :: try support.path(&context, project, "ffi/api/.honey-cimport")
+    shared_recipe_path :: try support.path(&context, project, "ffi/__c_types/.honey-cimport")
+    bindings :: try support.read(&context, bindings_path)
+    common :: try support.read(&context, common_path)
+    recipe :: try support.read(&context, recipe_path)
+    shared_recipe :: try support.read(&context, shared_recipe_path)
+    companion :: try support.put(&context, project, "ffi/api/helper.hon", "")
+    headers [6][]u8 :: ["#define mem 42\n", "#define KEEP 42\n", "#define KEEP 42\n", "extern int ns_run(void);\n", "#define later_sibling 42\n", "#define KEEP 42\n"]
+    companions [6][]u8 :: ["@hide:file import \"@std/mem\"\n", "c_types :: 7\n", "@hide:file KEEP :: 7\n", "ns_run :: 7\n", "import \"@ffi/later-sibling\"\n", "import \"@ffi/c-types\"\n@hide:file c_types :: 7\n"]
+    selections [6][;0]u8 :: ["mem", "KEEP", "KEEP", "ns_run", "later_sibling", "KEEP"]
+    for headers |text, index| {
+        try support.write(&context, header, text)
+        try support.write(&context, companion, companions[index])
+        prefixes [1][;0]u8 :: ["ns_"]
+        rejected :: try translate_omitting(&context, project, "api", header, &[selections[index]], (if (index == 3) prefixes[..] else &[]))
+        try support.expect(&context, rejected.status == 1 and support.contains(rejected.stderr, "conflict"), "a companion name collision was published")
+        try support.expect(&context, mem.eql(bindings, try support.read(&context, bindings_path)) and mem.eql(common, try support.read(&context, common_path)), "a companion collision changed prior binding sources")
+        try support.expect(&context, mem.eql(recipe, try support.read(&context, recipe_path)) and mem.eql(shared_recipe, try support.read(&context, shared_recipe_path)), "a companion collision changed prior binding recipes")
+    }
+    try support.write(&context, header, "#define KEEP 42\n")
+    try support.write(&context, companion, "@hide:file c_types :: 0\n_ :: 0\n_ :: 1\nimport \"@std/mem/.\"\nanswer proc(value []u8) i32 { if (mem.eql(value, \"honey\")) return KEEP + c_types\nreturn 0 }\n")
+    _ = try support.put(&context, project, "ffi/api/other.hon", "@hide:file c_types :: 1\n@hide:file import \"@std/mem\"\nother proc(value []u8) i32 { if (mem.eql(value, \"honey\")) return c_types\nreturn 0 }\n")
+    accepted :: try translate(&context, project, "api", header, &["KEEP"])
+    try support.expect_result(&context, accepted, 0, "", "")
+    source :: try support.put(&context, project, "source/main.hon", "api :: import \"@ffi/api\"\nmain proc() i32 { return api.answer(\"honey\") + api.other(\"honey\") - 1 }\n")
+    try expect_native_answer(&context, source, &[])
 }

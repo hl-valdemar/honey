@@ -1,5 +1,6 @@
 import "@std/testing"
 import "@std/mem"
+import "@ffi/c"
 
 runs_without_shell_and_preserves_exit_status test {
     arguments [4][;0]u8 :: ["/bin/test", "a b;$(exit 99)", "=", "a b;$(exit 99)"]
@@ -18,7 +19,11 @@ rejects_invalid_arguments_and_reports_spawn_failure test {
         missing [1][;0]u8 :: ["/nonexistent/honey-process-test"]
         _ = run(mem.c_allocator, missing[..]) catch |spawn_error| {
             try testing.expect(spawn_error == .spawn_failed)
-            return
+            _ = run_with_options(mem.c_allocator, missing[..], { process_group = true }) catch |group_error| {
+                try testing.expect(group_error == .spawn_failed)
+                return
+            }
+            return .expectation_failed
         }
         return .expectation_failed
     }
@@ -40,3 +45,18 @@ preserves_empty_spaces_metacharacters_and_utf8_arguments test {
     try testing.expect_equal(i32(0), status)
 }
 
+redirects_only_the_child_stdout test {
+    file :: c.tmpfile() orelse return .expectation_failed
+    defer _ = c.fclose(file)
+    descriptor :: c.fileno(file)
+    if (descriptor < 0) return .expectation_failed
+    arguments [3][;0]u8 :: ["/usr/bin/perl", "-e", "print 'honey'; exit 17"]
+    status :: run_with_options(mem.c_allocator, arguments[..], {
+        process_group = true, stdout = descriptor,
+    }) catch |_| { return .expectation_failed }
+    try testing.expect_equal(i32(17), status)
+    if (c.lseek(descriptor, 0, c.SEEK_SET) < 0) return .expectation_failed
+    bytes [5]mut u8 := undefined
+    try testing.expect_equal(c_long(5), c.read(descriptor, bytes[..].ptr, c_ulong(bytes.len)))
+    try testing.expect(mem.eql(bytes[..], "honey"))
+}

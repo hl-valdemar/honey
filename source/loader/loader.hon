@@ -78,9 +78,10 @@ project_root proc(allocator mem.Allocator, package_dir []u8) []mut u8 ! Error {
     return try copy(allocator, package_dir)
 }
 
-#! relative imports start at the importing package; @ imports start at the project root.
-#! free the returned slice with mem.free using the same allocator; temporary path storage is released before returning.
-resolve proc(allocator mem.Allocator, root_dir, package_dir, import_path []u8) []mut u8 ! Error {
+#! relative imports retain the original package; @ imports retain the original project.
+#! private packages use private shared C types; ordinary packages keep their original ABI.
+#! free the returned slice with mem.free using the same allocator.
+resolve proc(allocator mem.Allocator, root_dir, package_dir, import_path, ffi_root []u8) []mut u8 ! Error {
     if (import_path.len == 0 or import_path[0] == '/') return .invalid_path
     for (import_path) |byte| {
         if (byte == 0) return .invalid_path
@@ -92,8 +93,50 @@ resolve proc(allocator mem.Allocator, root_dir, package_dir, import_path []u8) [
         path = path[1..]
         if (path.len == 0 or path[0] == '/') return .invalid_path
     }
+    if (ffi_root.len != 0 and import_path.len > 5 and mem.eql(import_path[..5], "@ffi/")) {
+        requested :: import_path[5..]
+        if (requested.len == 0) return .invalid_path
+        end := usize(0)
+        while (end < requested.len and requested[end] != '/') end += 1
+        if (end == 0 or mem.eql(requested[..end], ".") or mem.eql(requested[..end], "..")) return .invalid_path
+        candidate :: try join(allocator, ffi_root, requested)
+        defer mem.free(allocator, candidate)
+        if (try fs.kind(allocator, candidate) == .directory) {
+            resolved :: try fs.canonical(allocator, candidate)
+            errdefer mem.free(allocator, resolved)
+            private :: try fs.canonical(allocator, ffi_root)
+            defer mem.free(allocator, private)
+            relative []u8 := ""
+            if (resolved.len > private.len and mem.eql(resolved[..private.len], private) and resolved[private.len] == '/') {
+                relative = resolved[private.len + 1..]
+            }
+            shared :: mem.eql(relative, "__c_types") or (
+                relative.len >= 10 and mem.eql(relative[..10], "__c_types/")
+            )
+            private_origin :: (
+                package_dir.len > private.len
+                and mem.eql(package_dir[..private.len], private)
+                and package_dir[private.len] == '/'
+            )
+            if (!shared or private_origin) return resolved
+            mem.free(allocator, resolved)
+        }
+    }
     joined :: try join(allocator, base, path)
     defer mem.free(allocator, joined)
+    if (ffi_root.len != 0 and import_path[0] != '@' and try fs.kind(allocator, joined) == .missing) {
+        private :: try fs.canonical(allocator, ffi_root)
+        defer mem.free(allocator, private)
+        if (package_dir.len > private.len and mem.eql(package_dir[..private.len], private) and package_dir[private.len] == '/') {
+            original_ffi :: try join(allocator, root_dir, "ffi")
+            defer mem.free(allocator, original_ffi)
+            original_package :: try join(allocator, original_ffi, package_dir[private.len + 1..])
+            defer mem.free(allocator, original_package)
+            original_import :: try join(allocator, original_package, import_path)
+            defer mem.free(allocator, original_import)
+            return try fs.canonical(allocator, original_import)
+        }
+    }
     return try fs.canonical(allocator, joined)
 }
 

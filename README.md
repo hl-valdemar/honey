@@ -106,19 +106,19 @@ hello-honey/build/app
 
 use `honey init` to initialize the current directory. both commands preserve existing files and vendor matching `std/` and `ffi/c/` libraries beside `source/`. those copies belong to the project: edit them locally, preserve compiler-required contracts and upgrade them explicitly. `.honey-origin` records provenance; builds never refresh vendored code.
 
-`build.hon` declares artifacts and optional checks:
+`build.hon` constructs artifacts and optional checks:
 
 ```hon
 import "@std/build"
 
-artifacts :: &[build.Artifact{
-    name = "app",
-    default = true,
-    producer = .executable{build.Executable{
+configure proc(b @mut build.Context) void ! build.Error {
+    try build.set_target(b, { macos_deployment_target = "27.0.1" })
+    _ = try build.executable(b, {
+        name = "app",
+        default = true,
         source = "source",
-        macos_deployment_target = "27.0.1",
-    }},
-}]
+    })
+}
 ```
 
 new projects record the host's current macOS version as their deployment minimum. lower it explicitly if needed, while respecting native dependencies' requirements. omitted deployment settings default to `11.0`.
@@ -137,11 +137,11 @@ honey install --rollback app
 
 `--debug` disables optimization; `--release` enables it. neither disables runtime safety checks or adds source-level debugger metadata. source-file builds require `-o`, with the mode flag last.
 
-each artifact has one producer: `.executable{build.Executable{...}}` for native compilation or `.command{build.Generate{...}}` for a command with explicit inputs and outputs. `default = true` selects plain `honey build`; named builds and checks do not require a default. multiple defaults are errors. pathless tests, lint and installation require an executable default.
+`build.executable`, `build.translate_c`, and `build.generate` define artifacts and return typed handles. pass those handles to consumers instead of looking up names. `default = true` selects plain `honey build`; named builds and checks do not require a default. multiple defaults are errors. pathless tests, lint, and installation require an executable default.
 
-references in tools, arguments and inputs establish dependencies, including forward references. Honey validates the graph before executing commands, builds shared prerequisites once per invocation and runs checks explicitly. command arguments are passed without a shell; child working directories, environment overrides and timeouts do not alter the parent. generation writes to private run directories and publishes successful outputs at `build/<name>` without rewriting source files. completed run directories remain available to concurrent invocations; no cross-invocation cache is used. see [build configuration](docs/build-config-proposal.md) for the API.
+references in tools, arguments, inputs, and binding lists establish dependencies. Honey validates the graph before executing commands, builds shared prerequisites once per invocation, and runs checks explicitly. command arguments are passed without a shell. child working directories, environment overrides, and timeouts do not alter the parent. generation publishes successful outputs at `build/<name>` without rewriting source files. completed run directories remain available to concurrent invocations. no cross-invocation cache is used. see [build configuration](docs/build-graph-proposal.md) for the API and examples.
 
-existing `config :: build.BuildConfig{...}` declarations must migrate to the artifact form with a matching compiler and project-local `std/build`. builds never upgrade vendored libraries automatically.
+replace old `config`, `artifacts`, `checks`, and `translate_c` declarations with `configure`. upgrade the compiler and project-local `std/build` together. builds never upgrade vendored libraries automatically.
 
 `run`, `build`, `emit-llvm` and `test` accept a file or package directory. a file selects only that file; a directory loads its source files together. production commands exclude test files and test-only imports. imports have file-local namespaces: `import "@std/io"` makes `io` available, while `helpers :: import "../helpers"` assigns an explicit alias. `@` paths start at the project root.
 
@@ -155,7 +155,7 @@ honey lint source --nonfatal # report violations without failing for lint alone
 
 the first rule, `redundant_capture_parens`, reports optional outer parentheses on single-line `if` and `while` value captures with one body statement, including a one-statement braced body. it also checks optional `if` expressions. keep parentheses required by the grammar, such as bitwise OR before a capture. multiline forms and non-capture guards are unchanged. lint does not rewrite files or run the program.
 
-add an optional top-level setting beside `config` in `build.hon`:
+add an optional top-level setting beside `configure` in `build.hon`:
 
 ```hon
 lint :: build.LintConfig{
@@ -182,7 +182,7 @@ honey translate-c raylib --project hello-raylib \
     --header /opt/homebrew/opt/raylib/include/raylib.h --all
 ```
 
-import the result with `import "@ffi/raylib"`. add `libraries = &["raylib"]` and `lib_paths = &["/opt/homebrew/opt/raylib/lib"]` to the artifact's `build.Executable` producer to link it. the deployment minimum must also satisfy the installed raylib library.
+import the result with `import "@ffi/raylib"`. add `libraries = &["raylib"]` and `lib_paths = &["/opt/homebrew/opt/raylib/lib"]` to the executable definition to link it. the deployment minimum must also satisfy the installed raylib library.
 
 `translate-c` uses Clang and the project's configured target. repeat `--header` for additional headers, or replace `--all` with repeated `--symbol <name>` options for a strict selection. `-I`, `-D`, `--sysroot` and `--target` control preprocessing and targeting.
 
@@ -194,17 +194,26 @@ bindings live under `ffi/<name>/`, with shared nominal types under `ffi/__c_type
 
 generated bindings translate standard exact-width integer typedefs directly (`uint32_t` becomes `u32`), retaining meaningful library typedefs. function parameter names are preserved, escaping Honey keywords and using `_` for unnamed parameters. external parameter names are documentary and may match type names. type aliases precede constants and functions; ordinary C integers retain target-dependent `c_int`/`c_uint` spellings.
 
-to omit C namespace prefixes in one binding package, add a top-level rule in `build.hon`:
+to generate project bindings during `honey build`, define the translation and pass its handle to the executable:
 
 ```hon
-translate_c :: &[build.TranslateCConfig{ name = "ns", omit_prefix = &["ns_", "NS_"] }]
+configure proc(b @mut build.Context) void ! build.Error {
+    ns :: try build.translate_c(b, {
+        name = "ns",
+        headers = &[build.file("native/ns.h")],
+        selection = .all{},
+        omit_prefix = &["ns_", "NS_"],
+    })
+    _ = try build.executable(b, {
+        name = "app", default = true, source = "source",
+        bindings = &[ns],
+    })
+}
 ```
 
-`honey translate-c ns ...` then exposes `ns_open` as `ns.open`. omission removes only the first matching exact, case-sensitive leading prefix, in list order, from package-level declarations and their type references, not fields or parameters. an empty list leaves names unchanged. other packages and shared C type identities are unchanged; `--symbol` still selects original C names. function aliases retain the original linker symbol without C bridges.
+Honey generates the selected bindings in private build directories before compiling consumers. shared C types have one importer-owned merge. handwritten companions remain available, and project `ffi/` is unchanged. named binding builds use `honey build --artifact ns`. the standalone `translate-c` command remains an explicit export operation. repeat `--omit-prefix PREFIX` there for naming rules.
 
-rules are evaluated as ordinary Honey configuration, including with `--target`: that flag overrides the target, not project naming settings. prefixes must be nonempty C identifiers; duplicate package rules, invalid resulting identifiers and name collisions fail before replacing generated output, even with `--all`. original function names remain hidden declarations and also reserve their names. the resolved prefix list is recorded in the regeneration recipe.
-
-existing projects must explicitly update their vendored `std/build` to use the array-valued `TranslateCConfig.omit_prefix`; builds and translation never refresh it.
+prefix omission removes the first matching exact, case-sensitive leading prefix, in list order, from package-level declarations and type references, not fields or parameters. an empty list leaves names unchanged. `--symbol` and `.symbols` select original C names. prefixes must be nonempty C identifiers. invalid resulting identifiers and collisions fail before replacing output, even with all-declaration selection. function aliases retain the original linker symbol without C bridges. the resolved prefix list is recorded in regeneration metadata.
 
 ## editor syntax highlighting
 

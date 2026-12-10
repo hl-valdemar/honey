@@ -31,6 +31,8 @@ RunOptions :: struct {
     path ?[;0]u8 = null
     cwd ?[;0]u8 = null
     timeout_seconds usize = 30
+    # starts the command deadline after this file contains data; startup is bounded separately.
+    ready_file ?[;0]u8 = null
 }
 
 Result :: struct { status i32, stdout []u8, stderr []u8 }
@@ -355,10 +357,10 @@ find_executable proc(context @mut Context, name []u8) [;0]u8 ! Error {
 }
 
 @hide:file
-monotonic_seconds proc() u64 ! Error {
+monotonic_nanoseconds proc() u64 ! Error {
     value [1]mut c.timespec := undefined
     if (native.clock_gettime(6, value[..].ptr) != 0) return .system_failed
-    return u64(value[0].tv_sec)
+    return u64(value[0].tv_sec) * 1000000000 + u64(value[0].tv_nsec)
 }
 
 @hide:file
@@ -448,14 +450,18 @@ run proc(context @mut Context, arguments [][;0]u8, options RunOptions) Result ! 
     defer arraylist.deinit(&environment_values)
     index := usize(0)
     while (inherited?[index]) |value| {
-        if (!has_prefix(c_string(value), "PATH=")) try arraylist.append(?*mut c_char, &environment_values, value)
+        text :: c_string(value)
+        if (!has_prefix(text, "PATH=")) {
+            try arraylist.append(?*mut c_char, &environment_values, value)
+        }
         index += 1
     }
     path_value :: try concat(context, ["PATH=", search])
     try arraylist.append(?*mut c_char, &environment_values, ptrcast!(constcast!(path_value).ptr))
     try arraylist.append(?*mut c_char, &environment_values, null)
     pid [1]mut c_int := [0]
-    started :: try monotonic_seconds()
+    started := try monotonic_nanoseconds()
+    ready := options.ready_file == null
     if (native.posix_spawn(pid[..].ptr, ptrcast!(program.ptr), &actions, &attributes, argv.ptr, environment_values.items.ptr) != 0) return .spawn_failed
     active := true
     defer {
@@ -466,13 +472,31 @@ run proc(context @mut Context, arguments [][;0]u8, options RunOptions) Result ! 
     }
     status [1]mut c_int := [0]
     while true {
-        waited :: c.waitpid(pid[0], status[..].ptr, 1)
-        if (waited < 0) {
+        information c.SignalInfo := undefined
+        information.si_pid = 0
+        if (c.waitid(c.P_PID, c_uint(pid[0]), ptrcast!(&information), c.WEXITED | c.WNOHANG | c.WNOWAIT) != 0) {
             if (c.__error()?^ == c.EINTR) continue
             return .wait_failed
         }
-        if (waited > 0) break
-        if (options.timeout_seconds != 0 and try monotonic_seconds() - started >= u64(options.timeout_seconds)) {
+        if (information.si_pid != 0) {
+            _ = native.kill(-pid[0], 9)
+            while (c.waitpid(pid[0], status[..].ptr, 0) < 0) {
+                if (c.__error()?^ != c.EINTR) return .wait_failed
+            }
+            break
+        }
+        now :: try monotonic_nanoseconds()
+        if (!ready) {
+            ready_info [1]mut c.Stat := undefined
+            if (native.lstat(ptrcast!(options.ready_file?.ptr), ready_info[..].ptr) == 0) {
+                if (ready_info[0].st_size > 0) {
+                    ready = true
+                    started = now
+                }
+            } else if (c.__error()?^ != c.ENOENT) return .system_failed
+        }
+        limit :: if (ready) u64(options.timeout_seconds) else u64(30)
+        if (limit != 0 and now - started >= limit * 1000000000) {
             debug.print("{s}: child timed out: {s}\n", {context.name, arguments[0]})
             return .timed_out
         }

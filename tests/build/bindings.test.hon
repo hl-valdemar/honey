@@ -1,0 +1,126 @@
+import "@tests/support"
+import "@std/mem"
+
+@hide:file
+binding_fixture proc(context @mut support.Context, name []u8) [;0]u8 ! support.Error {
+    root :: try support.path(context, context.temporary, name)
+    try support.directory(context, root)
+    try support.directory(context, try support.path(context, root, "ffi"))
+    try support.symlink(context, try support.path(context, context.root, "std"), try support.path(context, root, "std"))
+    try support.symlink(context, try support.path(context, context.root, "ffi/c"), try support.path(context, root, "ffi/c"))
+    return root
+}
+
+automatic_bindings_share_types_and_preserve_handwritten_packages test {
+    context := try support.init("automatic binding consumers")
+    defer support.deinit(&context)
+    root :: try binding_fixture(&context, "project")
+    _ = try support.put(&context, root, "native/common.h", "#ifndef SHARED_POINT_H\n#define SHARED_POINT_H\ntypedef struct Point { int value; } Point;\n#endif\n")
+    _ = try support.put(&context, root, "native/first.h", "#include \"common.h\"\nPoint api_make(void);\n")
+    _ = try support.put(&context, root, "native/second.h", "#include \"common.h\"\nint api_read(Point *point);\n")
+    _ = try support.put(&context, root, "native/api.c", "#include \"common.h\"\nPoint api_make(void) { return (Point){42}; }\nint api_read(Point *point) { return point->value; }\n")
+    companion :: try support.put(&context, root, "ffi/second/wrapper.hon", "answer proc(point *mut Point) i32 { return i32(read(point)) }\n")
+    unrelated :: try support.put(&context, root, "ffi/manual/manual.hon", "identity proc(value i32) i32 { return value }\n")
+    _ = try support.put(&context, root, "source/main.hon", "import \"@ffi/first\"\nimport \"@ffi/second\"\nimport \"@ffi/manual\"\nmain proc() i32 {\n    point := first.make()\n    return manual.identity(second.answer(&point))\n}\n")
+    _ = try support.put(&context, root, "source/bindings.test.hon", "import \"@std/testing\"\nimport \"@ffi/first\"\nimport \"@ffi/second\"\nbindings test {\n    point := first.make()\n    try testing.expect(second.answer(&point) == 42)\n}\n")
+    config :: try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    first :: try build.translate_c(b, { name = "first", headers = &[build.file("native/first.h")], selection = .all{}, omit_prefix = &["api_"] })
+        `    second :: try build.translate_c(b, { name = "second", headers = &[build.file("native/second.h")], selection = .symbols{&["api_read"]}, omit_prefix = &["api_"] })
+        `    _ = try build.translate_c(b, { name = "unused", headers = &[build.file("does-not-exist.h")], selection = .all{}, clang = "honey-acceptance-absent-clang" })
+        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[first, second], links = &["native/api.c"] })
+        `}
+        `
+    )
+    built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect_result(&context, built, 0, "", "")
+    ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, ran, 42, "", "")
+    explicit_output :: try support.path(&context, context.temporary, "explicit-app")
+    explicit_build :: try support.run(&context, [context.compiler, "build", "source/main.hon", "-o", explicit_output], { cwd = root })
+    try support.expect_result(&context, explicit_build, 0, "", "")
+    explicit_run :: try support.run(&context, [explicit_output], {})
+    try support.expect_result(&context, explicit_run, 42, "", "")
+    tested :: try support.run(&context, [context.compiler, "test"], { cwd = root })
+    try support.expect(&context, tested.status == 0 and support.contains(tested.stderr, "1 passed, 0 failed"), "test prepares the selected binding closure before compiling tests")
+    explicit_test :: try support.run(&context, [context.compiler, "test", "source/bindings.test.hon"], { cwd = root })
+    try support.expect(&context, explicit_test.status == 0 and support.contains(explicit_test.stderr, "1 passed, 0 failed"), "explicit tests prepare their configured executable's binding closure")
+    environment :: try support.concat(&context, ["PREFIX=", try support.path(&context, context.temporary, "prefix")])
+    installed :: try support.run(&context, ["/usr/bin/env", environment, context.compiler, "install"], { cwd = root })
+    try support.expect(&context, installed.status == 0, installed.stderr)
+    installed_run :: try support.run(&context, [try support.path(&context, context.temporary, "prefix/bin/app")], {})
+    try support.expect_result(&context, installed_run, 42, "", "")
+    try support.expect(&context, mem.eql(try support.read(&context, companion), "answer proc(point *mut Point) i32 { return i32(read(point)) }\n") and mem.eql(try support.read(&context, unrelated), "identity proc(value i32) i32 { return value }\n"), "build-owned bindings preserve handwritten companions and unrelated packages")
+    for ["ffi/first", "ffi/second/bindings.hon", "ffi/__c_types"] |relative| {
+        try support.expect(&context, !try support.exists(&context, try support.path(&context, root, relative)), "automatic translation never exports generated files into project ffi")
+    }
+    selected :: try support.run(&context, [context.compiler, "build", "--artifact", "unused"], { cwd = root })
+    try support.expect(&context, selected.status != 0 and support.contains(selected.stderr, "unused"), "an explicitly selected invalid binding generator fails instead of being skipped")
+    configured :: try support.read(&context, config)
+    try support.write(&context, config, try support.replace(&context, configured, "links = &[\"native/api.c\"]", "links = &[\"native/api.c\"], libraries = &[\"honey_absent_binding_library\"], linkage = .static"))
+    emitted :: try support.run(&context, [context.compiler, "emit-llvm", "source"], { cwd = root })
+    try support.expect(&context, emitted.status == 0 and emitted.stderr.len == 0, emitted.stderr)
+    try support.expect(&context, support.contains(emitted.stdout, "target triple = \"") and support.contains(emitted.stdout, "define i32 @main("), "IR emission produces a complete module")
+    has_make :: support.contains(emitted.stdout, "api_make") or support.contains(emitted.stdout, "@\"\\61\\70\\69\\5F\\6D\\61\\6B\\65\"(")
+    has_read :: support.contains(emitted.stdout, "api_read") or support.contains(emitted.stdout, "@\"\\61\\70\\69\\5F\\72\\65\\61\\64\"(")
+    try support.expect(&context, has_make and has_read, emitted.stdout)
+    missing_library :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect(&context, missing_library.status != 0, "native builds still resolve selected static libraries after generation")
+    try support.expect(&context, support.contains(missing_library.stderr, "honey_absent_binding_library"), missing_library.stderr)
+    moved :: try support.run(&context, ["/bin/mv", "source", "src"], { cwd = root })
+    try support.expect_result(&context, moved, 0, "", "")
+    try support.write(&context, config, try support.replace(&context, configured, "source = \"source\"", "source = \"src\""))
+    alternate :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect_result(&context, alternate, 0, "", "")
+    alternate_run :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, alternate_run, 42, "", "")
+}
+
+built_tool_generates_headers_before_translation test {
+    context := try support.init("generated binding headers")
+    defer support.deinit(&context)
+    root :: try binding_fixture(&context, "project")
+    _ = try support.put(&context, root, "tool/main.hon",
+        `import "@std/process"
+        `import "@ffi/c"
+        `main proc(init process.Init) i32 {
+        `    if (init.args.len != 2) return 2
+        `    path [4096]mut u8 := undefined
+        `    size :: c.snprintf(ptrcast!(path[..].ptr), c_ulong(path.len), "%s/api.h", init.args[1].ptr)
+        `    if (size < 0 or usize(size) >= path.len) return 3
+        `    output :: c.fopen(ptrcast!(path[..].ptr), "wb") orelse return 4
+        `    text :: "enum { GENERATED_ANSWER = 42 };\n"
+        `    wrote :: c.fwrite(text.ptr, 1, c_ulong(text.len), output)
+        `    closed :: c.fclose(output)
+        `    if (wrote != c_ulong(text.len) or closed != 0) return 5
+        `    return 0
+        `}
+        `
+    )
+    _ = try support.put(&context, root, "source/main.hon", "import \"@ffi/api\"\nmain proc() i32 { return api.GENERATED_ANSWER }\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    tool :: try build.executable(b, { name = "codegen", source = "tool" })
+        `    headers :: try build.generate(b, { name = "headers", inputs = &[], outputs = &["api.h"], command = { tool = build.tool(tool), args = &[build.destination()] } })
+        `    api :: try build.translate_c(b, { name = "api", headers = &[build.output(headers, "api.h")], selection = .all{} })
+        `    _ = try build.generate(b, { name = "unused", inputs = &[], outputs = &["unused"], command = { tool = build.external("honey-acceptance-absent-tool") } })
+        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[api] })
+        `}
+        `
+    )
+    headers :: try support.run(&context, [context.compiler, "build", "--artifact", "headers"], { cwd = root })
+    try support.expect_result(&context, headers, 0, "", "")
+    try support.expect(&context, mem.eql(try support.read(&context, try support.path(&context, root, "build/headers/api.h")), "enum { GENERATED_ANSWER = 42 };\n") and !try support.exists(&context, try support.path(&context, root, "build/app")), "selecting headers builds the tool and publishes its header without compiling downstream consumers")
+    built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect_result(&context, built, 0, "", "")
+    ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, ran, 42, "", "")
+    rebuilt :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect_result(&context, rebuilt, 0, "", "")
+    reran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, reran, 42, "", "")
+    selected :: try support.run(&context, [context.compiler, "build", "--artifact", "unused"], { cwd = root })
+    try support.expect(&context, selected.status != 0 and support.contains(selected.stderr, "unused"), "selected external generators fail while unselected generators do not execute")
+}

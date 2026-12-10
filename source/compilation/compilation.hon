@@ -66,6 +66,8 @@ Compilation :: struct {
     module_root ?ast.NodeId = null
     testing bool = false
     tests arraylist.ArrayList(Test)
+    # borrowed until deinit; ordinary imports keep their original project root.
+    ffi_root []u8 = ""
 }
 
 LoadError :: enum { empty_package }
@@ -205,9 +207,9 @@ load_tests proc(
     defer mem.free(compilation.allocator, project_root)
     entry_is_file :: try fs.kind(compilation.allocator, path) != .directory
     try enable_tests(compilation, runtime, project_root, root, !entry_is_file, diagnostic_store)
-    process_path :: try loader.resolve(compilation.allocator, project_root, directory, "@std/process")
+    process_path :: try loader.resolve(compilation.allocator, project_root, directory, "@std/process", compilation.ffi_root)
     process_package :: try load_package(compilation, runtime, project_root, process_path, null, null, false, diagnostic_store)
-    mem_path :: try loader.resolve(compilation.allocator, project_root, directory, "@std/mem")
+    mem_path :: try loader.resolve(compilation.allocator, project_root, directory, "@std/mem", compilation.ffi_root)
     mem_package :: try load_package(compilation, runtime, project_root, mem_path, null, null, false, diagnostic_store)
     for (compilation.sources.items) |file, source_index| {
         tree :: ast.view(&compilation.builder, file.root)
@@ -375,6 +377,7 @@ load_imports proc(
                     project_root,
                     compilation.packages.items[usize(id)].path,
                     path,
+                    compilation.ffi_root,
                 ) catch |err| {
                     match err {
                         .out_of_memory: return err
@@ -477,6 +480,35 @@ compile_evaluation proc(
     return try compile_module(compilation, source(compilation, entry.source).package, entry.node, diagnostic_store)
 }
 
+#! derives the implicit file-local namespace from a resolved package directory.
+#! hyphenated package names use underscores; invalid names return null.
+implicit_import_name proc(
+    compilation @mut Compilation, path []u8,
+) ?strpool.StringId ! (mem.AllocError | strpool.InternError) {
+    start := path.len
+    while (start > 0 and path[start - 1] != '/') start -= 1
+    candidate :: path[start..]
+    if (candidate.len == 0) return null
+    has_hyphen := false
+    for candidate |byte, index| {
+        if (byte == '-') {
+            has_hyphen = true
+            continue
+        }
+        if (
+            !(byte >= 'a' and byte <= 'z')
+            and !(byte >= 'A' and byte <= 'Z')
+            and byte != '_'
+            and !(index > 0 and byte >= '0' and byte <= '9')
+        ) return null
+    }
+    if (!has_hyphen) return try strpool.intern(&compilation.strings, candidate)
+    normalized :: try mem.alloc(u8, compilation.allocator, candidate.len)
+    defer mem.free(compilation.allocator, normalized)
+    for candidate |byte, index| normalized[index] = if (byte == '-') '_' else byte
+    return try strpool.intern(&compilation.strings, normalized)
+}
+
 @hide:file
 compile_module proc(
     compilation @mut Compilation,
@@ -525,32 +557,8 @@ compile_module proc(
                 compilation.packages.items[usize(target)].path
             else
                 ast.source_text(&tree, imported.path)
-            start := path.len
-            while (start > 0 and path[start - 1] != '/') start -= 1
-            candidate :: path[start..]
-            valid := candidate.len > 0
-            has_hyphen := false
-            for (candidate) |byte, index| {
-                if (byte == '-') {
-                    has_hyphen = true
-                    continue
-                }
-                if (
-                    !(byte >= 'a' and byte <= 'z')
-                    and !(byte >= 'A' and byte <= 'Z')
-                    and byte != '_'
-                    and !(index > 0 and byte >= '0' and byte <= '9')
-                ) valid = false
-            }
-            if (valid) {
-                if (has_hyphen) {
-                    normalized :: try mem.alloc(u8, compilation.allocator, candidate.len)
-                    defer mem.free(compilation.allocator, normalized)
-                    for candidate |byte, index| normalized[index] = if (byte == '-') '_' else byte
-                    name = try strpool.intern(&compilation.strings, normalized)
-                } else {
-                    name = try strpool.intern(&compilation.strings, candidate)
-                }
+            if (try implicit_import_name(compilation, path)) |implicit| {
+                name = implicit
             } else if (failure == null) {
                 failure = try diagnostics.add(diagnostic_store, .invalid_import_alias, imported.path)
             }

@@ -6,6 +6,7 @@ import "@std/process"
 import "@std/arraylist"
 import "@source/native"
 import "@source/loader"
+import "@source/cimport"
 
 @hide:file
 ExecutionError :: alias Error | InstallError | native.Error
@@ -14,6 +15,7 @@ Invocation :: struct {
     config @mut Config
     runtime io.Io
     paths []mut [;0]u8
+    ffi_root [;0]u8 = ""
     # ponytail: retain run directories; add reader-aware collection if build/ grows too large.
     directory [;0]u8 = ""
 }
@@ -37,15 +39,27 @@ referenced_path proc(run @mut Invocation, reference BuildRef) [;0]u8 ! Execution
 }
 
 @hide:file
-preflight_reference proc(config @mut Config, runtime io.Io, reference BuildRef) void ! ExecutionError {
+preflight_reference proc(config @mut Config, runtime io.Io, subject []u8, reference BuildRef) void ! ExecutionError {
     match reference {
         .file |value|: {
-            if (try fs.kind(config.allocator, try config_path(config, value)) != .file)
-                return plan_failure(runtime, value, "input file is missing or not a regular file")
+            kind :: fs.kind(config.allocator, try config_path(config, value)) catch |err| {
+                io.print("honey build: {s}: cannot inspect input file '{s}'\n", io.stderr(runtime), {subject, value[..]}) catch |_| {}
+                return err
+            }
+            if (kind != .file) {
+                try io.print("honey build: {s}: input file '{s}' is missing or not a regular file\n", io.stderr(runtime), {subject, value[..]})
+                return .invalid_config
+            }
         }
         .tree |value|: {
-            if (try fs.kind(config.allocator, try config_path(config, value)) != .directory)
-                return plan_failure(runtime, value, "input tree is missing or not a directory")
+            kind :: fs.kind(config.allocator, try config_path(config, value)) catch |err| {
+                io.print("honey build: {s}: cannot inspect input tree '{s}'\n", io.stderr(runtime), {subject, value[..]}) catch |_| {}
+                return err
+            }
+            if (kind != .directory) {
+                try io.print("honey build: {s}: input tree '{s}' is missing or not a directory\n", io.stderr(runtime), {subject, value[..]})
+                return .invalid_config
+            }
         }
         .artifact: {}
         .output: {}
@@ -53,16 +67,22 @@ preflight_reference proc(config @mut Config, runtime io.Io, reference BuildRef) 
 }
 
 @hide:file
-preflight_command proc(config @mut Config, runtime io.Io, spec BuildCommand) void ! ExecutionError {
-    if (try fs.kind(config.allocator, spec.cwd) != .directory)
-        return plan_failure(runtime, spec.cwd, "command working directory is missing")
+preflight_command proc(config @mut Config, runtime io.Io, subject []u8, spec BuildCommand) void ! ExecutionError {
+    kind :: fs.kind(config.allocator, spec.cwd) catch |err| {
+        io.print("honey build: {s}: cannot inspect command working directory '{s}'\n", io.stderr(runtime), {subject, spec.cwd[..]}) catch |_| {}
+        return err
+    }
+    if (kind != .directory) {
+        try io.print("honey build: {s}: command working directory '{s}' is missing\n", io.stderr(runtime), {subject, spec.cwd[..]})
+        return .invalid_config
+    }
     match spec.tool {
         .external: {}
-        .executable |reference|: try preflight_reference(config, runtime, reference)
+        .executable |reference|: try preflight_reference(config, runtime, subject, reference)
     }
     for spec.args |argument| {
         match argument {
-            .path |reference|: try preflight_reference(config, runtime, reference)
+            .path |reference|: try preflight_reference(config, runtime, subject, reference)
             else: {}
         }
     }
@@ -142,8 +162,10 @@ publish_generated proc(run @mut Invocation, name []u8, generated [;0]u8) void ! 
     stable :: try config_text(run.config, stable_bytes)
     kind :: try install_kind(stable)
     if (kind == .link) {
-        old :: try fs.canonical(run.config.allocator, stable)
-        defer mem.free(run.config.allocator, old)
+        canonical_old :: try fs.canonical(run.config.allocator, stable)
+        defer mem.free(run.config.allocator, canonical_old)
+        old :: try terminated(run.config.allocator, canonical_old)
+        defer free_text(run.config.allocator, old)
         prefix_bytes :: try join(run.config.allocator, canonical_build, ".honey-build.")
         defer free_text(run.config.allocator, prefix_bytes)
         if (old.len <= prefix_bytes.len or !mem.eql(old[..prefix_bytes.len], prefix_bytes))
@@ -170,7 +192,7 @@ publish_generated proc(run @mut Invocation, name []u8, generated [;0]u8) void ! 
 }
 
 @hide:file
-execute_generator proc(run @mut Invocation, index usize, generator GeneratorConfig) i32 ! ExecutionError {
+artifact_destination proc(run @mut Invocation, index usize) [;0]u8 ! ExecutionError {
     name :: run.config.artifacts[index].name
     if (run.directory.len == 0) {
         build_root :: try config_path(run.config, "build")
@@ -188,6 +210,13 @@ execute_generator proc(run @mut Invocation, index usize, generator GeneratorConf
     defer free_text(run.config.allocator, candidate_bytes)
     candidate :: try config_text(run.config, candidate_bytes)
     if (c.mkdir(ptrcast!(candidate.ptr), 448) != 0) return .install_io
+    return candidate
+}
+
+@hide:file
+execute_generator proc(run @mut Invocation, index usize, generator GeneratorConfig) i32 ! ExecutionError {
+    name :: run.config.artifacts[index].name
+    candidate :: try artifact_destination(run, index)
     identity c.Stat := undefined
     if (c.stat(ptrcast!(candidate.ptr), &identity) != 0) return .install_io
     canonical_root :: try fs.canonical(run.config.allocator, candidate)
@@ -221,6 +250,68 @@ execute_generator proc(run @mut Invocation, index usize, generator GeneratorConf
 }
 
 @hide:file
+translation_texts proc(config @mut Config, values [][;0]u8) []mut []u8 ! Error {
+    result :: try config_allocate([]u8, config, values.len)
+    for (values) |value, index| result[index] = value
+    return result
+}
+
+@hide:file
+translation_paths proc(run @mut Invocation, references []BuildRef) []mut []u8 ! ExecutionError {
+    result :: try config_allocate([]u8, run.config, references.len)
+    for (references) |reference, index| result[index] = try referenced_path(run, reference)
+    return result
+}
+
+@hide:file
+execute_translation proc(run @mut Invocation, index usize, translation TranslationConfig) i32 ! ExecutionError {
+    config :: run.config
+    name :: config.artifacts[index].name
+    candidate :: try artifact_destination(run, index)
+    if (run.ffi_root.len == 0) {
+        bytes :: try join(config.allocator, run.directory, "ffi")
+        defer free_text(config.allocator, bytes)
+        run.ffi_root = try config_text(config, bytes)
+        try ensure_directory(config.allocator, run.ffi_root)
+    }
+    cimport.prepare_companions(config.allocator, run.runtime, config.root, run.ffi_root, name) catch |err| {
+        try io.print("honey build: {s}: {s}\n", io.stderr(run.runtime), {name[..], cimport.failure_message(err)})
+        return 1
+    }
+    clang := translation.clang
+    if (clang[0] != '/') {
+        for (clang) |byte| {
+            if (byte == '/') {
+                clang = try config_path(config, clang)
+                break
+            }
+        }
+    }
+    sysroot :: if (translation.sysroot.len == 0 or translation.sysroot[0] == '/') translation.sysroot
+        else try config_path(config, translation.sysroot)
+    options :: cimport.Options{
+        name = name, project = config.root, destination = run.ffi_root, target = config.target,
+        headers = try translation_paths(run, translation.headers),
+        includes = try translation_paths(run, translation.includes),
+        all = translation.all, symbols = try translation_texts(config, translation.symbols),
+        defines = try translation_texts(config, translation.defines),
+        omit_prefix = try translation_texts(config, translation.omit_prefix),
+        clang = clang, sysroot = sysroot,
+    }
+    cimport.generate(config.allocator, run.runtime, options) catch |err| {
+        try io.print("honey build: {s}: {s}\n", io.stderr(run.runtime), {name[..], cimport.failure_message(err)})
+        return 1
+    }
+    package :: try join(config.allocator, run.ffi_root, name)
+    defer free_text(config.allocator, package)
+    try install_copy_tree(config.allocator, package, candidate)
+    try publish_generated(run, name, candidate)
+    run.paths[index] = candidate
+    config.ffi_root = run.ffi_root
+    return 0
+}
+
+@hide:file
 validate_output_names proc(config @mut Config, runtime io.Io) void ! ExecutionError {
     if (config.artifacts.len < 2) return
     build_root :: try config_path(config, "build")
@@ -243,16 +334,21 @@ execute_selected proc(config @mut Config, runtime io.Io, plan Plan, selected []b
         match artifact.producer {
             .executable: {}
             .command |generator|: {
-                try preflight_command(config, runtime, generator.command)
-                for generator.inputs |reference| try preflight_reference(config, runtime, reference)
+                try preflight_command(config, runtime, artifact.name, generator.command)
+                for generator.inputs |reference| try preflight_reference(config, runtime, artifact.name, reference)
+            }
+            .translate_c |translation|: {
+                for (translation.headers) |reference| try preflight_reference(config, runtime, artifact.name, reference)
+                for (translation.includes) |reference| try preflight_reference(config, runtime, artifact.name, reference)
             }
         }
     }
     for checks |index| {
-        try preflight_command(config, runtime, config.checks[index].command)
-        for config.checks[index].inputs |reference| try preflight_reference(config, runtime, reference)
+        try preflight_command(config, runtime, config.checks[index].name, config.checks[index].command)
+        for config.checks[index].inputs |reference| try preflight_reference(config, runtime, config.checks[index].name, reference)
     }
     try validate_output_names(config, runtime)
+    config.ffi_root = ""
     paths :: try config_allocate([;0]u8, config, config.artifacts.len)
     mem.set([;0]u8, paths, "")
     run := Invocation{ config = config, runtime = runtime, paths = paths }
@@ -262,7 +358,7 @@ execute_selected proc(config @mut Config, runtime io.Io, plan Plan, selected []b
             .executable: {
                 try select_executable(config, runtime, index, true)
                 try prepare_output(config)
-                result :: native.build_file(config.allocator, runtime, config.source, config.output, mode, config.arguments.items, config.target, config.lint) catch |err| {
+                result :: native.build_file(config.allocator, runtime, config.source, config.output, mode, config.arguments.items, config.target, config.lint, run.ffi_root) catch |err| {
                     io.print("honey build: {s}: {s}\n", io.stderr(runtime), {
                         config.artifacts[index].name[..], native.infrastructure_message(err),
                     }) catch |_| {}
@@ -273,6 +369,7 @@ execute_selected proc(config @mut Config, runtime io.Io, plan Plan, selected []b
                 yield result
             }
             .command |generator|: try execute_generator(&run, index, generator)
+            .translate_c |translation|: try execute_translation(&run, index, translation)
         }
         if (status != 0) return status
     }
@@ -299,6 +396,56 @@ execute_build proc(config @mut Config, runtime io.Io, name []u8, mode [;0]u8) i3
         io.write_all(io.stderr(runtime), "honey build: invalid configuration or artifact infrastructure failure\n") catch |_| {}
         return 2
     }
+}
+
+#! prepares a configured executable's prerequisites without compiling that executable.
+#! generated imports remain available until config is released; matching selects the most specific configured source.
+prepare_source proc(config @mut Config, runtime io.Io, source []u8, mode [;0]u8, resolve_libraries bool) i32 {
+    return prepare_source_inner(config, runtime, source, mode, resolve_libraries) catch |_| {
+        io.write_all(io.stderr(runtime), "honey: cannot prepare configured source dependencies\n") catch |_| {}
+        return 2
+    }
+}
+
+@hide:file
+prepare_source_inner proc(config @mut Config, runtime io.Io, source []u8, mode [;0]u8, resolve_libraries bool) i32 ! ExecutionError {
+    canonical :: try fs.canonical(config.allocator, source)
+    defer mem.free(config.allocator, canonical)
+    chosen ?usize := null
+    longest := usize(0)
+    preferred :: config.default_artifact orelse maxval!(usize)
+    for (config.artifacts) |artifact, index| {
+        match artifact.producer {
+            .executable |executable|: {
+                configured :: fs.canonical(config.allocator, executable.source) catch |err| {
+                    if (err != .path_failed) return err
+                    continue
+                }
+                defer mem.free(config.allocator, configured)
+                if (configured.len < longest or configured.len > canonical.len) continue
+                if (!mem.eql(canonical[..configured.len], configured)) continue
+                if (canonical.len != configured.len and canonical[configured.len] != '/') continue
+                if (configured.len == longest and chosen != null and index != preferred) continue
+                chosen = index
+                longest = configured.len
+            }
+            else: {}
+        }
+    }
+    index :: chosen orelse return 0
+    plan :: try make_plan(config, runtime)
+    if (plan.dependencies[index].len == 0) {
+        config.ffi_root = ""
+        try select_executable(config, runtime, index, resolve_libraries)
+        return 0
+    }
+    roots [1]usize :: [index]
+    selected :: try selected_artifacts(config, &plan, roots[..])
+    selected[index] = false
+    status :: try execute_selected(config, runtime, plan, selected, &[], mode)
+    if (status != 0) return status
+    try select_executable(config, runtime, index, resolve_libraries)
+    return 0
 }
 
 @hide:file

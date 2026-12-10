@@ -1,0 +1,68 @@
+import "@std/testing"
+
+copies_helper_local_text_arrays test {
+    nodes [1]mut GraphNode := undefined
+    texts [1]mut []u8 := undefined
+    bytes [3]mut u8 := undefined
+    b := Context{ counting = false, nodes = nodes, texts = texts, bytes = bytes }
+    text [1]mut u8 := ['x']
+    libraries [1]mut []u8 := [text]
+    _ = try executable(&b, { name = "a", source = "s", libraries = libraries })
+    text[0] = 'z'
+    libraries[0] = "changed"
+    match b.nodes[0] {
+        .executable |value|: try testing.expect_equal("x", value.libraries[0])
+        else: return .expectation_failed
+    }
+}
+
+rejects_foreign_context_handles test {
+    foreign := Context{}
+    reference :: try generate(&foreign, {
+        name = "foreign", outputs = &["file"], command = { tool = external("true") },
+    })
+    b := Context{}
+    rejected := false
+    check(&b, {
+        name = "consumer", command = { tool = external("true"), args = &[path(output(reference, "file"))] },
+    }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        rejected = true
+    }
+    try testing.expect(rejected)
+}
+
+rejects_wrong_kind_handles test {
+    b := Context{}
+    generated :: try generate(&b, {
+        name = "generated", outputs = &["file"], command = { tool = external("true") },
+    })
+    identity := generated.identity
+    identity.kind = .executable
+    forged :: ExecutableRef{ identity = identity }
+    rejected := false
+    check(&b, { name = "consumer", command = { tool = tool(forged) } }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        rejected = true
+    }
+    try testing.expect(rejected)
+}
+
+failed_constructor_releases_reserved_storage test {
+    nodes [1]mut GraphNode := undefined
+    bytes [2]mut u8 := undefined
+    b := Context{ counting = false, nodes = nodes, bytes = bytes }
+    _ = executable(&b, { name = "a", source = "too long" }) catch |err| {
+        try testing.expect(err == .capacity_exceeded)
+        _ = try executable(&b, { name = "a", source = "b" })
+        match b.nodes[0] {
+            .executable |value|: {
+                try testing.expect_equal("a", value.name)
+                try testing.expect_equal("b", value.source)
+            }
+            else: return .expectation_failed
+        }
+        return
+    }
+    return .expectation_failed
+}

@@ -1,0 +1,69 @@
+import "@std/mem"
+import "@std/io"
+import "@std/process"
+import "@std/arraylist"
+import "@source/project"
+import "@source/cimport"
+
+#! accepts the complete process argument vector; returns 0, translation failure 1, or invalid options 2.
+command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 {
+    return command_inner(allocator, runtime, args) catch |err| {
+        io.print("translate-c: {s}\n", io.stderr(runtime), {cimport.failure_message(err)}) catch |_| {}
+        return if (err == .invalid_options) 2 else 1
+    }
+}
+
+@hide:file
+command_inner proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! cimport.Error {
+    if (args.len < 3) return .invalid_options
+    options := cimport.Options{ name = args[2] }
+    has_target := false
+    headers := arraylist.init([]u8, allocator)
+    defer arraylist.deinit(&headers)
+    symbols := arraylist.init([]u8, allocator)
+    defer arraylist.deinit(&symbols)
+    includes := arraylist.init([]u8, allocator)
+    defer arraylist.deinit(&includes)
+    defines := arraylist.init([]u8, allocator)
+    defer arraylist.deinit(&defines)
+    omit_prefix := arraylist.init([]u8, allocator)
+    defer arraylist.deinit(&omit_prefix)
+    cursor := usize(3)
+    while (cursor < args.len) {
+        flag :: args[cursor]
+        cursor += 1
+        if (mem.eql(flag, "--all")) {
+            options.all = true
+            continue
+        }
+        if (cursor == args.len) return .invalid_options
+        argument :: args[cursor]
+        cursor += 1
+        if mem.eql(flag, "--header") try arraylist.append(&headers, argument)
+        else if mem.eql(flag, "--symbol") try arraylist.append(&symbols, argument)
+        else if mem.eql(flag, "-I") try arraylist.append(&includes, argument)
+        else if mem.eql(flag, "-D") try arraylist.append(&defines, argument)
+        else if mem.eql(flag, "--omit-prefix") try arraylist.append(&omit_prefix, argument)
+        else if mem.eql(flag, "--project") options.project = argument
+        else if (mem.eql(flag, "--target")) {
+            if (argument.len == 0) return .invalid_options
+            options.target = argument
+            has_target = true
+        } else if mem.eql(flag, "--clang") options.clang = argument
+        else if mem.eql(flag, "--sysroot") options.sysroot = argument
+        else return .invalid_options
+    }
+    options.headers = headers.items
+    options.symbols = symbols.items
+    options.includes = includes.items
+    options.defines = defines.items
+    options.omit_prefix = omit_prefix.items
+    config := project.load_project(allocator, runtime, options.project, !has_target) catch |_| {
+        try io.write_all(io.stderr(runtime), "translate-c: cannot read project settings; fix build.hon (or supply --target if no config is declared)\n")
+        return .invalid_options
+    }
+    defer project.deinit_config(&config)
+    if (!has_target) options.target = config.target
+    try cimport.generate(allocator, runtime, options)
+    return 0
+}
