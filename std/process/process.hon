@@ -394,6 +394,8 @@ supervise_group proc(
     directory []u8, stdout ?c_int, original_mask c.sigset_t, owner c_int, channels []c_int,
 ) void {
     # only async-signal-safe C operations and kernel calls below this fork boundary.
+    # private reaping must not inherit the caller's handler or automatic child reaping.
+    child_sigchld :: c.signal(c.SIGCHLD, null)
     retained [8]c_int :: [0, 1, 2, channels[0], channels[3], channels[4], channels[5], stdout orelse 1]
     if (c.setpgid(0, 0) != 0 or !close_inherited_descriptors(retained[..])) {
         report_group_status(channels[3], -1)
@@ -410,7 +412,7 @@ supervise_group proc(
         _ = c.close(channels[0])
         _ = c.close(channels[3])
         _ = c.close(channels[4])
-        exec_group_command(paths, arguments, environment, directory, stdout, original_mask, channels[5])
+        exec_group_command(paths, arguments, environment, directory, stdout, original_mask, child_sigchld, channels[5])
         c._exit(127)
         return
     }
@@ -419,8 +421,7 @@ supervise_group proc(
     _ = c.close(1)
     _ = c.close(2)
     if stdout |descriptor| { if (descriptor > 2) _ = c.close(descriptor) }
-    # the child also sets its group before exec; either side may win this race.
-    _ = c.setpgid(child, child)
+    # the child creates its group; PID cleanup also covers its pre-group startup.
     failed := false
     owner_gone := false
     pause [1]c.timespec :: [{ tv_sec = 0, tv_nsec = 1000000 }]
@@ -433,7 +434,7 @@ supervise_group proc(
         amount :: c.read(channels[0], alive[..].ptr, 1)
         if (c.getppid() != owner or amount == 0 or (amount < 0 and c.__error()?^ != c.EAGAIN and c.__error()?^ != c.EINTR)) {
             owner_gone = true
-            _ = c.kill(-child, c.SIGTERM)
+            if (c.kill(-child, c.SIGTERM) != 0) _ = c.kill(child, c.SIGTERM)
             grace_started :: monotonic_nanoseconds() catch |_| { break }
             while true {
                 if (child_exited(child) catch |_| true) break
@@ -446,6 +447,7 @@ supervise_group proc(
         _ = nanosleep(pause[..].ptr, null)
     }
     # WNOWAIT keeps the group leader's PID reserved until the last group signal.
+    _ = c.kill(child, c.SIGKILL)
     _ = c.kill(-child, c.SIGKILL)
     status [1]mut c_int := [0]
     while (c.waitpid(child, status[..].ptr, 0) < 0) {
@@ -471,8 +473,9 @@ supervise_group proc(
 @hide:file
 exec_group_command proc(
     paths []?*mut c_char, arguments ?*?*mut c_char, environment ?*?*mut c_char,
-    directory []u8, stdout ?c_int, original_mask c.sigset_t, failure c_int,
+    directory []u8, stdout ?c_int, original_mask c.sigset_t, child_sigchld ?*c_func(_ c_int) void, failure c_int,
 ) void {
+    _ = c.signal(c.SIGCHLD, child_sigchld)
     mask [1]c.sigset_t :: [original_mask]
     ready := c.setpgid(0, 0) == 0 and sigprocmask(c.SIG_SETMASK, mask[..].ptr, null) == 0
     if (ready and directory.len != 0) ready = c.chdir(ptrcast!(directory.ptr)) == 0

@@ -1,93 +1,49 @@
 #! constructs a bounded, foreign-call-free project graph. retained inputs are copied.
-#! paths are project-relative; defining a node never executes it.
-Error :: enum { invalid_handle, invalid_config, capacity_exceeded }
-Linkage :: enum(u8) { automatic = 0, static = 1, shared = 2 }
-NodeKind :: enum(u8) { executable = 0, generated = 1, bindings = 2 }
-#! identity fields are evaluator internals; obtain handles only from graph constructors.
-Identity :: struct { owner @u8, index usize, kind NodeKind }
-ExecutableRef :: struct { identity Identity }
-GeneratedRef :: struct { identity Identity }
-BindingsRef :: struct { identity Identity }
-OutputRef :: struct { artifact Identity, path []u8 }
-Ref :: union(enum) { file []u8, tree []u8, artifact Identity, output OutputRef }
-Tool :: union(enum) { external []u8, executable ExecutableRef }
-Arg :: union(enum) { text []u8, path Ref, destination void }
-Env :: struct { name []u8, value []u8 }
-Command :: struct {
-    tool Tool
-    args []Arg = &[]
-    cwd []u8 = "."
-    env []Env = &[]
-    timeout_seconds u32 = 300
-}
-Executable :: struct {
-    name []u8
-    default bool = false
-    source []u8
-    bindings []BindingsRef = &[]
-    libraries [][]u8 = &[]
-    lib_paths [][]u8 = &[]
-    includes [][]u8 = &[]
-    defines [][]u8 = &[]
-    links [][]u8 = &[]
-    frameworks [][]u8 = &[]
-    rpaths [][]u8 = &[]
-    linkage Linkage = .automatic
-}
-Selection :: union(enum) { all void, symbols [][]u8 }
-TranslateC :: struct {
-    name []u8
-    default bool = false
-    headers []Ref
-    selection Selection
-    omit_prefix [][]u8 = &[]
-    includes []Ref = &[]
-    defines [][]u8 = &[]
-    clang []u8 = "clang"
-    sysroot []u8 = ""
-}
-Generate :: struct {
-    name []u8
-    default bool = false
-    command Command
-    inputs []Ref = &[]
-    outputs [][]u8
-}
-Check :: struct { name []u8, command Command, inputs []Ref = &[] }
-Target :: struct { macos_deployment_target []u8 = "11.0" }
+#! defining a source, producer, check, or installation never executes it.
+import "@std/build/internal"
 
-GraphNode :: union(enum) { executable Executable, command Generate, translate_c TranslateC }
-GraphCounts :: struct {
-    nodes usize = 0
-    checks usize = 0
-    refs usize = 0
-    args usize = 0
-    env usize = 0
-    texts usize = 0
-    bindings usize = 0
-    bytes usize = 0
-}
-Context :: struct {
-    counting bool = true
-    counts GraphCounts = GraphCounts{}
-    nodes []mut GraphNode = &[]
-    checks []mut Check = &[]
-    refs []mut Ref = &[]
-    args []mut Arg = &[]
-    env []mut Env = &[]
-    texts []mut []u8 = &[]
-    bindings []mut BindingsRef = &[]
-    bytes []mut u8 = &[]
-    target Target = Target{}
-    kind_counts [3]mut usize = [0, 0, 0]
-    # Mach-O deployment versions contain a 16-bit major and 8-bit minor and patch.
-    target_storage [13]mut u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+Error :: alias internal.Error
+Linkage :: alias internal.Linkage
+Context :: alias internal.Context
+SourceRef :: alias internal.SourceRef
+CheckRef :: alias internal.CheckRef
+ExecutableRef :: alias internal.ExecutableRef
+GeneratedRef :: alias internal.GeneratedRef
+BindingsRef :: alias internal.BindingsRef
+OutputRef :: alias internal.OutputRef
+Ref :: alias internal.Ref
+Tool :: alias internal.Tool
+Arg :: alias internal.Arg
+Env :: alias internal.Env
+Command :: alias internal.Command
+Target :: alias internal.Target
+Tools :: alias internal.Tools
+Project :: alias internal.Project
+Native :: alias internal.Native
+Source :: alias internal.Source
+Executable :: alias internal.Executable
+Selection :: alias internal.Selection
+TranslateC :: alias internal.TranslateC
+Generate :: alias internal.Generate
+Check :: alias internal.Check
+LintRules :: alias internal.LintRules
+Violations :: alias internal.Violations
+Lint :: alias internal.Lint
+TestSuite :: alias internal.TestSuite
+Bootstrap :: alias internal.Bootstrap
+Install :: alias internal.Install
+
+@hide:file
+state proc(context @mut Context) @mut internal.State ! Error {
+    token :: context.state orelse return .invalid_config
+    return ptrcast!(@mut internal.State, token)
 }
 
 @hide:file
-reserve proc($T type, b @Context, pool []mut T, used @mut usize, count usize) []mut T ! Error {
+reserve proc($T type, b @internal.State, pool []mut T, used @mut usize, count usize) []mut T ! Error {
     start :: used^
-    if (count > maxval!(usize) - start) return .capacity_exceeded
+    limit :: usize(65536)
+    if (count > limit or start > limit - count) return .capacity_exceeded
     end :: start + count
     if (!b.counting and end > pool.len) return .capacity_exceeded
     used^ = end
@@ -96,8 +52,16 @@ reserve proc($T type, b @Context, pool []mut T, used @mut usize, count usize) []
 }
 
 @hide:file
-copy_text proc(b @mut Context, value []u8) []u8 ! Error {
-    result :: try reserve(b, b.bytes, &b.counts.bytes, value.len)
+copy_text proc(b @mut internal.State, value []u8) []u8 ! Error {
+    start :: b.counts.bytes
+    limit :: usize(1048576)
+    if (value.len > limit) return .capacity_exceeded
+    if (start > limit - value.len) return .capacity_exceeded
+    end :: start + value.len
+    if (!b.counting and end > b.bytes.len) return .capacity_exceeded
+    b.counts.bytes = end
+    result []mut u8 := &[]
+    if (!b.counting) result = b.bytes[start..end]
     if (!b.counting) {
         for value |byte, index| result[index] = byte
     }
@@ -105,7 +69,7 @@ copy_text proc(b @mut Context, value []u8) []u8 ! Error {
 }
 
 @hide:file
-copy_texts proc(b @mut Context, values [][]u8) [][]u8 ! Error {
+copy_texts proc(b @mut internal.State, values [][]u8) [][]u8 ! Error {
     result :: try reserve(b, b.texts, &b.counts.texts, values.len)
     for values |value, index| {
         copied :: try copy_text(b, value)
@@ -115,45 +79,56 @@ copy_texts proc(b @mut Context, values [][]u8) [][]u8 ! Error {
 }
 
 @hide:file
-kind_index proc(kind NodeKind) usize {
-    return match kind { .executable: usize(0), .generated: usize(1), .bindings: usize(2) }
+kind_index proc(kind internal.NodeKind) usize {
+    return match kind {
+        .executable: usize(0), .generated: usize(1), .bindings: usize(2),
+        .source: usize(3), .check: usize(4),
+    }
 }
 
 @hide:file
-validate_identity proc(b @Context, value Identity, kind NodeKind) void ! Error {
+validate_identity proc(b @internal.State, value internal.Identity, kind internal.NodeKind) void ! Error {
     if (value.owner != ptrcast!(@u8, b) or value.kind != kind) return .invalid_handle
     tag :: kind_index(kind)
-    if (rem!(value.index, usize(3)) != tag or divtrunc!(value.index, usize(3)) >= b.kind_counts[tag]) return .invalid_handle
+    if (rem!(value.index, usize(5)) != tag or divtrunc!(value.index, usize(5)) >= b.kind_counts[tag]) return .invalid_handle
 }
 
 @hide:file
-next_identity proc(b @Context, kind NodeKind) Identity ! Error {
+next_identity proc(b @internal.State, kind internal.NodeKind) internal.Identity {
     tag :: kind_index(kind)
-    ordinal :: b.kind_counts[tag]
-    if (ordinal > divtrunc!(maxval!(usize) - tag, usize(3))) return .capacity_exceeded
-    return Identity{ owner = ptrcast!(@u8, b), index = ordinal * 3 + tag, kind = kind }
+    return internal.Identity{ owner = ptrcast!(@u8, b), index = b.kind_counts[tag] * 5 + tag, kind = kind }
 }
 
 @hide:file
-validate_ref proc(b @Context, value Ref) void ! Error {
+validate_ref proc(b @internal.State, value Ref) void ! Error {
     match value {
         .file, .tree: {}
-        .artifact |identity|: try validate_identity(b, identity, identity.kind)
+        .artifact |identity|: {
+            match identity.kind {
+                .executable, .generated, .bindings: try validate_identity(b, identity, identity.kind)
+                .source, .check: return .invalid_handle
+            }
+        }
         .output |reference|: try validate_identity(b, reference.artifact, .generated)
     }
 }
 
 @hide:file
-validate_refs proc(b @Context, values []Ref) void ! Error {
+validate_refs proc(b @internal.State, values []Ref) void ! Error {
     for values |value| try validate_ref(b, value)
 }
 
 @hide:file
-validate_command proc(b @Context, value Command) void ! Error {
-    match value.tool {
+validate_tool proc(b @internal.State, value Tool) void ! Error {
+    match value {
         .external: {}
         .executable |reference|: try validate_identity(b, reference.identity, .executable)
     }
+}
+
+@hide:file
+validate_command proc(b @internal.State, value Command) void ! Error {
+    try validate_tool(b, value.tool)
     for value.args |argument| {
         match argument {
             .text, .destination: {}
@@ -163,7 +138,7 @@ validate_command proc(b @Context, value Command) void ! Error {
 }
 
 @hide:file
-copy_ref proc(b @mut Context, value Ref) Ref ! Error {
+copy_ref proc(b @mut internal.State, value Ref) Ref ! Error {
     return match value {
         .file |text|: .file{try copy_text(b, text)}
         .tree |text|: .tree{try copy_text(b, text)}
@@ -173,7 +148,7 @@ copy_ref proc(b @mut Context, value Ref) Ref ! Error {
 }
 
 @hide:file
-copy_refs proc(b @mut Context, values []Ref) []Ref ! Error {
+copy_refs proc(b @mut internal.State, values []Ref) []Ref ! Error {
     result :: try reserve(b, b.refs, &b.counts.refs, values.len)
     for values |value, index| {
         copied :: try copy_ref(b, value)
@@ -183,11 +158,16 @@ copy_refs proc(b @mut Context, values []Ref) []Ref ! Error {
 }
 
 @hide:file
-copy_command proc(b @mut Context, value Command) Command ! Error {
-    command_tool Tool :: match value.tool {
+copy_tool proc(b @mut internal.State, value Tool) Tool ! Error {
+    return match value {
         .external |name|: .external{try copy_text(b, name)}
         .executable |reference|: .executable{reference}
     }
+}
+
+@hide:file
+copy_command proc(b @mut internal.State, value Command) Command ! Error {
+    command_tool :: try copy_tool(b, value.tool)
     arguments :: try reserve(b, b.args, &b.counts.args, value.args.len)
     for value.args |argument, index| {
         copied Arg :: match argument {
@@ -208,65 +188,92 @@ copy_command proc(b @mut Context, value Command) Command ! Error {
     }
 }
 
-set_target proc(b @mut Context, value Target) void ! Error {
-    if (b.counts.nodes != 0 or b.counts.checks != 0) return .invalid_config
-    text :: value.macos_deployment_target
-    storage [13]mut u8 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    length := usize(0)
+@hide:file
+valid_deployment proc(text []u8) bool {
     cursor := usize(0)
     for (usize(0)..usize(3)) |component| {
-        start := cursor
+        start :: cursor
         number := u32(0)
         limit :: if (component == 0) u32(65535) else u32(255)
         while (cursor < text.len and text[cursor] >= '0' and text[cursor] <= '9') {
             number = number * 10 + u32(text[cursor] - '0')
-            if (number > limit) return .invalid_config
+            if (number > limit) return false
             cursor += 1
         }
-        if (cursor == start or (component == 0 and number < 11)) return .invalid_config
-        while (start + 1 < cursor and text[start] == '0') start += 1
-        for text[start..cursor] |byte| {
-            storage[length] = byte
-            length += 1
-        }
-        if (cursor == text.len) {
-            if (component == 0) return .invalid_config
-            b.target_storage = storage
-            b.target = Target{ macos_deployment_target = b.target_storage[..length] }
-            return
-        }
-        if (text[cursor] != '.' or component == 2) return .invalid_config
-        storage[length] = '.'
-        length += 1
+        if (cursor == start or (component == 0 and number < 11)) return false
+        if (cursor == text.len) return component != 0
+        if (text[cursor] != '.' or component == 2) return false
         cursor += 1
     }
-    return .invalid_config
+    return false
 }
 
-executable proc(b @mut Context, value Executable) ExecutableRef ! Error {
+#! shared policy applies to the final graph, regardless of registration order.
+project proc(context @mut Context, value Project) void ! Error {
+    b :: try state(context)
+    if (b.project_declared or !valid_deployment(value.target.macos_deployment_target)) return .invalid_config
+    try validate_tool(b, value.tools.clang)
+    if (value.tools.sysroot) |reference| try validate_ref(b, reference)
+    counts :: b.counts
+    errdefer b.counts = counts
+    target :: Target{ macos_deployment_target = try copy_text(b, value.target.macos_deployment_target) }
+    clang :: try copy_tool(b, value.tools.clang)
+    sysroot ?Ref := null
+    if (value.tools.sysroot) |reference| sysroot = try copy_ref(b, reference)
+    b.project = Project{ target = target, tools = Tools{ clang = clang, sysroot = sysroot } }
+    b.project_declared = true
+}
+
+source proc(context @mut Context, value Source) SourceRef ! Error {
+    b :: try state(context)
+    try validate_ref(b, value.root)
     for value.bindings |reference| try validate_identity(b, reference.identity, .bindings)
+    try validate_refs(b, value.native.lib_paths)
+    try validate_refs(b, value.native.includes)
+    try validate_refs(b, value.native.inputs)
     counts :: b.counts
     errdefer b.counts = counts
     retained_bindings :: try reserve(b, b.bindings, &b.counts.bindings, value.bindings.len)
-    for value.bindings |reference, index| {
-        if (!b.counting) retained_bindings[index] = reference
+    if (!b.counting) {
+        for value.bindings |reference, index| retained_bindings[index] = reference
     }
-    copied :: Executable{
-        name = try copy_text(b, value.name), default = value.default,
-        source = try copy_text(b, value.source), bindings = retained_bindings,
-        libraries = try copy_texts(b, value.libraries), lib_paths = try copy_texts(b, value.lib_paths),
-        includes = try copy_texts(b, value.includes), defines = try copy_texts(b, value.defines),
-        links = try copy_texts(b, value.links), frameworks = try copy_texts(b, value.frameworks),
-        rpaths = try copy_texts(b, value.rpaths), linkage = value.linkage,
+    copied :: Source{
+        name = try copy_text(b, value.name), root = try copy_ref(b, value.root), bindings = retained_bindings,
+        native = Native{
+            libraries = try copy_texts(b, value.native.libraries), lib_paths = try copy_refs(b, value.native.lib_paths),
+            includes = try copy_refs(b, value.native.includes), defines = try copy_texts(b, value.native.defines),
+            inputs = try copy_refs(b, value.native.inputs), flags = try copy_texts(b, value.native.flags),
+            frameworks = try copy_texts(b, value.native.frameworks), rpaths = try copy_texts(b, value.native.rpaths),
+            linkage = value.native.linkage,
+        },
     }
-    identity :: try next_identity(b, .executable)
+    identity :: next_identity(b, .source)
+    slot :: try reserve(b, b.sources, &b.counts.sources, 1)
+    if (!b.counting) slot[0] = copied
+    b.kind_counts[3] += 1
+    return SourceRef{ identity = identity }
+}
+
+executable proc(context @mut Context, value Executable) ExecutableRef ! Error {
+    b :: try state(context)
+    try validate_identity(b, value.source.identity, .source)
+    for value.checks |reference| try validate_identity(b, reference.identity, .check)
+    counts :: b.counts
+    errdefer b.counts = counts
+    checks :: try reserve(b, b.check_refs, &b.counts.check_refs, value.checks.len)
+    if (!b.counting) {
+        for value.checks |reference, index| checks[index] = reference
+    }
+    copied :: Executable{ name = try copy_text(b, value.name), default = value.default, source = value.source, checks = checks }
+    identity :: next_identity(b, .executable)
     slot :: try reserve(b, b.nodes, &b.counts.nodes, 1)
     if (!b.counting) slot[0] = .executable{copied}
     b.kind_counts[0] += 1
     return ExecutableRef{ identity = identity }
 }
 
-translate_c proc(b @mut Context, value TranslateC) BindingsRef ! Error {
+translate_c proc(context @mut Context, value TranslateC) BindingsRef ! Error {
+    b :: try state(context)
     try validate_refs(b, value.headers)
     try validate_refs(b, value.includes)
     counts :: b.counts
@@ -279,17 +286,17 @@ translate_c proc(b @mut Context, value TranslateC) BindingsRef ! Error {
         name = try copy_text(b, value.name), default = value.default,
         headers = try copy_refs(b, value.headers), selection = selection,
         omit_prefix = try copy_texts(b, value.omit_prefix), includes = try copy_refs(b, value.includes),
-        defines = try copy_texts(b, value.defines), clang = try copy_text(b, value.clang),
-        sysroot = try copy_text(b, value.sysroot),
+        defines = try copy_texts(b, value.defines),
     }
-    identity :: try next_identity(b, .bindings)
+    identity :: next_identity(b, .bindings)
     slot :: try reserve(b, b.nodes, &b.counts.nodes, 1)
     if (!b.counting) slot[0] = .translate_c{copied}
     b.kind_counts[2] += 1
     return BindingsRef{ identity = identity }
 }
 
-generate proc(b @mut Context, value Generate) GeneratedRef ! Error {
+generate proc(context @mut Context, value Generate) GeneratedRef ! Error {
+    b :: try state(context)
     try validate_command(b, value.command)
     try validate_refs(b, value.inputs)
     counts :: b.counts
@@ -299,14 +306,15 @@ generate proc(b @mut Context, value Generate) GeneratedRef ! Error {
         command = try copy_command(b, value.command), inputs = try copy_refs(b, value.inputs),
         outputs = try copy_texts(b, value.outputs),
     }
-    identity :: try next_identity(b, .generated)
+    identity :: next_identity(b, .generated)
     slot :: try reserve(b, b.nodes, &b.counts.nodes, 1)
     if (!b.counting) slot[0] = .command{copied}
     b.kind_counts[1] += 1
     return GeneratedRef{ identity = identity }
 }
 
-check proc(b @mut Context, value Check) void ! Error {
+check proc(context @mut Context, value Check) CheckRef ! Error {
+    b :: try state(context)
     try validate_command(b, value.command)
     try validate_refs(b, value.inputs)
     counts :: b.counts
@@ -315,10 +323,64 @@ check proc(b @mut Context, value Check) void ! Error {
         name = try copy_text(b, value.name), command = try copy_command(b, value.command),
         inputs = try copy_refs(b, value.inputs),
     }
+    identity :: next_identity(b, .check)
     slot :: try reserve(b, b.checks, &b.counts.checks, 1)
+    if (!b.counting) slot[0] = .command{copied}
+    b.kind_counts[4] += 1
+    return CheckRef{ identity = identity }
+}
+
+lint proc(context @mut Context, value Lint) CheckRef ! Error {
+    b :: try state(context)
+    try validate_identity(b, value.source.identity, .source)
+    counts :: b.counts
+    errdefer b.counts = counts
+    copied :: Lint{
+        name = try copy_text(b, value.name), source = value.source,
+        rules = value.rules, violations = value.violations,
+    }
+    identity :: next_identity(b, .check)
+    slot :: try reserve(b, b.checks, &b.counts.checks, 1)
+    if (!b.counting) slot[0] = .lint{copied}
+    b.kind_counts[4] += 1
+    return CheckRef{ identity = identity }
+}
+
+test_suite proc(context @mut Context, value TestSuite) CheckRef ! Error {
+    b :: try state(context)
+    try validate_identity(b, value.source.identity, .source)
+    counts :: b.counts
+    errdefer b.counts = counts
+    copied :: TestSuite{ name = try copy_text(b, value.name), source = value.source }
+    identity :: next_identity(b, .check)
+    slot :: try reserve(b, b.checks, &b.counts.checks, 1)
+    if (!b.counting) slot[0] = .tests{copied}
+    b.kind_counts[4] += 1
+    return CheckRef{ identity = identity }
+}
+
+install proc(context @mut Context, value Install) void ! Error {
+    b :: try state(context)
+    try validate_identity(b, value.executable.identity, .executable)
+    match value.bootstrap {
+        .native: {}
+        .self_hosted |compiler|: try validate_tool(b, compiler)
+    }
+    counts :: b.counts
+    errdefer b.counts = counts
+    bootstrap Bootstrap :: match value.bootstrap {
+        .native: .native{}
+        .self_hosted |compiler|: .self_hosted{try copy_tool(b, compiler)}
+    }
+    copied :: Install{
+        executable = value.executable, default = value.default,
+        version = try copy_text(b, value.version), bootstrap = bootstrap,
+    }
+    slot :: try reserve(b, b.installations, &b.counts.installations, 1)
     if (!b.counting) slot[0] = copied
 }
 
+#! file and tree paths may be absolute or project-relative.
 file proc(value []u8) Ref { return .file{value} }
 tree proc(value []u8) Ref { return .tree{value} }
 artifact proc($T type, value T) Ref { return .artifact{value.identity} }
@@ -328,17 +390,3 @@ tool proc(value ExecutableRef) Tool { return .executable{value} }
 arg proc(value []u8) Arg { return .text{value} }
 path proc(value Ref) Arg { return .path{value} }
 destination proc() Arg { return .destination{} }
-
-#! optional top-level installation settings; bootstrap is project-relative or absolute.
-InstallConfig :: struct {
-    version []u8 = "0.0.0-dev"
-    self_hosted bool = false
-    bootstrap []u8 = ""
-}
-LintRules :: struct { redundant_capture_parens bool = true }
-#! explicit lint ignores on_build; nonfatal violations still produce diagnostics.
-LintConfig :: struct {
-    on_build bool = false
-    fail_on_violation bool = true
-    rules LintRules = LintRules{}
-}

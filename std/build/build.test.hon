@@ -1,65 +1,266 @@
 import "@std/testing"
+import "@std/build/internal"
 
 copies_helper_local_text_arrays test {
-    nodes [1]mut GraphNode := undefined
+    sources [1]mut Source := undefined
     texts [1]mut []u8 := undefined
     bytes [3]mut u8 := undefined
-    b := Context{ counting = false, nodes = nodes, texts = texts, bytes = bytes }
+    storage := internal.State{ counting = false, sources = sources, texts = texts, bytes = bytes }
+    b := internal.context(&storage)
     text [1]mut u8 := ['x']
     libraries [1]mut []u8 := [text]
-    _ = try executable(&b, { name = "a", source = "s", libraries = libraries })
+    _ = try source(&b, { name = "a", root = tree("s"), native = { libraries = libraries } })
     text[0] = 'z'
     libraries[0] = "changed"
-    match b.nodes[0] {
-        .executable |value|: try testing.expect_equal("x", value.libraries[0])
-        else: return .expectation_failed
-    }
+    try testing.expect_equal("x", sources[0].native.libraries[0])
 }
 
 rejects_foreign_context_handles test {
-    foreign := Context{}
+    foreign_storage := internal.State{}
+    foreign := internal.context(&foreign_storage)
     reference :: try generate(&foreign, {
         name = "foreign", outputs = &["file"], command = { tool = external("true") },
     })
-    b := Context{}
-    rejected := false
-    check(&b, {
+    storage := internal.State{}
+    b := internal.context(&storage)
+    _ = check(&b, {
         name = "consumer", command = { tool = external("true"), args = &[path(output(reference, "file"))] },
     }) catch |err| {
         try testing.expect(err == .invalid_handle)
-        rejected = true
+        return
     }
-    try testing.expect(rejected)
+    return .expectation_failed
 }
 
 rejects_wrong_kind_handles test {
-    b := Context{}
+    storage := internal.State{}
+    b := internal.context(&storage)
     generated :: try generate(&b, {
         name = "generated", outputs = &["file"], command = { tool = external("true") },
     })
     identity := generated.identity
     identity.kind = .executable
     forged :: ExecutableRef{ identity = identity }
-    rejected := false
-    check(&b, { name = "consumer", command = { tool = tool(forged) } }) catch |err| {
+    _ = check(&b, { name = "consumer", command = { tool = tool(forged) } }) catch |err| {
         try testing.expect(err == .invalid_handle)
-        rejected = true
+        return
     }
-    try testing.expect(rejected)
+    return .expectation_failed
+}
+
+rejects_foreign_source_handles test {
+    foreign_storage := internal.State{}
+    foreign := internal.context(&foreign_storage)
+    reference :: try source(&foreign, { name = "foreign", root = tree("source") })
+    storage := internal.State{}
+    b := internal.context(&storage)
+    _ = lint(&b, { name = "style", source = reference }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        return
+    }
+    return .expectation_failed
+}
+
+rejects_wrong_kind_source_handles test {
+    storage := internal.State{}
+    b := internal.context(&storage)
+    generated :: try generate(&b, {
+        name = "generated", outputs = &["file"], command = { tool = external("true") },
+    })
+    identity := generated.identity
+    identity.kind = .source
+    _ = test_suite(&b, { name = "tests", source = SourceRef{ identity = identity } }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        return
+    }
+    return .expectation_failed
+}
+
+rejects_foreign_check_handles test {
+    foreign_storage := internal.State{}
+    foreign := internal.context(&foreign_storage)
+    foreign_source :: try source(&foreign, { name = "foreign", root = tree("source") })
+    gate :: try lint(&foreign, { name = "style", source = foreign_source })
+    storage := internal.State{}
+    b := internal.context(&storage)
+    src :: try source(&b, { name = "app", root = tree("source") })
+    _ = executable(&b, { name = "app", source = src, checks = &[gate] }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        return
+    }
+    return .expectation_failed
+}
+
+rejects_wrong_kind_check_handles test {
+    storage := internal.State{}
+    b := internal.context(&storage)
+    src :: try source(&b, { name = "app", root = tree("source") })
+    identity := src.identity
+    identity.kind = .check
+    _ = executable(&b, { name = "app", source = src, checks = &[CheckRef{ identity = identity }] }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        return
+    }
+    return .expectation_failed
 }
 
 failed_constructor_releases_reserved_storage test {
-    nodes [1]mut GraphNode := undefined
+    sources [1]mut Source := undefined
     bytes [2]mut u8 := undefined
-    b := Context{ counting = false, nodes = nodes, bytes = bytes }
-    _ = executable(&b, { name = "a", source = "too long" }) catch |err| {
+    storage := internal.State{ counting = false, sources = sources, bytes = bytes }
+    b := internal.context(&storage)
+    _ = source(&b, { name = "a", root = tree("too long") }) catch |err| {
         try testing.expect(err == .capacity_exceeded)
-        _ = try executable(&b, { name = "a", source = "b" })
-        match b.nodes[0] {
-            .executable |value|: {
-                try testing.expect_equal("a", value.name)
-                try testing.expect_equal("b", value.source)
-            }
+        _ = try source(&b, { name = "a", root = tree("b") })
+        try testing.expect_equal("a", sources[0].name)
+        match sources[0].root {
+            .tree |value|: try testing.expect_equal("b", value)
+            else: return .expectation_failed
+        }
+        return
+    }
+    return .expectation_failed
+}
+
+project_after_definitions_applies_shared_policy test {
+    sources [1]mut Source := undefined
+    nodes [1]mut internal.GraphNode := undefined
+    bytes [64]mut u8 := undefined
+    storage := internal.State{ counting = false, sources = sources, nodes = nodes, bytes = bytes }
+    b := internal.context(&storage)
+    src :: try source(&b, { name = "app", root = tree("source") })
+    compiler :: try executable(&b, { name = "compiler", source = src })
+    try project(&b, { target = { macos_deployment_target = "15.0" }, tools = { clang = tool(compiler) } })
+    try testing.expect_equal("15.0", storage.project.target.macos_deployment_target)
+    match storage.project.tools.clang {
+        .executable |value|: try testing.expect(value.identity.index == compiler.identity.index)
+        else: return .expectation_failed
+    }
+    project(&b, {}) catch |err| {
+        try testing.expect(err == .invalid_config)
+        return
+    }
+    return .expectation_failed
+}
+
+failed_project_can_be_retried test {
+    bytes [9]mut u8 := undefined
+    storage := internal.State{ counting = false, bytes = bytes }
+    b := internal.context(&storage)
+    project(&b, { target = { macos_deployment_target = "15.0" }, tools = { clang = external("too long") } }) catch |err| {
+        try testing.expect(err == .capacity_exceeded)
+        try project(&b, {})
+        try testing.expect_equal("11.0", storage.project.target.macos_deployment_target)
+        match storage.project.tools.clang {
+            .external |value|: try testing.expect_equal("clang", value)
+            else: return .expectation_failed
+        }
+        return
+    }
+    return .expectation_failed
+}
+
+build_and_install_defaults_are_independent test {
+    sources [1]mut Source := undefined
+    nodes [2]mut internal.GraphNode := undefined
+    installations [1]mut Install := undefined
+    texts [1]mut []u8 := undefined
+    bytes [64]mut u8 := undefined
+    storage := internal.State{
+        counting = false, sources = sources, nodes = nodes, installations = installations, texts = texts, bytes = bytes,
+    }
+    b := internal.context(&storage)
+    src :: try source(&b, { name = "app", root = tree("source") })
+    app :: try executable(&b, { name = "app", source = src })
+    _ = try generate(&b, { name = "generated", default = true, outputs = &["file"], command = { tool = external("true") } })
+    try install(&b, { executable = app, default = true })
+    match nodes[0] {
+        .executable |value|: try testing.expect(!value.default)
+        else: return .expectation_failed
+    }
+    match nodes[1] {
+        .command |value|: try testing.expect(value.default)
+        else: return .expectation_failed
+    }
+    try testing.expect(installations[0].default)
+    try testing.expect(installations[0].executable.identity.index == app.identity.index)
+}
+
+failed_installation_releases_reserved_storage test {
+    sources [1]mut Source := undefined
+    nodes [1]mut internal.GraphNode := undefined
+    installations [1]mut Install := undefined
+    bytes [4]mut u8 := undefined
+    storage := internal.State{ counting = false, sources = sources, nodes = nodes, installations = installations, bytes = bytes }
+    b := internal.context(&storage)
+    src :: try source(&b, { name = "s", root = tree("r") })
+    app :: try executable(&b, { name = "a", source = src })
+    install(&b, { executable = app, version = "too long" }) catch |err| {
+        try testing.expect(err == .capacity_exceeded)
+        try install(&b, { executable = app, version = "v", default = true })
+        try testing.expect_equal("v", installations[0].version)
+        try testing.expect(installations[0].default)
+        return
+    }
+    return .expectation_failed
+}
+
+checks_share_registration_order_and_copy_gates test {
+    sources [1]mut Source := undefined
+    nodes [1]mut internal.GraphNode := undefined
+    checks [3]mut internal.CheckNode := undefined
+    check_refs [3]mut CheckRef := undefined
+    bytes [64]mut u8 := undefined
+    storage := internal.State{
+        counting = false, sources = sources, nodes = nodes, checks = checks, check_refs = check_refs, bytes = bytes,
+    }
+    b := internal.context(&storage)
+    src :: try source(&b, { name = "app", root = tree("source") })
+    style :: try lint(&b, { name = "style", source = src, violations = .report })
+    unit :: try test_suite(&b, { name = "unit", source = src })
+    external_check :: try check(&b, { name = "external", command = { tool = external("true") } })
+    gates [3]mut CheckRef := [style, unit, external_check]
+    _ = try executable(&b, { name = "app", source = src, checks = gates })
+    gates[0] = external_check
+    match nodes[0] {
+        .executable |value|: {
+            try testing.expect(value.checks[0].identity.index == style.identity.index)
+            try testing.expect(value.checks[1].identity.index == unit.identity.index)
+            try testing.expect(value.checks[2].identity.index == external_check.identity.index)
+        }
+        else: return .expectation_failed
+    }
+    match checks[0] {
+        .lint |value|: try testing.expect(value.violations == .report)
+        else: return .expectation_failed
+    }
+    match checks[1] {
+        .tests |value|: try testing.expect(value.source.identity.index == src.identity.index)
+        else: return .expectation_failed
+    }
+    match checks[2] {
+        .command |value|: try testing.expect_equal("external", value.name)
+        else: return .expectation_failed
+    }
+}
+
+failed_gate_copy_can_be_retried test {
+    sources [1]mut Source := undefined
+    nodes [1]mut internal.GraphNode := undefined
+    checks [1]mut internal.CheckNode := undefined
+    check_refs [1]mut CheckRef := undefined
+    bytes [4]mut u8 := undefined
+    storage := internal.State{
+        counting = false, sources = sources, nodes = nodes, checks = checks, check_refs = check_refs, bytes = bytes,
+    }
+    b := internal.context(&storage)
+    src :: try source(&b, { name = "s", root = tree("r") })
+    gate :: try lint(&b, { name = "l", source = src })
+    _ = executable(&b, { name = "too long", source = src, checks = &[gate] }) catch |err| {
+        try testing.expect(err == .capacity_exceeded)
+        _ = try executable(&b, { name = "a", source = src, checks = &[gate] })
+        match nodes[0] {
+            .executable |value|: try testing.expect(value.checks[0].identity.index == gate.identity.index)
             else: return .expectation_failed
         }
         return

@@ -13,11 +13,6 @@ import "@std/enummap"
 
 Failure :: enum { temporary_file_failed, compiler_spawn_failed }
 Error :: alias (compilation.Error | io.OpenError | io.CloseError | io.ReadError | io.WriteError | process.RunError | Failure)
-LintConfig :: struct {
-    on_build bool = false
-    fail_on_violation bool = true
-    redundant_capture_parens bool = true
-}
 
 infrastructure_message proc(err Error) []u8 {
     return enummap.get(&infrastructure_messages, err)?
@@ -55,13 +50,13 @@ lint_sources proc(
     runtime io.Io,
     session @compilation.Compilation,
     root compilation.PackageId,
-    settings LintConfig,
+    redundant_capture_parens bool,
 ) bool ! Error {
-    if (!settings.redundant_capture_parens) return false
+    if (!redundant_capture_parens) return false
     violations := false
     for (session.packages.items[usize(root)].sources.items) |id| {
         tree :: ast.view(&session.builder, compilation.source(session, id).root)
-        findings := try lint.check(allocator, &tree, settings.redundant_capture_parens)
+        findings := try lint.check(allocator, &tree, redundant_capture_parens)
         defer arraylist.deinit(&findings)
         for findings.items |finding| {
             try lint.render(io.stderr(runtime), ast.source_files(&tree), finding)
@@ -79,23 +74,21 @@ build_file proc(
     mode [;0]u8,
     native_arguments [][;0]u8,
     target [;0]u8,
-    lint_settings LintConfig,
     ffi_root []u8,
+    compiler [;0]u8,
+    project_root []u8,
 ) i32 ! Error {
     session := compilation.init(allocator)
     defer compilation.deinit(&session)
     session.ffi_root = ffi_root
+    session.project_root = project_root
     diagnostic_store := diagnostics.init(allocator)
     defer diagnostics.deinit(&diagnostic_store)
     root :: try compilation.load(&session, runtime, path, &diagnostic_store)
-    if (lint_settings.on_build and diagnostics.count(&diagnostic_store) == 0) {
-        violations :: try lint_sources(allocator, runtime, &session, root, lint_settings)
-        if (violations and lint_settings.fail_on_violation) return 1
-    }
     module := try compilation.compile(&session, root, &diagnostic_store)
     defer ir.deinit(&module)
     optimization [;0]u8 :: if (mem.eql(mode, "--release")) "-O2" else "-O0"
-    return try build_module(allocator, runtime, &session, root, &module, &diagnostic_store, output, optimization, native_arguments, target)
+    return try build_module(allocator, runtime, &session, root, &module, &diagnostic_store, output, optimization, native_arguments, target, compiler)
 }
 
 build_module proc(
@@ -105,6 +98,7 @@ build_module proc(
     output [;0]u8, optimization [;0]u8,
     native_arguments [][;0]u8,
     target [;0]u8,
+    compiler [;0]u8,
 ) i32 ! Error {
 
     template [21]mut u8 := undefined
@@ -124,7 +118,7 @@ build_module proc(
     try io.close(file)
     temporary [;0]u8 :: template[..].ptr[..20;0]
     arguments [7][;0]u8 :: [
-        "clang", "-target", target,
+        compiler, "-target", target,
         optimization, temporary, "-o", output,
     ]
     status :: if (native_arguments.len == 0) try run_compiler(allocator, arguments[..])
@@ -139,7 +133,7 @@ build_module proc(
     }
     if (status != 0) {
         if (native_arguments.len != 0)
-            io.write_all(io.stderr(runtime), "honey build: check executable libraries, lib_paths, frameworks, linkage and rpaths in build.hon\n") catch |_| {}
+            io.write_all(io.stderr(runtime), "honey build: check source native settings in build.hon\n") catch |_| {}
         return 2
     }
     try report_diagnostics(io.stderr(runtime), sources, diagnostic_store, null, 0)
@@ -152,6 +146,85 @@ run_compiler proc(allocator mem.Allocator, arguments [][;0]u8) i32 ! (mem.AllocE
         if (err == .spawn_failed) return .compiler_spawn_failed
         return err
     }
+}
+
+#! loads and lints only the root package; findings are distinct from source and infrastructure failures.
+lint_file proc(
+    allocator mem.Allocator, runtime io.Io, path [;0]u8, ffi_root []u8,
+    redundant_capture_parens, report bool,
+    project_root []u8,
+) i32 ! Error {
+    session := compilation.init(allocator)
+    defer compilation.deinit(&session)
+    session.ffi_root = ffi_root
+    session.project_root = project_root
+    store := diagnostics.init(allocator)
+    defer diagnostics.deinit(&store)
+    root :: try compilation.load(&session, runtime, path, &store)
+    if (diagnostics.count(&store) != 0) {
+        try report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &store, null, 0)
+        return 1
+    }
+    violations :: try lint_sources(allocator, runtime, &session, root, redundant_capture_parens)
+    return if (violations and !report) 1 else 0
+}
+
+#! compiles an isolated test runner using the source's native inputs and shared compiler.
+test_file proc(
+    allocator mem.Allocator, runtime io.Io, path [;0]u8, mode [;0]u8,
+    native_arguments [][;0]u8, target [;0]u8, ffi_root []u8, compiler [;0]u8,
+    project_root []u8,
+) i32 ! Error {
+    session := compilation.init(allocator)
+    defer compilation.deinit(&session)
+    session.ffi_root = ffi_root
+    session.project_root = project_root
+    store := diagnostics.init(allocator)
+    defer diagnostics.deinit(&store)
+    root :: try compilation.load_tests(&session, runtime, path, &store)
+    module := try compilation.compile(&session, root, &store)
+    defer ir.deinit(&module)
+    if (diagnostics.count(&store) != 0) {
+        try report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &store, null, 0)
+        return 1
+    }
+    if (session.tests.items.len == 0) {
+        try io.write_all(io.stderr(runtime), "0 passed, 0 failed\n")
+        return 0
+    }
+    template [18]mut u8 := undefined
+    memcopy!(template[..], "/tmp/honey-XXXXXX\0")
+    descriptor :: c.mkstemp(ptrcast!(template[..].ptr))
+    if (descriptor < 0) return .temporary_file_failed
+    defer _ = c.unlink(ptrcast!(template[..].ptr))
+    try io.close(io.File{ io = runtime, handle = io.Handle{ file_desc = descriptor } })
+    executable [;0]u8 :: template[..].ptr[..17;0]
+    optimization [;0]u8 :: if (mem.eql(mode, "--release")) "-O2" else "-O0"
+    status :: try build_module(allocator, runtime, &session, root, &module, &store, executable, optimization, native_arguments, target, compiler)
+    if (status != 0) return status
+    failed := usize(0)
+    for session.tests.items |entry, index| {
+        digits [21]mut u8 := undefined
+        digits[20] = 0
+        start := usize(20)
+        number := index
+        while true {
+            start -= 1
+            digits[start] = '0' + u8(rem!(number, 10))
+            number = divtrunc!(number, 10)
+            if (number == 0) break
+        }
+        argument [;0]u8 :: digits[start..].ptr[..20 - start;0]
+        arguments [2][;0]u8 :: [executable, argument]
+        result :: try process.run(allocator, arguments[..])
+        if (result != 0) failed += 1
+        label []u8 :: if (result == 0) "ok" else "failed"
+        try io.print("{s}:{s} ... {s}\n", io.stderr(runtime), {
+            session.sources.items[usize(entry.source)].path, entry.name, label,
+        })
+    }
+    try io.print("{} passed, {} failed\n", io.stderr(runtime), {session.tests.items.len - failed, failed})
+    return if (failed == 0) 0 else 1
 }
 
 report_diagnostics proc(

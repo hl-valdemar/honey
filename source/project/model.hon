@@ -1,6 +1,5 @@
 import "@std/mem"
 import "@std/arraylist"
-import "@source/native"
 
 OutputReference :: struct { artifact [;0]u8, path [;0]u8 }
 BuildRef :: union(enum) {
@@ -19,19 +18,19 @@ BuildCommand :: struct {
     env []mut BuildEnv
     timeout_seconds u32
 }
-ExecutableConfig :: struct {
-    source [;0]u8
-    target [;0]u8
+NativeConfig :: struct {
     libraries []mut [;0]u8
-    lib_paths []mut [;0]u8
-    includes []mut [;0]u8
+    lib_paths []mut BuildRef
+    includes []mut BuildRef
     defines []mut [;0]u8
-    links []mut [;0]u8
+    inputs []mut BuildRef
+    flags []mut [;0]u8
     frameworks []mut [;0]u8
     rpaths []mut [;0]u8
     linkage u8
-    bindings []mut usize = &[]
 }
+SourceConfig :: struct { name [;0]u8, root BuildRef, bindings []mut usize, native NativeConfig }
+ExecutableConfig :: struct { source usize, checks []mut usize }
 GeneratorConfig :: struct { command BuildCommand, inputs []mut BuildRef, outputs []mut [;0]u8 }
 TranslationConfig :: struct {
     headers []mut BuildRef
@@ -40,12 +39,15 @@ TranslationConfig :: struct {
     includes []mut BuildRef
     defines []mut [;0]u8
     omit_prefix []mut [;0]u8
-    clang [;0]u8
-    sysroot [;0]u8
 }
 ArtifactProducer :: union(enum) { executable ExecutableConfig, command GeneratorConfig, translate_c TranslationConfig }
 ArtifactConfig :: struct { name [;0]u8, default bool, producer ArtifactProducer }
-CheckConfig :: struct { name [;0]u8, command BuildCommand, inputs []mut BuildRef }
+CommandCheckConfig :: struct { command BuildCommand, inputs []mut BuildRef }
+LintCheckConfig :: struct { source usize, redundant_capture_parens bool, report bool }
+TestCheckConfig :: struct { source usize }
+CheckProducer :: union(enum) { command CommandCheckConfig, lint LintCheckConfig, tests TestCheckConfig }
+CheckConfig :: struct { name [;0]u8, producer CheckProducer }
+InstallationConfig :: struct { executable usize, default bool, version [;0]u8, bootstrap ?BuildTool }
 
 @hide:file
 Allocation :: struct { memory ?*mut u8, size usize, alignment usize }
@@ -54,9 +56,15 @@ Allocation :: struct { memory ?*mut u8, size usize, alignment usize }
 Config :: struct {
     allocator mem.Allocator
     root [;0]u8 = ""
+    sources []mut SourceConfig = &[]
     artifacts []mut ArtifactConfig = &[]
     checks []mut CheckConfig = &[]
+    installations []mut InstallationConfig = &[]
     default_artifact ?usize = null
+    default_installation ?usize = null
+    compiler_tool BuildTool = .external{"clang"}
+    sysroot ?BuildRef = null
+    project_declared bool = false
     plan ?Plan = null
     name [;0]u8 = ""
     source [;0]u8 = ""
@@ -65,7 +73,6 @@ Config :: struct {
     install_self_hosted bool = false
     install_bootstrap [;0]u8 = ""
     target [;0]u8 = "arm64-apple-macosx11.0.0"
-    lint native.LintConfig = native.LintConfig{}
     arguments arraylist.ArrayList([;0]u8)
     ffi_root [;0]u8 = ""
     allocations arraylist.ArrayList(Allocation)

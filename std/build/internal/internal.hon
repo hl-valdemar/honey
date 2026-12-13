@@ -1,0 +1,103 @@
+#! evaluator-owned storage for the public build API.
+Error :: enum { invalid_handle, invalid_config, capacity_exceeded }
+Linkage :: enum(u8) { automatic = 0, static = 1, shared = 2 }
+NodeKind :: enum(u8) { executable = 0, generated = 1, bindings = 2, source = 3, check = 4 }
+Identity :: struct { owner @u8, index usize, kind NodeKind }
+SourceRef :: struct { identity Identity }
+CheckRef :: struct { identity Identity }
+ExecutableRef :: struct { identity Identity }
+GeneratedRef :: struct { identity Identity }
+BindingsRef :: struct { identity Identity }
+OutputRef :: struct { artifact Identity, path []u8 }
+Ref :: union(enum) { file []u8, tree []u8, artifact Identity, output OutputRef }
+Tool :: union(enum) { external []u8, executable ExecutableRef }
+Arg :: union(enum) { text []u8, path Ref, destination void }
+Env :: struct { name []u8, value []u8 }
+Command :: struct {
+    tool Tool
+    args []Arg = &[]
+    cwd []u8 = "."
+    env []Env = &[]
+    timeout_seconds u32 = 300
+}
+Target :: struct { macos_deployment_target []u8 = "11.0" }
+Tools :: struct { clang Tool = .external{"clang"[..]}, sysroot ?Ref = null }
+Project :: struct { target Target = Target{}, tools Tools = Tools{} }
+Native :: struct {
+    libraries [][]u8 = &[]
+    lib_paths []Ref = &[]
+    includes []Ref = &[]
+    defines [][]u8 = &[]
+    inputs []Ref = &[]
+    flags [][]u8 = &[]
+    frameworks [][]u8 = &[]
+    rpaths [][]u8 = &[]
+    linkage Linkage = .automatic
+}
+Source :: struct { name []u8, root Ref, bindings []BindingsRef = &[], native Native = Native{} }
+Executable :: struct { name []u8, default bool = false, source SourceRef, checks []CheckRef = &[] }
+Selection :: union(enum) { all void, symbols [][]u8 }
+TranslateC :: struct {
+    name []u8
+    default bool = false
+    headers []Ref
+    selection Selection
+    omit_prefix [][]u8 = &[]
+    includes []Ref = &[]
+    defines [][]u8 = &[]
+}
+Generate :: struct {
+    name []u8
+    default bool = false
+    command Command
+    inputs []Ref = &[]
+    outputs [][]u8
+}
+Check :: struct { name []u8, command Command, inputs []Ref = &[] }
+LintRules :: struct { redundant_capture_parens bool = true }
+Violations :: enum(u8) { fail = 0, report = 1 }
+Lint :: struct { name []u8, source SourceRef, rules LintRules = LintRules{}, violations Violations = .fail }
+TestSuite :: struct { name []u8, source SourceRef }
+Bootstrap :: union(enum) { native void, self_hosted Tool }
+Install :: struct {
+    executable ExecutableRef
+    default bool = false
+    version []u8 = "0.0.0-dev"
+    bootstrap Bootstrap = .native{}
+}
+#! the evaluator supplies the state token; public definitions retain no borrowed inputs.
+Context :: struct { state ?@mut anyopaque = null }
+GraphNode :: union(enum) { executable Executable, command Generate, translate_c TranslateC }
+CheckNode :: union(enum) { command Check, lint Lint, tests TestSuite }
+GraphCounts :: struct {
+    sources usize = 0
+    nodes usize = 0
+    checks usize = 0
+    installations usize = 0
+    refs usize = 0
+    args usize = 0
+    env usize = 0
+    texts usize = 0
+    bindings usize = 0
+    check_refs usize = 0
+    bytes usize = 0
+}
+State :: struct {
+    counting bool = true
+    counts GraphCounts = GraphCounts{}
+    sources []mut Source = &[]
+    nodes []mut GraphNode = &[]
+    checks []mut CheckNode = &[]
+    installations []mut Install = &[]
+    refs []mut Ref = &[]
+    args []mut Arg = &[]
+    env []mut Env = &[]
+    texts []mut []u8 = &[]
+    bindings []mut BindingsRef = &[]
+    check_refs []mut CheckRef = &[]
+    bytes []mut u8 = &[]
+    project Project = Project{}
+    project_declared bool = false
+    kind_counts [5]mut usize = [0, 0, 0, 0, 0]
+}
+context proc(state @mut State) Context { return Context{ state = ptrcast!(@mut anyopaque, state) } }

@@ -303,7 +303,7 @@ check_nested_timeout proc(context @mut support.Context, mode [;0]u8) void ! supp
     _ = try support.put(context, project, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    try build.check(b, { name = "inner", command = {
+        `    _ = try build.check(b, { name = "inner", command = {
         `        tool = build.external("/usr/bin/perl"),
         `        args = &[build.arg("worker.pl")], timeout_seconds = 1,
         `    } })
@@ -337,7 +337,7 @@ check_nested_timeout proc(context @mut support.Context, mode [;0]u8) void ! supp
         `}
         `open(STDOUT, '>', 'inner.stdout') or die $!;
         `open(STDERR, '>', 'inner.stderr') or die $!;
-        `system($ARGV[0], 'check', 'inner');
+        `system($ARGV[0], 'check', '--check', 'inner');
         `exit 10 unless $? == 256;
         `open(my $lock, '+<', 'worker.lock') or die $!;
         `for (1..1000) {
@@ -466,7 +466,7 @@ grouped_launch_preserves_streams_and_survives_concurrent_native_spawns test {
     _ = support.put(&context, context.temporary, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    _ = try build.executable(b, { name = "probe", default = true, source = "source", links = &["probe.c"] })
+        `    _ = try build.executable(b, { name = "probe", default = true, source = try build.source(b, { name = "probe", root = build.tree("source"), native = { inputs = &[build.file("probe.c")] } }) })
         `}
         `
     ) catch |_| { return .expectation_failed }
@@ -584,4 +584,51 @@ grouped_launch_preserves_streams_and_survives_concurrent_native_spawns test {
     search :: support.concat(&context, ["PATH=", context.temporary, ":/usr/bin"]) catch |_| { return .expectation_failed }
     looked_up :: support.run(&context, ["/usr/bin/env", search, program, "path", group_path], {}) catch |_| { return .expectation_failed }
     support.expect_result(&context, looked_up, 0, "", "") catch |_| { return .expectation_failed }
+}
+
+grouped_supervisor_owns_reaping_with_an_inherited_handler test {
+    context := try support.init("process inherited child reaper")
+    defer support.deinit(&context)
+    root :: try support.path(&context, context.temporary, "project")
+    try support.directory(&context, root)
+    for ["std", "ffi"] |package| {
+        try support.symlink(&context, try support.path(&context, context.root, package), try support.path(&context, root, package))
+    }
+    _ = try support.put(&context, root, "reaper.c",
+        `#include <sys/types.h>
+        `#include <sys/wait.h>
+        `#include <signal.h>
+        `#include <unistd.h>
+        `static pid_t owner;
+        `static void reap(int signal_number) {
+        `    (void)signal_number;
+        `    if (getpid() == owner) return;
+        `    while (waitpid(-1, 0, WNOHANG) > 0) {}
+        `}
+        `void install_reaper(void) { owner = getpid(); signal(SIGCHLD, reap); }
+    )
+    _ = try support.put(&context, root, "main.hon",
+        `import "@std/mem"
+        `import "@std/process"
+        `install_reaper c_func() void
+        `main proc() i32 {
+        `    install_reaper()
+        `    arguments [3][;0]u8 :: ["/usr/bin/perl", "-e", "select undef, undef, undef, 0.01; exit 23"]
+        `    status :: process.run_with_options(mem.c_allocator, arguments[..], {
+        `        process_group = true,
+        `    }) catch |_| return 2
+        `    return if (status == 23) 0 else 3
+        `}
+    )
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "helper", root = build.file("main.hon"), native = { inputs = &[build.file("reaper.c")] } })
+        `    _ = try build.executable(b, { name = "helper", default = true, source = src })
+        `}
+    )
+    built :: try support.run(&context, &[context.compiler, "build", "--project", root], {})
+    try support.expect_result(&context, built, 0, "", "")
+    ran :: try support.run(&context, &[try support.path(&context, root, "build/helper")], {})
+    try support.expect_result(&context, ran, 0, "", "")
 }

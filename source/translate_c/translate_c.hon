@@ -1,5 +1,6 @@
 import "@std/mem"
 import "@std/io"
+import "@std/fs"
 import "@std/process"
 import "@std/arraylist"
 import "@source/project"
@@ -16,8 +17,13 @@ command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 {
 @hide:file
 command_inner proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! cimport.Error {
     if (args.len < 3) return .invalid_options
-    options := cimport.Options{ name = args[2] }
+    options := cimport.Options{}
     has_target := false
+    has_project := false
+    has_clang := false
+    has_sysroot := false
+    has_mode := false
+    mode [;0]u8 := "--debug"
     headers := arraylist.init([]u8, allocator)
     defer arraylist.deinit(&headers)
     symbols := arraylist.init([]u8, allocator)
@@ -28,11 +34,23 @@ command_inner proc(allocator mem.Allocator, runtime io.Io, args process.Args) i3
     defer arraylist.deinit(&defines)
     omit_prefix := arraylist.init([]u8, allocator)
     defer arraylist.deinit(&omit_prefix)
-    cursor := usize(3)
+    cursor := usize(2)
     while (cursor < args.len) {
         flag :: args[cursor]
         cursor += 1
+        if (flag.len != 0 and flag[0] != '-') {
+            if (options.name.len != 0) return .invalid_options
+            options.name = flag
+            continue
+        }
+        if (mem.eql(flag, "--debug") or mem.eql(flag, "--release")) {
+            if (has_mode) return .invalid_options
+            has_mode = true
+            mode = flag
+            continue
+        }
         if (mem.eql(flag, "--all")) {
+            if (options.all) return .invalid_options
             options.all = true
             continue
         }
@@ -44,15 +62,26 @@ command_inner proc(allocator mem.Allocator, runtime io.Io, args process.Args) i3
         else if mem.eql(flag, "-I") try arraylist.append(&includes, argument)
         else if mem.eql(flag, "-D") try arraylist.append(&defines, argument)
         else if mem.eql(flag, "--omit-prefix") try arraylist.append(&omit_prefix, argument)
-        else if mem.eql(flag, "--project") options.project = argument
-        else if (mem.eql(flag, "--target")) {
-            if (argument.len == 0) return .invalid_options
+        else if (mem.eql(flag, "--project")) {
+            if (has_project or argument.len == 0) return .invalid_options
+            has_project = true
+            options.project = argument
+        } else if (mem.eql(flag, "--target")) {
+            if (has_target or argument.len == 0) return .invalid_options
             options.target = argument
             has_target = true
-        } else if mem.eql(flag, "--clang") options.clang = argument
-        else if mem.eql(flag, "--sysroot") options.sysroot = argument
+        } else if (mem.eql(flag, "--clang")) {
+            if (has_clang or argument.len == 0) return .invalid_options
+            has_clang = true
+            options.clang = argument
+        } else if (mem.eql(flag, "--sysroot")) {
+            if (has_sysroot or argument.len == 0) return .invalid_options
+            has_sysroot = true
+            options.sysroot = argument
+        }
         else return .invalid_options
     }
+    if (options.name.len == 0 or headers.items.len == 0 or options.all == (symbols.items.len != 0)) return .invalid_options
     options.headers = headers.items
     options.symbols = symbols.items
     options.includes = includes.items
@@ -63,7 +92,45 @@ command_inner proc(allocator mem.Allocator, runtime io.Io, args process.Args) i3
         return .invalid_options
     }
     defer project.deinit_config(&config)
+    clang_path []mut u8 := &[]
+    defer mem.free(allocator, clang_path)
+    sysroot_path []mut u8 := &[]
+    defer mem.free(allocator, sysroot_path)
+    if (has_clang and options.clang[0] != '/') {
+        for options.clang |byte| {
+            if (byte != '/') continue
+            clang_path = try invocation_path(allocator, options.clang)
+            options.clang = clang_path.ptr[..clang_path.len - 1;0]
+            break
+        }
+    }
+    if (has_sysroot and options.sysroot[0] != '/') {
+        sysroot_path = try invocation_path(allocator, options.sysroot)
+        options.sysroot = sysroot_path.ptr[..sysroot_path.len - 1;0]
+    }
     if (!has_target) options.target = config.target
+    options.project = config.root
+    if (has_clang or has_sysroot) {
+        if (has_clang) config.compiler_tool = .external{options.clang.ptr[..options.clang.len;0]}
+        if (has_sysroot) config.sysroot = .tree{options.sysroot.ptr[..options.sysroot.len;0]}
+        config.plan = null
+    }
+    tools :: project.prepare_native(&config, runtime, mode)
+    if (tools.status != 0) return tools.status
+    options.clang = tools.compiler
+    options.sysroot = tools.sysroot
     try cimport.generate(allocator, runtime, options)
     return 0
+}
+
+@hide:file
+invocation_path proc(allocator mem.Allocator, path []u8) []mut u8 ! cimport.Error {
+    directory :: try fs.canonical(allocator, ".")
+    defer mem.free(allocator, directory)
+    result :: try mem.alloc(u8, allocator, directory.len + path.len + 2)
+    memcopy!(result[..directory.len], directory)
+    result[directory.len] = '/'
+    memcopy!(result[directory.len + 1..result.len - 1], path)
+    result[result.len - 1] = 0
+    return result
 }

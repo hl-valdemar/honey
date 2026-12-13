@@ -23,7 +23,7 @@ The helper performs launch, doctor, the selected journey, evidence capture, and 
 
 ```sh
 "$BOOTSTRAP" build "$SCRATCH/bootstrap-input/source" -o "$SCRATCH/dist/build/honey-stage1"
-"$SCRATCH/dist/build/honey-stage1" build "$ROOT/source" -o "$SCRATCH/dist/build/honey" --release
+"$SCRATCH/dist/build/honey-stage1" build --project "$ROOT" --artifact honey -o "$SCRATCH/dist/build/honey" --release
 ```
 
 These variables describe helper-owned paths, not required environment configuration: `ROOT` is derived from the script location, `BOOTSTRAP` is the resolved compiler, and `SCRATCH` is a fresh `tempfile.mkdtemp(prefix="honey-verify-")` directory. Stage 1 uses copied `source/`, `std/` and `ffi/` with an empty project-root marker, so the retained compiler never evaluates the new artifact configuration. Stage 1 builds stage 2 against the actual checkout configuration. The distribution links its matching copied libraries for template discovery. Project journeys seed complete projects with copied libraries. No existing project or installation is modified.

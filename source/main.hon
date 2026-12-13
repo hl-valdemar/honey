@@ -2,6 +2,7 @@ import "@ffi/c"
 import "@std/mem"
 import "@std/io"
 import "@std/process"
+import "@std/arraylist"
 
 import "@source/diagnostics"
 import "@source/compilation"
@@ -62,139 +63,174 @@ main proc(init process.Init) i32 {
 
 @hide:file
 command proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! DriverError {
-    if (args.len >= 2) {
-        verb :: args[1]
-        if (mem.eql(verb, "new") or mem.eql(verb, "init")) return project.command(allocator, runtime, args)
-        if mem.eql(verb, "translate-c") return translate_c.command(allocator, runtime, args)
-        if (mem.eql(verb, "run") and args.len >= 3)
-            return try run_file(allocator, runtime, args[2], args[2..])
-        if mem.eql(verb, "lint") return try lint_path(allocator, runtime, args[2..])
-        if (mem.eql(verb, "check")) return try check_project(allocator, runtime, args)
-        if (mem.eql(verb, "build") and !(args.len >= 5 and mem.eql(args[3], "-o"))) return try build_project(allocator, runtime, args)
-        if (mem.eql(verb, "install") and args.len <= 4) {
-            if (args.len == 4 and mem.eql(args[2], "--rollback")) {
-                return project.rollback_command(allocator, runtime, args[3])
-            }
-            return try build_project(allocator, runtime, args)
-        }
+    if (args.len < 2) {
+        try usage(io.stderr(runtime))
+        return 2
     }
-    if (args.len == 3) {
-        if mem.eql(args[1], "emit-llvm") return try emit_file(allocator, runtime, args[2])
-        if mem.eql(args[1], "test") return try test_path(allocator, runtime, args[2], false)
+    verb :: args[1]
+    if (mem.eql(verb, "new") or mem.eql(verb, "init")) return project.command(allocator, runtime, args)
+    if (mem.eql(verb, "translate-c")) return translate_c.command(allocator, runtime, args)
+    if (mem.eql(verb, "install") and args.len == 4 and mem.eql(args[2], "--rollback"))
+        return project.rollback_command(allocator, runtime, args[3])
+    options := Options{ arguments = arraylist.init(allocator) }
+    try arraylist.append(&options.arguments, "")
+    defer arraylist.deinit(&options.arguments)
+    if (!try parse_options(args, &options)) {
+        try usage(io.stderr(runtime))
+        return 2
     }
-    if (args.len == 2 and mem.eql(args[1], "test")) {
-        return try test_path(allocator, runtime, ".", true)
+    building :: mem.eql(verb, "build")
+    installing :: mem.eql(verb, "install")
+    running :: mem.eql(verb, "run")
+    emitting :: mem.eql(verb, "emit-llvm")
+    linting :: mem.eql(verb, "lint")
+    testing :: mem.eql(verb, "test")
+    standalone :: options.path.len != 0 and (!building or options.output.len != 0)
+    if (running and standalone and !options.has_project) {
+        options.arguments.items[0] = options.path
+        return try run_file(allocator, runtime, options.path, options.arguments.items, "", "")
     }
-    if (args.len == 5 or args.len == 6) {
-        if (mem.eql(args[1], "build") and mem.eql(args[3], "-o") and args[4].len != 0) {
-            mode [;0]u8 := "--debug"
-            if (args.len == 6) {
-                mode = args[5]
-                if (!mem.eql(mode, "--debug") and !mem.eql(mode, "--release")) {
-                    try usage(io.stderr(runtime))
-                    return 2
-                }
-            }
-            config := project.load_config(allocator, runtime, args[2], false, false) catch |_| {
-                try io.print("honey build: cannot load project configuration for {s}\n", io.stderr(runtime), {args[2]})
-                return 2
-            }
-            defer project.deinit_config(&config)
-            status :: project.prepare_source(&config, runtime, args[2], mode, true)
-            if (status != 0) return status
-            return try native.build_file(allocator, runtime, args[2], args[4], mode, config.arguments.items, config.target, config.lint, config.ffi_root)
-        }
+    root :: if (options.has_project or !standalone) options.root else options.path
+    config := project.load_project(allocator, runtime, root, !standalone) catch |_| {
+        try io.print("honey {s}: cannot load project configuration for {s}\n", io.stderr(runtime), {verb, root})
+        return 2
     }
-    try usage(io.stderr(runtime))
-    return 2
+    defer project.deinit_config(&config)
+    if (installing) return project.install_command(allocator, runtime, &config, options.selected, options.mode)
+    if (building and !standalone)
+        return project.execute_build(&config, runtime, options.selected, options.mode, options.output)
+    if (!standalone and !running and !emitting) {
+        kind :: if (linting) project.CheckKind.lint else if (testing) project.CheckKind.tests else project.CheckKind.all
+        return project.execute_checks(&config, runtime, options.selected, kind, options.mode, options.nonfatal)
+    }
+    preparation := project.Preparation{}
+    path := options.path
+    if (options.source.len != 0) {
+        preparation = project.prepare_named_source(&config, runtime, options.source, options.mode, false)
+        path = config.source
+    } else if (building or testing) {
+        preparation = project.prepare_native(&config, runtime, options.mode)
+    }
+    if (preparation.status != 0) return preparation.status
+    project_root []u8 :: if (options.has_project or options.source.len != 0) config.root else ""
+    if (building) return try native.build_file(allocator, runtime, path, options.output, options.mode,
+        config.arguments.items, config.target, "", preparation.compiler, project_root)
+    if (linting) return try native.lint_file(allocator, runtime, path, "", true, options.nonfatal, project_root)
+    if (testing) return try native.test_file(allocator, runtime, path, options.mode,
+        config.arguments.items, config.target, "", preparation.compiler, project_root)
+    if (emitting) return try emit_file(allocator, runtime, path, config.target, config.ffi_root, project_root)
+    options.arguments.items[0] = path
+    return try run_file(allocator, runtime, path, options.arguments.items, config.ffi_root, project_root)
 }
 
 @hide:file
-build_project proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! DriverError {
-    installing :: mem.eql(args[1], "install")
-    root [;0]u8 := "."
-    mode [;0]u8 := if (installing) "--release" else "--debug"
-    selected []u8 := ""
-    has_root := false
+Options :: struct {
+    root [;0]u8 = "."
+    has_project bool = false
+    mode [;0]u8 = "--debug"
+    path [;0]u8 = ""
+    output [;0]u8 = ""
+    selected []u8 = ""
+    source []u8 = ""
+    nonfatal bool = false
+    arguments arraylist.ArrayList([;0]u8)
+}
+
+@hide:file
+parse_options proc(args process.Args, options @mut Options) bool ! DriverError {
+    verb :: args[1]
+    building :: mem.eql(verb, "build")
+    installing :: mem.eql(verb, "install")
+    running :: mem.eql(verb, "run")
+    emitting :: mem.eql(verb, "emit-llvm")
+    linting :: mem.eql(verb, "lint")
+    checking :: mem.eql(verb, "check")
+    testing :: mem.eql(verb, "test")
+    if (!building and !installing and !running and !emitting and !linting and !checking and !testing) return false
+    if (installing) options.mode = "--release"
     has_mode := false
     cursor := usize(2)
     while (cursor < args.len) {
         option :: args[cursor]
         cursor += 1
-        if (!has_mode and (mem.eql(option, "--debug") or mem.eql(option, "--release"))) {
-            mode = option
+        if (running and options.path.len != 0) {
+            try arraylist.append(&options.arguments, option)
+            continue
+        }
+        if (mem.eql(option, "--") and running) {
+            for args[cursor..] |argument| try arraylist.append(&options.arguments, argument)
+            break
+        }
+        if (mem.eql(option, "--debug") or mem.eql(option, "--release")) {
+            if (has_mode) return false
+            options.mode = option
             has_mode = true
-        } else if (!installing and selected.len == 0 and mem.eql(option, "--artifact") and cursor < args.len) {
-            selected = args[cursor]
+        } else if (mem.eql(option, "--nonfatal")) {
+            if (!linting or options.nonfatal) return false
+            options.nonfatal = true
+        } else if (
+            mem.eql(option, "--project") or mem.eql(option, "--artifact")
+            or mem.eql(option, "--check") or mem.eql(option, "--source") or mem.eql(option, "-o")
+        ) {
+            if (cursor == args.len or args[cursor].len == 0) return false
+            value :: args[cursor]
             cursor += 1
-            if (selected.len == 0) {
-                try usage(io.stderr(runtime))
-                return 2
+            if (mem.eql(option, "--project")) {
+                if (options.has_project) return false
+                options.has_project = true
+                options.root = value
+            } else if (mem.eql(option, "--artifact")) {
+                if ((!building and !installing) or options.selected.len != 0) return false
+                options.selected = value
+            } else if (mem.eql(option, "--check")) {
+                if ((!checking and !linting and !testing) or options.selected.len != 0) return false
+                options.selected = value
+            } else if (mem.eql(option, "--source")) {
+                if ((!running and !emitting) or options.source.len != 0) return false
+                options.source = value
+            } else {
+                if (!building or options.output.len != 0) return false
+                options.output = value
             }
-        } else if (!has_root and option.len != 0 and option[0] != '-') {
-            root = option
-            has_root = true
-        } else {
-            try usage(io.stderr(runtime))
-            return 2
+        } else if (option.len != 0 and option[0] != '-' and options.path.len == 0 and options.source.len == 0 and !checking) {
+            options.path = option
+        } else return false
+    }
+    if (options.path.len != 0 and options.source.len != 0) return false
+    if (options.path.len != 0 and options.selected.len != 0) {
+        if ((!building and !installing) or (building and options.output.len != 0)) return false
+    }
+    if (running or emitting) return options.path.len != 0 or options.source.len != 0
+    if ((building and options.output.len == 0) or installing) {
+        if (options.path.len != 0) {
+            if (options.has_project) return false
+            options.root = options.path
+            options.path = ""
         }
     }
-    config := project.load_project(allocator, runtime, root, true) catch |_| {
-        try io.print("honey build: cannot load project configuration for {s}\n", io.stderr(runtime), {root})
-        return 2
-    }
-    defer project.deinit_config(&config)
-    if (installing) {
-        index :: project.require_default(&config, runtime) catch |_| return 2
-        project.select_executable(&config, runtime, index, false) catch |_| return 2
-        return project.install_command(allocator, runtime, &config, mode)
-    }
-    return project.execute_build(&config, runtime, selected, mode)
-}
-
-@hide:file
-check_project proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! DriverError {
-    if (args.len > 3 or (args.len == 3 and (args[2].len == 0 or args[2][0] == '-'))) {
-        try usage(io.stderr(runtime))
-        return 2
-    }
-    config := project.load_project(allocator, runtime, ".", true) catch |_| {
-        try io.write_all(io.stderr(runtime), "honey check: cannot load project configuration\n")
-        return 2
-    }
-    defer project.deinit_config(&config)
-    selected :: if (args.len == 3) args[2] else ""
-    return project.execute_checks(&config, runtime, selected, "--debug")
+    return true
 }
 
 @hide:file
 usage proc(output io.Writer) void ! io.WriteError {
-    try io.write_all(output, "usage: honey run <file-or-directory> [arguments...]\n")
-    try io.write_all(output, "       honey emit-llvm <file-or-directory>\n")
-    try io.write_all(output, "       honey build <file-or-directory> -o <executable> [--debug|--release]\n")
-    try io.write_all(output, "       honey build [project-directory] [--artifact NAME] [--debug|--release]\n")
-    try io.write_all(output, "       honey check [NAME]\n")
-    try io.write_all(output, "       honey install [project-directory] [--debug|--release]\n")
-    try io.write_all(output, "       honey install --rollback <name>\n")
-    try io.write_all(output, "       honey test [file-or-directory]\n")
-    try io.write_all(output, "       honey lint [file-or-directory] [--nonfatal]\n")
-    try io.write_all(output, "       honey new <project-path>\n")
-    try io.write_all(output, "       honey init\n")
-    try io.write_all(output, "       honey translate-c <name> --header <header> (--all | --symbol <name>) [--target <target>] [options]\n")
-    try io.write_all(output, "build modes: --debug (unoptimized, build default), --release (optimized, install default)\n")
+    try io.write_all(output, "usage: honey build [--artifact NAME] [-o PATH] [--project DIR] [--debug|--release]\n")
+    try io.write_all(output, "       honey build <file-or-directory> -o PATH [--project DIR] [--debug|--release]\n")
+    try io.write_all(output, "       honey check [--check NAME] [--project DIR] [--debug|--release]\n")
+    try io.write_all(output, "       honey lint [--check NAME | file-or-directory] [--nonfatal] [--project DIR]\n")
+    try io.write_all(output, "       honey test [--check NAME | file-or-directory] [--project DIR] [--debug|--release]\n")
+    try io.write_all(output, "       honey run (--source NAME | file-or-directory) [--project DIR] [-- arguments...]\n")
+    try io.write_all(output, "       honey emit-llvm (--source NAME | file-or-directory) [--project DIR]\n")
+    try io.write_all(output, "       honey install [--artifact NAME] [--project DIR] [--debug|--release]\n")
+    try io.write_all(output, "       honey install --rollback NAME\n")
+    try io.write_all(output, "       honey new <project-path> | honey init\n")
+    try io.write_all(output, "       honey translate-c <name> --header <header> (--all | --symbol <name>) [options]\n")
 }
 
 @hide:file
-emit_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8) i32 ! DriverError {
-    config := project.load_config(allocator, runtime, path, false, false) catch |_| {
-        try io.print("honey emit-llvm: cannot load project configuration for {s}\n", io.stderr(runtime), {path})
-        return 2
-    }
-    defer project.deinit_config(&config)
-    status :: project.prepare_source(&config, runtime, path, "--debug", false)
-    if (status != 0) return status
+emit_file proc(allocator mem.Allocator, runtime io.Io, path, target [;0]u8, ffi_root, project_root []u8) i32 ! DriverError {
     session := compilation.init(allocator)
-    session.ffi_root = config.ffi_root
+    session.ffi_root = ffi_root
+    session.project_root = project_root
     defer compilation.deinit(&session)
     diagnostic_store := diagnostics.init(allocator)
     defer diagnostics.deinit(&diagnostic_store)
@@ -203,112 +239,16 @@ emit_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8) i32 ! Driver
     defer ir.deinit(&module)
     sources :: compilation.source_files(&session)
     primary :: session.packages.items[usize(root)].sources.items[0]
-    try llvm.emit(allocator, io.stdout(runtime), &module, &diagnostic_store, sources, primary, config.target)
+    try llvm.emit(allocator, io.stdout(runtime), &module, &diagnostic_store, sources, primary, target)
     try native.report_diagnostics(io.stderr(runtime), sources, &diagnostic_store, null, 0)
     return if (diagnostics.count(&diagnostic_store) == 0) 0 else 1
 }
 
 @hide:file
-lint_path proc(allocator mem.Allocator, runtime io.Io, args process.Args) i32 ! DriverError {
-    path [;0]u8 := "."
-    has_path := false
-    nonfatal := false
-    for args |argument| {
-        if (!nonfatal and mem.eql(argument, "--nonfatal")) {
-            nonfatal = true
-        } else if (!has_path and argument.len != 0 and argument[0] != '-') {
-            path = argument
-            has_path = true
-        } else {
-            try usage(io.stderr(runtime))
-            return 2
-        }
-    }
-    config := project.load_config(allocator, runtime, path, !has_path, false) catch |_| {
-        try io.print("honey lint: cannot load project configuration for {s}\n", io.stderr(runtime), {path})
-        return 2
-    }
-    defer project.deinit_config(&config)
-    selected :: if (has_path) path else config.source
-    status :: project.prepare_source(&config, runtime, selected, "--debug", false)
-    if (status != 0) return status
+run_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, arguments process.Args, ffi_root, project_root []u8) i32 ! DriverError {
     session := compilation.init(allocator)
-    session.ffi_root = config.ffi_root
-    defer compilation.deinit(&session)
-    store := diagnostics.init(allocator)
-    defer diagnostics.deinit(&store)
-    root :: try compilation.load(&session, runtime, selected, &store)
-    if (diagnostics.count(&store) != 0) {
-        try native.report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &store, null, 0)
-        return 1
-    }
-    violations :: try native.lint_sources(allocator, runtime, &session, root, config.lint)
-    return if (violations and config.lint.fail_on_violation and !nonfatal) 1 else 0
-}
-
-@hide:file
-test_path proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, configured_project bool) i32 ! DriverError {
-    config := project.load_config(allocator, runtime, path, configured_project, false) catch |_| {
-        try io.print("honey test: cannot load project configuration for {s}\n", io.stderr(runtime), {path})
-        return 2
-    }
-    defer project.deinit_config(&config)
-    selected_path :: if (configured_project) config.source else path
-    preparation :: project.prepare_source(&config, runtime, selected_path, "--debug", true)
-    if (preparation != 0) return preparation
-    session := compilation.init(allocator)
-    session.ffi_root = config.ffi_root
-    defer compilation.deinit(&session)
-    diagnostic_store := diagnostics.init(allocator)
-    defer diagnostics.deinit(&diagnostic_store)
-    root :: try compilation.load_tests(&session, runtime, selected_path, &diagnostic_store)
-    module := try compilation.compile(&session, root, &diagnostic_store)
-    defer ir.deinit(&module)
-    if (diagnostics.count(&diagnostic_store) != 0) {
-        try native.report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &diagnostic_store, null, 0)
-        return 1
-    }
-    if (session.tests.items.len == 0) {
-        try io.write_all(io.stderr(runtime), "0 passed, 0 failed\n")
-        return 0
-    }
-    template [18]mut u8 := undefined
-    memcopy!(template[..], "/tmp/honey-XXXXXX\0")
-    descriptor :: c.mkstemp(ptrcast!(template[..].ptr))
-    if (descriptor < 0) return .temporary_file_failed
-    defer _ = c.unlink(ptrcast!(template[..].ptr))
-    try io.close(io.File{ io = runtime, handle = io.Handle{ file_desc = descriptor } })
-    executable [;0]u8 :: template[..].ptr[..17;0]
-    status :: try native.build_module(allocator, runtime, &session, root, &module, &diagnostic_store, executable, "-O0", config.arguments.items, config.target)
-    if (status != 0) return status
-    failed := usize(0)
-    for (session.tests.items) |entry, index| {
-        digits [21]mut u8 := undefined
-        digits[20] = 0
-        start := usize(20)
-        number := index
-        while true {
-            start -= 1
-            digits[start] = '0' + u8(rem!(number, 10))
-            number = divtrunc!(number, 10)
-            if (number == 0) break
-        }
-        argument [;0]u8 :: digits[start..].ptr[..20 - start;0]
-        arguments [2][;0]u8 :: [executable, argument]
-        result :: try process.run(allocator, arguments[..])
-        if (result != 0) failed += 1
-        label []u8 :: if (result == 0) "ok" else "failed"
-        try io.print("{s}:{s} ... {s}\n", io.stderr(runtime), {
-            session.sources.items[usize(entry.source)].path, entry.name, label,
-        })
-    }
-    try io.print("{} passed, {} failed\n", io.stderr(runtime), {session.tests.items.len - failed, failed})
-    return if (failed == 0) 0 else 1
-}
-
-@hide:file
-run_file proc(allocator mem.Allocator, runtime io.Io, path [;0]u8, arguments process.Args) i32 ! DriverError {
-    session := compilation.init(allocator)
+    session.ffi_root = ffi_root
+    session.project_root = project_root
     defer compilation.deinit(&session)
     diagnostic_store := diagnostics.init(allocator)
     defer diagnostics.deinit(&diagnostic_store)

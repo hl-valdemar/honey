@@ -513,6 +513,14 @@ check_elaborated proc(
         # reject nonnumeric operations before connecting otherwise valid inputs.
         try apply_contexts(&state, assignment_values, true)
         try prepare_shapes(&state, assignment_values, false)
+        if (!assignment_values) {
+            # resolve captures before ordinary locals in assignment arms are frozen.
+            for state.nodes |i| {
+                id :: ast.NodeId(i)
+                if (cells[i].role == .expression and cells[i].assignment_value and ast.expr_kind(tree, id) == .match_expr)
+                    _ = try infer_match(&state, id, false, true)
+            }
+        }
         try prepare_ranges(&state, assignment_values, false)
         for (state.nodes) |i| {
             id :: ast.NodeId(i)
@@ -3782,7 +3790,7 @@ infer_shape proc(state @mut State, id ast.NodeId, defaults bool) Type ! (mem.All
     }
     match_origin :: state.cells[index].literal
     if (match_origin != ast.NodeId(maxval!(u32)) and ast.expr_kind(state.tree, match_origin) == .match_expr) {
-        return try infer_match(state, match_origin, defaults)
+        return try infer_match(state, match_origin, defaults, false)
     }
     if (state.cells[usize(id)].role == .expression and ast.expr_kind(state.tree, id) == .call) {
         destination :: conversion_kind(state, id)
@@ -4033,7 +4041,7 @@ apply_contexts proc(state @mut State, assignment_values, early bool) void ! (mem
                 value :: ast.typed_constant(tree, id)
                 try context_demand(state, value.value, state.cells[i].type, .type_mismatch, early)
             }
-            if (ast.expr_kind(tree, id) == .match_expr) _ = try infer_match(state, id, false)
+            if (ast.expr_kind(tree, id) == .match_expr) _ = try infer_match(state, id, false, false)
             if (ast.expr_kind(tree, id) == .binary) {
                 expression :: ast.binary_expr(tree, id)
                 if (expression.operator == .equal or expression.operator == .not_equal) {
@@ -5015,7 +5023,7 @@ collect_match proc(state @mut State, id ast.NodeId) void ! (mem.AllocError | dia
 }
 
 @hide:file
-infer_match proc(state @mut State, id ast.NodeId, defaults bool) Type ! (mem.AllocError | diagnostics.CapacityError) {
+infer_match proc(state @mut State, id ast.NodeId, defaults, captures_only bool) Type ! (mem.AllocError | diagnostics.CapacityError) {
     view :: ast.match_expr(state.tree, id)
     subject :: try infer_shape(state, view.subject, defaults)
     if (subject.kind == .invalid) {
@@ -5096,6 +5104,7 @@ infer_match proc(state @mut State, id ast.NodeId, defaults bool) Type ! (mem.All
                 seed_capture(state, capture, payload)
             }
         }
+        if (captures_only) continue
         if (arm.expression or state.cells[usize(arm.body)].first_yield != ast.NodeId(maxval!(u32))) {
             if (expected.kind != .none and (contextual or defaults))
                 try demand(state, arm.body, expected, .type_mismatch)
@@ -5110,6 +5119,7 @@ infer_match proc(state @mut State, id ast.NodeId, defaults bool) Type ! (mem.All
             payload_only = false
         }
     }
+    if (captures_only) return group_type(state, id)
     # retain a container result only when an arm actually needs its null/error channel.
     if (payload_only) expected = result_payload
     if (expected.kind == .none and has_block and defaults) expected = Type{ kind = .void }

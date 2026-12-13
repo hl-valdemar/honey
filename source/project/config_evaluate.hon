@@ -8,24 +8,27 @@ import "@source/interpreter"
 
 @hide
 GraphCounts :: struct {
+    sources usize = 0
     nodes usize = 0
     checks usize = 0
+    installations usize = 0
     refs usize = 0
     args usize = 0
     env usize = 0
     texts usize = 0
     bindings usize = 0
+    check_refs usize = 0
     bytes usize = 0
 }
 
 @hide
-config_evaluation_module proc(session @mut compilation.Compilation, store @mut diagnostics.Store, build_package, project_package compilation.PackageId, source []u8) ir.Module ! Error {
+config_evaluation_module proc(session @mut compilation.Compilation, store @mut diagnostics.Store, build_package, internal_package, project_package compilation.PackageId, source []u8) ir.Module ! Error {
     bytes := arraylist.init(u8, session.allocator)
     defer arraylist.deinit(&bytes)
     for source |byte| try arraylist.append(&bytes, byte)
     package :: try compilation.add_package(session)
     file :: try compilation.add_source(session, package, "<honey-build-config>", &bytes, store)
-    packages [2]compilation.PackageId :: [build_package, project_package]
+    packages [3]compilation.PackageId :: [build_package, internal_package, project_package]
     for packages |target, index| {
         declaration :: compilation.declaration(session, file, index)
         try arraylist.append(&session.imports, compilation.Import{ node = declaration.node, target = target })
@@ -36,8 +39,8 @@ config_evaluation_module proc(session @mut compilation.Compilation, store @mut d
 }
 
 @hide
-config_graph_counts proc(session @mut compilation.Compilation, runtime io.Io, store @mut diagnostics.Store, build_package, project_package compilation.PackageId) GraphCounts ! Error {
-    module := try config_evaluation_module(session, store, build_package, project_package, graph_count_source)
+config_graph_counts proc(session @mut compilation.Compilation, runtime io.Io, store @mut diagnostics.Store, build_package, internal_package, project_package compilation.PackageId) GraphCounts ! Error {
+    module := try config_evaluation_module(session, store, build_package, internal_package, project_package, graph_count_source)
     defer ir.deinit(&module)
     if (diagnostics.count(store) != 0) {
         try report_config_diagnostics(runtime, session, store)
@@ -52,18 +55,19 @@ config_graph_counts proc(session @mut compilation.Compilation, runtime io.Io, st
     if (!record_fields(&module, outcome.value, 2)) return .invalid_config
     try config_evaluation_failure(runtime, ir.aggregate_item(&module, outcome.value, 0))
     value :: ir.aggregate_item(&module, outcome.value, 1)
-    if (!record_fields(&module, value, 8)) return .invalid_config
-    counts [8]mut usize := undefined
+    if (!record_fields(&module, value, 11)) return .invalid_config
+    counts [11]mut usize := undefined
     for counts[..] |@count, index| {
         field :: ir.aggregate_item(&module, value, index)
         if (field.uninitialized or field.type != .usize) return .invalid_config
-        limit :: if (index == 7) u64(1048576) else u64(65536)
+        limit :: if (index == 10) u64(1048576) else u64(65536)
         if (field.data.unsigned > limit) return .invalid_config
         count^ = usize(field.data.unsigned)
     }
     return GraphCounts{
-        nodes = counts[0], checks = counts[1], refs = counts[2], args = counts[3],
-        env = counts[4], texts = counts[5], bindings = counts[6], bytes = counts[7],
+        sources = counts[0], nodes = counts[1], checks = counts[2], installations = counts[3],
+        refs = counts[4], args = counts[5], env = counts[6], texts = counts[7],
+        bindings = counts[8], check_refs = counts[9], bytes = counts[10],
     }
 }
 
@@ -73,7 +77,7 @@ config_evaluation_failure proc(runtime io.Io, value ir.Value) void ! Error {
     if (value.data.unsigned == 0) return
     message :: match value.data.unsigned {
         1: "honey build: configure rejected a foreign-context or wrong-kind handle\n"
-        2: "honey build: configure rejected invalid graph settings; set_target must precede registration and macos_deployment_target must be decimal major.minor[.patch], at least 11.0 for Apple Silicon (major <= 65535, minor/patch <= 255)\n"
+        2: "honey build: configure rejected invalid graph settings; project may be declared once, with target.macos_deployment_target decimal major.minor[.patch], at least 11.0 for Apple Silicon (major <= 65535, minor/patch <= 255)\n"
         else: "honey build: configuration exceeded its counted storage or changed between evaluation passes\n"
     }
     try io.write_all(io.stderr(runtime), message)
@@ -83,13 +87,15 @@ config_evaluation_failure proc(runtime io.Io, value ir.Value) void ! Error {
 @hide:file
 graph_count_source ::
     `__honey_build :: import "build"
+    `__honey_internal :: import "internal"
     `__honey_project :: import "project"
-    `CountSnapshot :: struct { failure u8 = 0, counts __honey_build.GraphCounts = __honey_build.GraphCounts{} }
+    `CountSnapshot :: struct { failure u8 = 0, counts __honey_internal.GraphCounts = __honey_internal.GraphCounts{} }
     `entry proc() CountSnapshot {
-    ` b := __honey_build.Context{}
+    ` state := __honey_internal.State{}
+    ` b := __honey_internal.context(&state)
     ` __honey_project.configure(&b) catch |err| {
     `  return CountSnapshot{failure = match err { .invalid_handle: u8(1), .invalid_config: u8(2), .capacity_exceeded: u8(3) }}
     ` }
-    ` return CountSnapshot{counts = b.counts}
+    ` return CountSnapshot{counts = state.counts}
     `}
     `

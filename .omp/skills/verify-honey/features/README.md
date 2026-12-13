@@ -30,7 +30,7 @@ Read this index before driving Honey. These are public CLI journeys, not a list 
 - [Interpreter execution](execution.md): file and package-directory entry points, returned status, silent output.
 - [Native builds and LLVM output](native.md): file/directory builds in both modes and independently linked IR.
 - [Standalone projects](projects.md): `new`, non-destructive `init`, explicit builds, ancestor discovery, vendored-file preservation.
-- [Test runner](tests.md): file, directory, and implicit configured discovery, passing and failing assertions.
+- [Test runner](tests.md): file and directory inputs, registered suites with ancestor project discovery, named suite selection in both modes, passing and failing assertions.
 - [C binding generation](bindings.md): selected symbols, `--all`, hyphenated imports, deterministic regeneration, edited-output refusal.
 
 Installation/rollback and the full language/stdlib acceptance matrix are additional documented surfaces in the root README, not covered by this seed map. Do not infer verification of them from these journeys. Installation can activate binaries and needs its own disposable-prefix journey before being driven.

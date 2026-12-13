@@ -1,0 +1,130 @@
+import "@std/io"
+import "@source/cimport"
+
+@hide
+BindingFailure :: enum { binding_failed }
+
+@hide:file
+translation_texts proc(config @mut Config, values [][;0]u8) []mut []u8 ! Error {
+    result :: try config_allocate([]u8, config, values.len)
+    for values |value, index| result[index] = value
+    return result
+}
+
+@hide:file
+translation_paths proc(run @mut Invocation, references []BuildRef) []mut []u8 ! ExecutionError {
+    result :: try config_allocate([]u8, run.config, references.len)
+    for references |reference, index| result[index] = try referenced_path(run, reference)
+    return result
+}
+
+@hide
+execute_binding proc(run @mut Invocation, index usize, translation TranslationConfig) i32 ! ExecutionError {
+    if (run.binding_roots[index].len != 0) return 0
+    config :: run.config
+    name :: config.artifacts[index].name
+    candidate :: try artifact_destination(run, index)
+    bytes :: try join(config.allocator, parent_path(candidate), "ffi")
+    defer free_text(config.allocator, bytes)
+    root :: try config_text(config, bytes)
+    try ensure_directory(config.allocator, root)
+    cimport.prepare_companions(config.allocator, run.runtime, config.root, root, name) catch |err| {
+        try io.print("honey build: {s}: {s}\n", io.stderr(run.runtime), {name[..], cimport.failure_message(err)})
+        return 1
+    }
+    tools :: try resolved_tools(run, false)
+    options :: cimport.Options{
+        name = name, project = config.root, destination = root, target = config.target,
+        headers = try translation_paths(run, translation.headers),
+        includes = try translation_paths(run, translation.includes),
+        all = translation.all, symbols = try translation_texts(config, translation.symbols),
+        defines = try translation_texts(config, translation.defines),
+        omit_prefix = try translation_texts(config, translation.omit_prefix),
+        clang = tools.compiler, sysroot = tools.sysroot,
+    }
+    cimport.generate_binding(config.allocator, run.runtime, options) catch |err| {
+        try io.print("honey build: {s}: {s}\n", io.stderr(run.runtime), {name[..], cimport.failure_message(err)})
+        return 1
+    }
+    package :: try join(config.allocator, root, name)
+    defer free_text(config.allocator, package)
+    try install_copy_tree(config.allocator, package, candidate)
+    run.paths[index] = candidate
+    run.binding_roots[index] = root
+    return 0
+}
+
+@hide:file
+publish_binding proc(run @mut Invocation, index usize) void ! ExecutionError {
+    if (run.binding_published[index]) return
+    try publish_generated(run, run.config.artifacts[index].name, run.paths[index])
+    run.binding_published[index] = true
+}
+
+@hide
+finalize_binding proc(run @mut Invocation, index usize) void ! ExecutionError {
+    match run.config.artifacts[index].producer {
+        .translate_c: {}
+        else: return
+    }
+    if (run.binding_finalized[index]) return
+    if (run.binding_roots[index].len == 0) return .invalid_config
+    config :: run.config
+    name :: config.artifacts[index].name
+    cimport.merge_bindings(config.allocator, run.runtime, {
+        name = name, project = config.root, destination = run.binding_roots[index], target = config.target,
+    }) catch |err| {
+        try io.print("honey build: {s}: {s}\n", io.stderr(run.runtime), {name[..], cimport.failure_message(err)})
+        return .binding_failed
+    }
+    try publish_binding(run, index)
+    run.binding_finalized[index] = true
+}
+
+@hide
+finalize_bindings proc(run @mut Invocation, selected []bool) void ! ExecutionError {
+    for run.config.artifacts |_, index| {
+        if (selected[index] and !run.binding_published[index]) try finalize_binding(run, index)
+    }
+}
+
+@hide
+source_bindings proc(run @mut Invocation, index usize) [;0]u8 ! ExecutionError {
+    config :: run.config
+    source :: config.sources[index]
+    if (source.bindings.len == 0) return ""
+    if (run.source_roots[index].len != 0) return run.source_roots[index]
+    for source.bindings |binding| {
+        if (run.binding_roots[binding].len == 0) return .invalid_config
+    }
+    bytes :: try install_temp_directory(config.allocator, run.directory, ".source.XXXXXX")
+    defer free_text(config.allocator, bytes)
+    root :: try config_text(config, bytes)
+    for source.bindings |binding, binding_index| {
+        duplicate := false
+        for source.bindings[..binding_index] |previous| {
+            if (previous == binding) duplicate = true
+        }
+        if (duplicate) continue
+        name :: config.artifacts[binding].name
+        package :: try join(config.allocator, run.binding_roots[binding], name)
+        defer free_text(config.allocator, package)
+        destination :: try join(config.allocator, root, name)
+        defer free_text(config.allocator, destination)
+        try install_copy_tree(config.allocator, package, destination)
+    }
+    first :: config.artifacts[source.bindings[0]].name
+    cimport.prepare_companions(config.allocator, run.runtime, config.root, root, first) catch |err| {
+        try io.print("honey build: {s}: {s}\n", io.stderr(run.runtime), {source.name[..], cimport.failure_message(err)})
+        return .binding_failed
+    }
+    cimport.merge_bindings(config.allocator, run.runtime, {
+        name = source.name, project = config.root, destination = root, target = config.target,
+    }) catch |err| {
+        try io.print("honey build: {s}: {s}\n", io.stderr(run.runtime), {source.name[..], cimport.failure_message(err)})
+        return .binding_failed
+    }
+    for source.bindings |binding| try publish_binding(run, binding)
+    run.source_roots[index] = root
+    return root
+}

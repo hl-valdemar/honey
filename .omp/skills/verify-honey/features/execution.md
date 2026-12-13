@@ -13,6 +13,7 @@ Run a Honey source file or package directory directly and receive the program's 
 
 - Run `honey run programs/factorial.hon` from the checkout.
 - Run `honey run <package-directory>` for a directory of production sources.
+- Run `honey run --project <project> --source app -- <arguments...>` for a registered source.
 
 ## Driving it with bash
 
@@ -31,11 +32,12 @@ Run:
 - **File entry.** `C run "$SCRATCH/program/main.hon"` returns **120**, with empty stdout and stderr.
 - **Directory entry.** `C run "$SCRATCH/program"` returns the same status and empty streams.
 - **Arguments.** file and directory inputs receive their source path as argument zero. the fixture checks spaces, an empty argument, Unicode, `--release` and every trailing NUL, then returns **23**. without extra arguments it returns **80**.
+- **Named arguments and modes.** `execution-named-debug.*` and `execution-named-release.*` drive `--project`, `--source app`, and arguments after `--`. both must return **23** with empty streams. mode flags affect compiled prerequisites, not interpreter semantics.
 - **Proof.** Retain `input.hon`, `execution-file.*`, and `execution-directory.*`. Both JSON records must show observed status `120`; both pairs of stream files must be empty. Require `PASS: execution` in `result.txt` and surviving `cleanup.txt` after scratch removal.
 
 ## Gotchas
 
 - Status `120` is intentional, not a shell failure to suppress. The example does not print `120`.
 - File input selects only that file; directory input loads the package. Proof of one does not cover the other.
-- `process.Init` entries receive arguments with `run <file-or-directory> [arguments...]`; argument zero is the source path. foreign C calls, including system IO, still require native execution.
+- `process.Init` entries receive arguments with `run <file-or-directory> [arguments...]`; argument zero is the source path. named-source arguments follow `--`. foreign C calls, including system IO, still require native execution.
 - Source diagnostics/traps override program status with `1`; usage/infrastructure failures return `2`. Preserve stderr when either appears.

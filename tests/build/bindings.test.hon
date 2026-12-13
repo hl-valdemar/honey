@@ -28,8 +28,11 @@ automatic_bindings_share_types_and_preserve_handwritten_packages test {
         `configure proc(b @mut build.Context) void ! build.Error {
         `    first :: try build.translate_c(b, { name = "first", headers = &[build.file("native/first.h")], selection = .all{}, omit_prefix = &["api_"] })
         `    second :: try build.translate_c(b, { name = "second", headers = &[build.file("native/second.h")], selection = .symbols{&["api_read"]}, omit_prefix = &["api_"] })
-        `    _ = try build.translate_c(b, { name = "unused", headers = &[build.file("does-not-exist.h")], selection = .all{}, clang = "honey-acceptance-absent-clang" })
-        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[first, second], links = &["native/api.c"] })
+        `    _ = try build.translate_c(b, { name = "unused", headers = &[build.file("does-not-exist.h")], selection = .all{} })
+        `    src :: try build.source(b, { name = "app", root = build.tree("source"), bindings = &[first, second], native = { inputs = &[build.file("native/api.c")] } })
+        `    _ = try build.test_suite(b, { name = "unit", source = src })
+        `    app :: try build.executable(b, { name = "app", default = true, source = src })
+        `    try build.install(b, { executable = app, default = true })
         `}
         `
     )
@@ -38,14 +41,16 @@ automatic_bindings_share_types_and_preserve_handwritten_packages test {
     ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
     try support.expect_result(&context, ran, 42, "", "")
     explicit_output :: try support.path(&context, context.temporary, "explicit-app")
-    explicit_build :: try support.run(&context, [context.compiler, "build", "source/main.hon", "-o", explicit_output], { cwd = root })
+    explicit_build :: try support.run(&context, [context.compiler, "build", "--artifact", "app", "-o", explicit_output], { cwd = root })
     try support.expect_result(&context, explicit_build, 0, "", "")
     explicit_run :: try support.run(&context, [explicit_output], {})
     try support.expect_result(&context, explicit_run, 42, "", "")
     tested :: try support.run(&context, [context.compiler, "test"], { cwd = root })
     try support.expect(&context, tested.status == 0 and support.contains(tested.stderr, "1 passed, 0 failed"), "test prepares the selected binding closure before compiling tests")
-    explicit_test :: try support.run(&context, [context.compiler, "test", "source/bindings.test.hon"], { cwd = root })
-    try support.expect(&context, explicit_test.status == 0 and support.contains(explicit_test.stderr, "1 passed, 0 failed"), "explicit tests prepare their configured executable's binding closure")
+    explicit_test :: try support.run(&context, [context.compiler, "test", "--check", "unit"], { cwd = root })
+    try support.expect(&context, explicit_test.status == 0 and support.contains(explicit_test.stderr, "1 passed, 0 failed"), "named tests prepare their source's binding closure")
+    standalone :: try support.run(&context, [context.compiler, "test", "source/bindings.test.hon"], { cwd = root })
+    try support.expect(&context, standalone.status != 0, "standalone source paths do not borrow configured private binding imports")
     environment :: try support.concat(&context, ["PREFIX=", try support.path(&context, context.temporary, "prefix")])
     installed :: try support.run(&context, ["/usr/bin/env", environment, context.compiler, "install"], { cwd = root })
     try support.expect(&context, installed.status == 0, installed.stderr)
@@ -58,8 +63,8 @@ automatic_bindings_share_types_and_preserve_handwritten_packages test {
     selected :: try support.run(&context, [context.compiler, "build", "--artifact", "unused"], { cwd = root })
     try support.expect(&context, selected.status != 0 and support.contains(selected.stderr, "unused"), "an explicitly selected invalid binding generator fails instead of being skipped")
     configured :: try support.read(&context, config)
-    try support.write(&context, config, try support.replace(&context, configured, "links = &[\"native/api.c\"]", "links = &[\"native/api.c\"], libraries = &[\"honey_absent_binding_library\"], linkage = .static"))
-    emitted :: try support.run(&context, [context.compiler, "emit-llvm", "source"], { cwd = root })
+    try support.write(&context, config, try support.replace(&context, configured, "inputs = &[build.file(\"native/api.c\")]", "inputs = &[build.file(\"native/api.c\")], libraries = &[\"honey_absent_binding_library\"], linkage = .static"))
+    emitted :: try support.run(&context, [context.compiler, "emit-llvm", "--source", "app"], { cwd = root })
     try support.expect(&context, emitted.status == 0 and emitted.stderr.len == 0, emitted.stderr)
     try support.expect(&context, support.contains(emitted.stdout, "target triple = \"") and support.contains(emitted.stdout, "define i32 @main("), "IR emission produces a complete module")
     has_make :: support.contains(emitted.stdout, "api_make") or support.contains(emitted.stdout, "@\"\\61\\70\\69\\5F\\6D\\61\\6B\\65\"(")
@@ -70,7 +75,7 @@ automatic_bindings_share_types_and_preserve_handwritten_packages test {
     try support.expect(&context, support.contains(missing_library.stderr, "honey_absent_binding_library"), missing_library.stderr)
     moved :: try support.run(&context, ["/bin/mv", "source", "src"], { cwd = root })
     try support.expect_result(&context, moved, 0, "", "")
-    try support.write(&context, config, try support.replace(&context, configured, "source = \"source\"", "source = \"src\""))
+    try support.write(&context, config, try support.replace(&context, configured, "build.tree(\"source\")", "build.tree(\"src\")"))
     alternate :: try support.run(&context, [context.compiler, "build"], { cwd = root })
     try support.expect_result(&context, alternate, 0, "", "")
     alternate_run :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
@@ -85,7 +90,8 @@ built_tool_generates_headers_before_translation test {
         `import "@std/process"
         `import "@ffi/c"
         `main proc(init process.Init) i32 {
-        `    if (init.args.len != 2) return 2
+        `    count ?usize :: init.args.len
+        `    if (count) |size| { if (size != 2) return 2 }
         `    path [4096]mut u8 := undefined
         `    size :: c.snprintf(ptrcast!(path[..].ptr), c_ulong(path.len), "%s/api.h", init.args[1].ptr)
         `    if (size < 0 or usize(size) >= path.len) return 3
@@ -102,17 +108,29 @@ built_tool_generates_headers_before_translation test {
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    tool :: try build.executable(b, { name = "codegen", source = "tool" })
+        `    tool :: try build.executable(b, { name = "codegen", source = try build.source(b, { name = "codegen", root = build.tree("tool") }) })
         `    headers :: try build.generate(b, { name = "headers", inputs = &[], outputs = &["api.h"], command = { tool = build.tool(tool), args = &[build.destination()] } })
         `    api :: try build.translate_c(b, { name = "api", headers = &[build.output(headers, "api.h")], selection = .all{} })
         `    _ = try build.generate(b, { name = "unused", inputs = &[], outputs = &["unused"], command = { tool = build.external("honey-acceptance-absent-tool") } })
-        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[api] })
+        `    src :: try build.source(b, { name = "app", root = build.tree("source"), bindings = &[api], native = { inputs = &[build.file("native-only.c")] } })
+        `    style :: try build.lint(b, { name = "style", source = src })
+        `    _ = try build.executable(b, { name = "app", default = true, source = src, checks = &[style] })
         `}
         `
     )
     headers :: try support.run(&context, [context.compiler, "build", "--artifact", "headers"], { cwd = root })
     try support.expect_result(&context, headers, 0, "", "")
     try support.expect(&context, mem.eql(try support.read(&context, try support.path(&context, root, "build/headers/api.h")), "enum { GENERATED_ANSWER = 42 };\n") and !try support.exists(&context, try support.path(&context, root, "build/app")), "selecting headers builds the tool and publishes its header without compiling downstream consumers")
+    for ["--debug", "--release"] |mode| {
+        interpreted :: try support.run(&context, [context.compiler, "run", "--project", root, "--source", "app", mode], { cwd = context.temporary })
+        try support.expect_result(&context, interpreted, 42, "", "")
+        emitted :: try support.run(&context, [context.compiler, "emit-llvm", mode, "--source", "app", "--project", root], {})
+        try support.expect(&context, emitted.status == 0 and support.contains(emitted.stdout, "define i32 @main("), emitted.stderr)
+        try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "build/app")), "named source operations prepare generated bindings without compiling the executable")
+    }
+    missing_input :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect(&context, missing_input.status == 2 and support.contains(missing_input.stderr, "native-only.c"), "native builds require inputs that named run and emission intentionally do not prepare")
+    _ = try support.put(&context, root, "native-only.c", "int unused_native_input(void) { return 0; }\n")
     built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
     try support.expect_result(&context, built, 0, "", "")
     ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
@@ -123,4 +141,209 @@ built_tool_generates_headers_before_translation test {
     try support.expect_result(&context, reran, 42, "", "")
     selected :: try support.run(&context, [context.compiler, "build", "--artifact", "unused"], { cwd = root })
     try support.expect(&context, selected.status != 0 and support.contains(selected.stderr, "unused"), "selected external generators fail while unselected generators do not execute")
+}
+
+shared_tools_compile_generated_native_inputs_and_tests test {
+    context := try support.init("shared native tools")
+    defer support.deinit(&context)
+    root :: try binding_fixture(&context, "project")
+    sdk :: try support.run(&context, ["/usr/bin/xcrun", "--show-sdk-path"], {})
+    try support.expect(&context, sdk.status == 0 and sdk.stdout.len > 1 and sdk.stdout[sdk.stdout.len - 1] == '\n', "the host SDK is available")
+    sdk_path :: try support.concat(&context, &[sdk.stdout[..sdk.stdout.len - 1]])
+    try support.directory(&context, try support.path(&context, root, "sdk"))
+    try support.symlink(&context, try support.concat(&context, &[sdk_path, "/usr"]), try support.path(&context, root, "sdk/usr"))
+    wrapper :: try support.put(&context, root, "configured-clang",
+        `#!/bin/sh
+        `if [ "$1" = --version ]; then exec /usr/bin/clang "$@"; fi
+        `expected="$(dirname "$0")/sdk"
+        `previous=
+        `found=
+        `phase=other
+        `for argument do
+        `    if [ "$previous" = -isysroot ]; then
+        `        [ "$argument" = "$expected" ] || { printf 'sysroot mismatch: expected <%s>, got <%s>\n' "$expected" "$argument" >&2; exit 81; }
+        `        found=yes
+        `    fi
+        `    case "$argument" in
+        `        -ast-dump=json) phase=translate ;;
+        `        *.ll) phase=native ;;
+        `    esac
+        `    previous=$argument
+        `done
+        `[ "$found" = yes ] || { printf 'missing configured sysroot\n' >&2; exit 82; }
+        `printf '%s\n' "$phase" >> "$0.log"
+        `exec /usr/bin/clang "$@"
+        `
+    )
+    executable :: try support.run(&context, ["/bin/chmod", "+x", wrapper], {})
+    try support.expect_result(&context, executable, 0, "", "")
+    log :: try support.path(&context, root, "configured-clang.log")
+    _ = try support.put(&context, root, "api.h", "int shared_answer(void);\n")
+    _ = try support.put(&context, root, "generate.sh", "printf 'int shared_answer(void) { return 42; }\\n' > \"$1/api.c\"\n")
+    _ = try support.put(&context, root, "source/main.hon", "import \"@ffi/api\"\nmain proc() i32 { return i32(api.shared_answer()) }\n")
+    _ = try support.put(&context, root, "source/native.test.hon", "import \"@std/testing\"\nimport \"@ffi/api\"\ngenerated_native test { try testing.expect(api.shared_answer() == 42) }\n")
+    config :: try support.concat(&context, [
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    native :: try build.generate(b, { name = "native", outputs = &["api.c"], command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("generate.sh")), build.destination()] } })
+        `    api :: try build.translate_c(b, { name = "api", headers = &[build.file("api.h")], selection = .all{} })
+        `    src :: try build.source(b, { name = "app", root = build.tree("source"), bindings = &[api], native = { inputs = &[build.output(native, "api.c")] } })
+        `    _ = try build.test_suite(b, { name = "unit", source = src })
+        `    _ = try build.executable(b, { name = "app", default = true, source = src })
+        ,
+        "\n    try build.project(b, { tools = { clang = build.external(\"", wrapper, "\"), sysroot = build.tree(\"sdk\") } })\n}\n",
+    ])
+    _ = try support.put(&context, root, "build.hon", config)
+    built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect_result(&context, built, 0, "", "")
+    build_calls :: try support.read(&context, log)
+    try support.expect(&context, support.contains(build_calls, "translate\n") and support.contains(build_calls, "native\n"), "translation and native compilation both use configured Clang with the explicit sysroot rather than defaults")
+    try support.expect(&context, mem.eql(try support.read(&context, try support.path(&context, root, "build/native/api.c")), "int shared_answer(void) { return 42; }\n"), "native source inputs are generated before compilation")
+    ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, ran, 42, "", "")
+    try support.write(&context, log, "")
+    _ = try support.put(&context, root, "generate.sh", "printf 'int shared_answer(void) { return 43; }\\n' > \"$1/api.c\"\n")
+    _ = try support.put(&context, root, "source/native.test.hon", "import \"@std/testing\"\nimport \"@ffi/api\"\ngenerated_native test { try testing.expect(api.shared_answer() == 43) }\n")
+    tested :: try support.run(&context, [context.compiler, "test", "--check", "unit"], { cwd = root })
+    try support.expect(&context, tested.status == 0 and support.contains(tested.stderr, "1 passed, 0 failed"), tested.stderr)
+    test_calls :: try support.read(&context, log)
+    try support.expect(&context, support.contains(test_calls, "translate\n") and support.contains(test_calls, "native\n"), "test runners share project compiler and sysroot settings and link generated native inputs")
+    try support.expect(&context, mem.eql(try support.read(&context, try support.path(&context, root, "build/native/api.c")), "int shared_answer(void) { return 43; }\n"), "test selection regenerates its native input instead of reusing an earlier executable build")
+    try support.write(&context, log, "")
+    translated :: try support.run(&context, [context.compiler, "translate-c", "exported", "--project", root, "--header", "api.h", "--all"], { cwd = root })
+    try support.expect_result(&context, translated, 0, "", "")
+    try support.expect(&context, support.contains(try support.read(&context, log), "translate\n") and support.contains(try support.read(&context, try support.path(&context, root, "ffi/exported/bindings.hon")), "shared_answer"), "standalone translation also consumes the shared configured compiler and sysroot")
+}
+
+binding_views_share_record_identity_without_retranslating test {
+    context := try support.init("binding source views")
+    defer support.deinit(&context)
+    root :: try binding_fixture(&context, "project")
+    _ = try support.put(&context, root, "native/common.h", "#ifndef COMMON_H\n#define COMMON_H\ntypedef struct Point { int value; } SharedPoint;\n#endif\n")
+    _ = try support.put(&context, root, "native/first.h", "#include \"common.h\"\ntypedef struct { double value; } Point;\nSharedPoint api_make(void);\n")
+    _ = try support.put(&context, root, "native/second.h", "#include \"common.h\"\nint api_read(SharedPoint point);\n")
+    _ = try support.put(&context, root, "native/api.c", "#include \"first.h\"\nSharedPoint api_make(void) { return (SharedPoint){42}; }\nint api_read(SharedPoint point) { return point.value; }\n")
+    actual :: try support.path(&context, root, "ffi/actual")
+    _ = try support.put(&context, actual, "manual.hon", "unrelated :: 1\n")
+    try support.symlink(&context, actual, try support.path(&context, root, "ffi/later-sibling"))
+    _ = try support.put(&context, root, "ffi/second/companion.hon", "import \"@ffi/later-sibling\"\nactual :: 0\nmake_again proc() SharedPoint { return later_sibling.make() }\n")
+    _ = try support.put(&context, root, "consume.sh", "printf consumed > \"$0.called\"\nprintf consumed > \"$1/result\"\n")
+    _ = try support.put(&context, root, "source/main.hon",
+        `first :: import "@ffi/later-sibling"
+        `import "@ffi/second"
+        `convert proc(point first.SharedPoint) second.SharedPoint { return point }
+        `main proc() i32 {
+        `    if (sizeof!(first.Point) != 8) return 1
+        `    return second.read(convert(second.make_again()))
+        `}
+        `
+    )
+    _ = try support.put(&context, root, "source/shared.test.hon", "import \"@std/testing\"\nfirst :: import \"@ffi/later-sibling\"\nimport \"@ffi/second\"\nshared test { try testing.expect(second.read(first.make()) == 42) }\n")
+    _ = try support.put(&context, root, "single/main.hon", "first :: import \"@ffi/later-sibling\"\nmain proc() i32 {\n    point first.SharedPoint :: { value = 42 }\n    return point.value\n}\n")
+    wrapper :: try support.put(&context, root, "configured-clang",
+        `#!/bin/sh
+        `ast=
+        `marker=
+        `for argument do
+        `    case "$argument" in
+        `        -ast-dump=json) ast=yes ;;
+        `        HONEY_TRANSLATION_FIRST) marker=first ;;
+        `        HONEY_TRANSLATION_SECOND) marker=second ;;
+        `    esac
+        `done
+        `if [ "$ast" = yes ]; then printf '%s\n' "$marker" >> "$0.log"; fi
+        `exec /usr/bin/clang "$@"
+        `
+    )
+    executable :: try support.run(&context, ["/bin/chmod", "+x", wrapper], {})
+    try support.expect_result(&context, executable, 0, "", "")
+    _ = try support.put(&context, root, "build.hon", try support.concat(&context, [
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    first :: try build.translate_c(b, { name = "later-sibling", headers = &[build.file("native/first.h")], defines = &["HONEY_TRANSLATION_FIRST"], selection = .all{}, omit_prefix = &["api_"] })
+        `    second :: try build.translate_c(b, { name = "second", headers = &[build.file("native/second.h")], defines = &["HONEY_TRANSLATION_SECOND"], selection = .all{}, omit_prefix = &["api_"] })
+        `    src :: try build.source(b, { name = "app", root = build.tree("source"), bindings = &[second, first], native = { inputs = &[build.file("native/api.c")] } })
+        `    single :: try build.source(b, { name = "single", root = build.tree("single"), bindings = &[first] })
+        `    style :: try build.lint(b, { name = "style", source = src })
+        `    single_style :: try build.lint(b, { name = "single-style", source = single })
+        `    unit :: try build.test_suite(b, { name = "unit", source = src })
+        `    _ = try build.executable(b, { name = "app", default = true, source = src, checks = &[style, single_style, unit] })
+        `    _ = try build.generate(b, { name = "consume", inputs = &[build.artifact(second)], outputs = &["result"], command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("consume.sh")), build.destination()] } })
+        ,
+        "\n    try build.project(b, { tools = { clang = build.external(\"", wrapper, "\") } })\n}\n",
+    ]))
+    built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect(&context, built.status == 0, built.stderr)
+    ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, ran, 42, "", "")
+    calls :: try support.read(&context, try support.path(&context, root, "configured-clang.log"))
+    try support.expect(&context, support.count(calls, "first\n") == 1 and support.count(calls, "second\n") == 1 and support.line_count(calls) == 2, "each translation runs one Clang AST pass across different source views, lint, tests and executable compilation")
+    selected :: try support.run(&context, [context.compiler, "build", "--artifact", "second"], { cwd = root })
+    try support.expect(&context, selected.status != 0, "direct translation selection validates companions without borrowing another source's generated sibling")
+    consumed :: try support.run(&context, [context.compiler, "build", "--artifact", "consume"], { cwd = root })
+    try support.expect(&context, consumed.status != 0 and !try support.exists(&context, try support.path(&context, root, "consume.sh.called")), "command consumers cannot run before their translation input's companion validation succeeds")
+}
+
+generated_source_outside_project_keeps_project_import_roots test {
+    context := try support.init("generated source import roots")
+    defer support.deinit(&context)
+    root :: try binding_fixture(&context, "project")
+    store :: try support.path(&context, context.temporary, "external-build")
+    try support.directory(&context, store)
+    try support.symlink(&context, store, try support.path(&context, root, "build"))
+    _ = try support.put(&context, root, "ffi/manual/manual.hon", "answer :: 42\n")
+    _ = try support.put(&context, root, "template.hon", "import \"@std/mem\"\nimport \"@ffi/manual\"\nmain proc() i32 {\n    if (!mem.eql(\"root\", \"root\")) return 1\n    return manual.answer\n}\n")
+    _ = try support.put(&context, root, "generate.sh", "cp \"$1\" \"$2/main.hon\"\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    generated :: try build.generate(b, { name = "generated", outputs = &["main.hon"], command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("generate.sh")), build.path(build.file("template.hon")), build.destination()] } })
+        `    src :: try build.source(b, { name = "app", root = build.output(generated, "main.hon") })
+        `    style :: try build.lint(b, { name = "style", source = src })
+        `    _ = try build.executable(b, { name = "app", default = true, source = src, checks = &[style] })
+        `}
+        `
+    )
+    interpreted :: try support.run(&context, [context.compiler, "run", "--project", root, "--source", "app"], { cwd = context.temporary })
+    try support.expect_result(&context, interpreted, 42, "", "")
+    built :: try support.run(&context, [context.compiler, "build", "--project", root], { cwd = context.temporary })
+    try support.expect_result(&context, built, 0, "", "")
+    ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, ran, 42, "", "")
+}
+
+disjoint_binding_views_keep_incompatible_symbols_and_project_fallback_separate test {
+    context := try support.init("disjoint binding source views")
+    defer support.deinit(&context)
+    root :: try binding_fixture(&context, "project")
+    _ = try support.put(&context, root, "build.hon", "# project-root marker\n")
+    _ = try support.put(&context, root, "old.h", "enum { OLD = 7 };\n")
+    exported :: try support.run(&context, [context.compiler, "translate-c", "right", "--header", "old.h", "--all"], { cwd = root })
+    try support.expect_result(&context, exported, 0, "", "")
+    companion :: try support.put(&context, root, "ffi/right/manual.hon", "offset proc() i32 { return 5 }\n")
+    _ = try support.put(&context, root, "left.h", "typedef struct Item { int value; } Item;\nint api_value(Item *item);\n")
+    _ = try support.put(&context, root, "right.h", "typedef struct Item { double value; } Item;\ndouble api_value(Item *item);\nenum { NEW = 42 };\n")
+    _ = try support.put(&context, root, "left.c", "#include \"left.h\"\nint api_value(Item *item) { return item->value; }\n")
+    _ = try support.put(&context, root, "source/main.hon", "import \"@ffi/left\"\nimport \"@ffi/right\"\nmain proc() i32 {\n    item := left.Item{ value = 30 }\n    return left.api_value(&item) + right.OLD + right.offset()\n}\n")
+    _ = try support.put(&context, root, "gate/main.hon", "import \"@ffi/right\"\nmain proc() i32 {\n    item right.Item :: { value = 0 }\n    return right.NEW + i32(item.value)\n}\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    left :: try build.translate_c(b, { name = "left", headers = &[build.file("left.h")], selection = .all{} })
+        `    right :: try build.translate_c(b, { name = "right", headers = &[build.file("right.h")], selection = .all{} })
+        `    src :: try build.source(b, { name = "app", root = build.tree("source"), bindings = &[left], native = { inputs = &[build.file("left.c")] } })
+        `    gate_src :: try build.source(b, { name = "gate", root = build.tree("gate"), bindings = &[right] })
+        `    style :: try build.lint(b, { name = "style", source = src })
+        `    gate :: try build.lint(b, { name = "gate", source = gate_src })
+        `    _ = try build.executable(b, { name = "app", default = true, source = src, checks = &[gate, style] })
+        `}
+        `
+    )
+    built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect_result(&context, built, 0, "", "")
+    ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, ran, 42, "", "")
+    emitted :: try support.run(&context, [context.compiler, "emit-llvm", "--source", "app"], { cwd = root })
+    try support.expect(&context, emitted.status == 0, emitted.stderr)
+    try support.expect(&context, mem.eql(try support.read(&context, companion), "offset proc() i32 { return 5 }\n"), "private binding views preserve the handwritten project package")
 }

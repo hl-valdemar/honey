@@ -3,9 +3,9 @@ import "@std/mem"
 import "@std/io"
 import "@std/fs"
 import "@std/process"
+import "@std/arraylist"
+import "@source/native"
 
-@hide:file
-proc_pidpath c_func(pid c_int, buffer ?*mut anyopaque, size c_uint) c_int
 @hide:file
 posix_spawn_file_actions_init c_func(actions ?*mut c.posix_spawn_file_actions_t) c_int
 @hide:file
@@ -16,9 +16,23 @@ posix_spawn_file_actions_adddup2 c_func(actions ?*mut c.posix_spawn_file_actions
 posix_spawn_file_actions_addclose c_func(actions ?*mut c.posix_spawn_file_actions_t, descriptor c_int) c_int
 
 #! builds and validates a private bundle before atomically replacing the managed launcher.
-#! reports failures to stderr and returns 2; a failed candidate never removes an active bundle.
-install_command proc(allocator mem.Allocator, runtime io.Io, config @Config, mode [;0]u8) i32 {
-    install_project(allocator, runtime, config, mode) catch |err| {
+#! reports failures to stderr; a failed candidate never removes an active bundle.
+install_command proc(allocator mem.Allocator, runtime io.Io, config @mut Config, name []u8, mode [;0]u8) i32 {
+    compiler_tool :: config.compiler_tool
+    selection :: select_installation(config, runtime, name, mode, install_environment("BOOTSTRAP")) catch |err| {
+        if (err == .binding_failed) return 1
+        io.write_all(io.stderr(runtime), "honey install: cannot prepare installation recipe\n") catch |_| {}
+        return 2
+    }
+    if (selection != 0) return selection
+    freeze_compiler :: match compiler_tool {
+        .external: false
+        .executable |reference|: match reference {
+            .artifact |compiler_name|: !mem.eql(compiler_name, config.name)
+            else: true
+        }
+    }
+    install_project(allocator, runtime, config, mode, freeze_compiler) catch |err| {
         install_report(runtime, err)
         return 2
     }
@@ -234,26 +248,62 @@ install_activate proc(allocator mem.Allocator, runtime io.Io, paths @InstallPath
 }
 
 @hide:file
-install_build proc(allocator mem.Allocator, compiler, source, output []u8, mode [;0]u8) void ! InstallError {
-    arguments [6][;0]u8 :: [compiler.ptr[..compiler.len;0], "build", source.ptr[..source.len;0], "-o", output.ptr[..output.len;0], mode]
-    status :: process.run(allocator, arguments[..if (mode.len == 0) 5 else 6]) catch |_| return .install_build_failed
-    if (status != 0) return .install_build_failed
+install_build_stage1 proc(allocator mem.Allocator, runtime io.Io, compiler []u8, frozen @Config, discovery_root, output []u8) void ! InstallError {
+    llvm :: try join(allocator, parent_path(output), "stage1.ll")
+    defer free_text(allocator, llvm)
+    descriptor :: c.open(ptrcast!(llvm.ptr), c.O_WRONLY | c.O_CREAT | c.O_EXCL, c_int(420))
+    if (descriptor < 0) return .install_io
+    closed := false
+    defer { if (!closed) _ = c.close(descriptor) }
+    markers := try install_snapshot_stage1_markers(allocator, frozen.source, discovery_root)
+    restored := false
+    defer {
+        if (!restored) install_snapshot_restore_markers(&markers) catch |_| {}
+        for markers.items |marker| {
+            free_text(allocator, marker.path)
+            free_text(allocator, marker.temporary)
+        }
+        arraylist.deinit(&markers)
+    }
+    entry []u8 := frozen.source
+    for markers.items |marker| {
+        if (mem.eql(entry, marker.path)) entry = marker.temporary
+    }
+    emission [3][;0]u8 :: [compiler.ptr[..compiler.len;0], "emit-llvm", entry.ptr[..entry.len;0]]
+    emitted :: process.run_with_options(allocator, emission[..], { stdout = descriptor }) catch |err| {
+        io.print("honey install: retained compiler LLVM emission failed: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
+        return .install_build_failed
+    }
+    closed = true
+    if (c.close(descriptor) != 0) return .install_io
+    if (emitted != 0) {
+        io.print("honey install: retained compiler LLVM emission exited with status {}\n", io.stderr(runtime), {emitted}) catch |_| {}
+        return .install_build_failed
+    }
+    try install_snapshot_restore_markers(&markers)
+    restored = true
+    arguments := arraylist.init([;0]u8, allocator)
+    defer arraylist.deinit(&arguments)
+    clang :: match frozen.compiler_tool { .external |value|: value, else: return .invalid_install }
+    leading [5][;0]u8 :: [clang, "-target", frozen.target, "-O0", llvm.ptr[..llvm.len;0]]
+    for leading |argument| try arraylist.append(&arguments, argument)
+    for frozen.arguments.items |argument| try arraylist.append(&arguments, argument)
+    try arraylist.append(&arguments, "-o")
+    try arraylist.append(&arguments, output.ptr[..output.len;0])
+    status :: process.run(allocator, arguments.items) catch |err| {
+        io.print("honey install: cannot run stage-1 native compiler: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
+        return .install_build_failed
+    }
+    if (status != 0) {
+        io.print("honey install: stage-1 native compilation exited with status {}\n", io.stderr(runtime), {status}) catch |_| {}
+        return .install_build_failed
+    }
     if (try install_kind(output) != .file) return .install_build_failed
     try install_executable_mode(output)
 }
 
 @hide:file
-install_self_path proc(allocator mem.Allocator) []mut u8 ! InstallError {
-    buffer [4096]mut u8 := undefined
-    length :: proc_pidpath(c.getpid(), buffer[..].ptr, c_uint(buffer.len))
-    if (length <= 0 or usize(length) >= buffer.len) return .install_io
-    end := usize(0)
-    while (end < usize(length) and buffer[end] != 0) end += 1
-    return try terminated(allocator, buffer[..end])
-}
-
-@hide:file
-install_project proc(allocator mem.Allocator, runtime io.Io, config @Config, mode [;0]u8) void ! InstallError {
+install_project proc(allocator mem.Allocator, runtime io.Io, config @mut Config, mode [;0]u8, freeze_compiler bool) void ! InstallError {
     if (mem.eql(config.name, "honey") and !config.install_self_hosted) return .invalid_install
     paths :: try install_paths(allocator, config.name)
     defer install_close_paths(allocator, &paths)
@@ -270,11 +320,11 @@ install_project proc(allocator mem.Allocator, runtime io.Io, config @Config, mod
     try ensure_directory(allocator, bin)
     target :: try join(allocator, bin, config.name)
     defer free_text(allocator, target)
-    if (config.install_self_hosted) try install_self_host(allocator, runtime, config, release, target, mode)
+    if (config.install_self_hosted) try install_self_host(allocator, runtime, config, release, target, mode, freeze_compiler)
     else {
-        compiler :: try install_self_path(allocator)
-        defer free_text(allocator, compiler)
-        try install_build(allocator, compiler, config.source, target, mode)
+        if (execute_build(config, runtime, config.name, mode, target.ptr[..target.len;0]) != 0) return .install_build_failed
+        if (try install_kind(target) != .file) return .install_build_failed
+        try install_executable_mode(target)
     }
     try install_activate(allocator, runtime, &paths, current, target)
     activated = true
@@ -293,9 +343,9 @@ install_rollback proc(allocator mem.Allocator, runtime io.Io, name []u8) void ! 
 }
 
 @hide:file
-install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, release, target []u8, mode [;0]u8) void ! InstallError {
+install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, release, target []u8, mode [;0]u8, freeze_compiler bool) void ! InstallError {
     override :: install_environment("BOOTSTRAP")
-    bootstrap_input :: if (override.len != 0) try terminated(allocator, override) else try terminated(allocator, config.install_bootstrap)
+    bootstrap_input :: try install_bootstrap_path(allocator, (if (override.len != 0) override else config.install_bootstrap))
     defer free_text(allocator, bootstrap_input)
     if (bootstrap_input.len == 0 or try fs.kind(allocator, bootstrap_input) != .file or c.access(ptrcast!(bootstrap_input.ptr), 1) != 0) return .invalid_install
     bootstrap_dir :: try join(allocator, release, "bootstrap")
@@ -309,30 +359,20 @@ install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, r
     defer mem.free(allocator, original)
     root :: try fs.canonical(allocator, config.root)
     defer mem.free(allocator, root)
-    if (original.len <= root.len or !mem.eql(original[..root.len], root)) return .invalid_install
-    root_is_slash :: mem.eql(root, "/")
-    if (!root_is_slash and original[root.len] != '/') return .invalid_install
-    source_start :: if (root_is_slash) root.len else root.len + 1
-    source_relative :: original[source_start..]
-    first_end := usize(0)
-    while (first_end < source_relative.len and source_relative[first_end] != '/') first_end += 1
-    first :: source_relative[..first_end]
-    reserved [5][]u8 :: ["std", "ffi", "build.hon", "bin", "bootstrap"]
-    for (reserved) |component| {
-        if mem.eql(first, component) return .invalid_install
-    }
-    # keep stage 1 outside the project, even when PREFIX is inside the checkout.
-    # copied sources cannot resolve through a symlink back to the new build.hon.
-    snapshot :: try install_temp_directory(allocator, "/tmp", "honey-install-bootstrap.XXXXXX")
+    directory :: try install_temp_directory(allocator, "/tmp", "honey-install-bootstrap.XXXXXX")
+    defer free_text(allocator, directory)
+    defer install_remove_tree(allocator, directory) catch |_| {}
+    inputs :: try install_snapshot_directory(allocator, directory, root)
+    defer free_text(allocator, inputs)
+    snapshot :: try join(allocator, inputs, root[1..])
     defer free_text(allocator, snapshot)
-    defer install_remove_tree(allocator, snapshot) catch |_| {}
+    try ensure_directory(allocator, snapshot)
     marker :: try join(allocator, snapshot, "build.hon")
     defer free_text(allocator, marker)
     try write_missing(marker, "")
-    source :: try join(allocator, snapshot, source_relative)
+    source :: try join(allocator, inputs, original[1..])
     defer free_text(allocator, source)
-    try ensure_directory(allocator, parent_path(source))
-    try install_copy_tree(allocator, config.source, source)
+    try install_snapshot_copy(allocator, config.source, source)
     payload [2][]u8 :: ["std", "ffi"]
     for (payload) |relative| {
         input :: try join(allocator, config.root, relative)
@@ -340,20 +380,55 @@ install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, r
         installed :: try join(allocator, release, relative)
         defer free_text(allocator, installed)
         try install_copy_tree(allocator, input, installed)
+        if (mem.eql(relative, "ffi") and config.ffi_root.len != 0)
+            try install_snapshot_bindings(allocator, runtime, config, installed)
         isolated :: try join(allocator, snapshot, relative)
         defer free_text(allocator, isolated)
-        try install_copy_tree(allocator, installed, isolated)
+        try install_snapshot_copy(allocator, installed, isolated)
     }
-    stage1 :: try join(allocator, snapshot, "bin/honey-stage1")
+    install_snapshot_sources(allocator, runtime, config, inputs) catch |err| {
+        io.write_all(io.stderr(runtime), "honey install: cannot freeze selected source imports\n") catch |_| {}
+        return err
+    }
+    frozen := install_snapshot_config(allocator, runtime, config, inputs, snapshot, source, freeze_compiler) catch |err| {
+        io.write_all(io.stderr(runtime), "honey install: cannot freeze selected native inputs\n") catch |_| {}
+        return err
+    }
+    defer deinit_config(&frozen)
+    install_snapshot_anchor(allocator, root, original, directory, snapshot) catch |err| {
+        io.write_all(io.stderr(runtime), "honey install: cannot anchor external compiler source\n") catch |_| {}
+        return err
+    }
+    stage1_directory :: try install_temp_directory(allocator, "/tmp", "honey-install-stage1.XXXXXX")
+    defer free_text(allocator, stage1_directory)
+    defer install_remove_tree(allocator, stage1_directory) catch |_| {}
+    stage1 :: try join(allocator, stage1_directory, "honey-stage1")
     defer free_text(allocator, stage1)
-    try ensure_directory(allocator, parent_path(stage1))
     io.print("Building two compiler generations in {s}\n", io.stdout(runtime), {release}) catch |_| {}
-    # the retained compiler sees no configuration and uses its debug default.
-    try install_build(allocator, bootstrap, source, stage1, "")
-    try install_build(allocator, stage1, config.source, target, mode)
-    tests [3][;0]u8 :: [target.ptr[..target.len;0], "test", config.source]
-    test_status :: process.run(allocator, tests[..]) catch |_| {
-        io.write_all(io.stderr(runtime), "honey install: cannot start candidate tests\n") catch |_| {}
+    discovery_root :: if (install_snapshot_contains(root, original)) snapshot else directory
+    try install_build_stage1(allocator, runtime, bootstrap, &frozen, discovery_root, stage1)
+    if (c.unlink(ptrcast!(marker.ptr)) != 0) return .install_io
+    try install_snapshot_write(&frozen, marker)
+    build_arguments [9][;0]u8 :: [
+        stage1.ptr[..stage1.len;0], "build", "--project", frozen.root,
+        "--artifact", frozen.name, "-o", target.ptr[..target.len;0], mode,
+    ]
+    build_status :: process.run(allocator, build_arguments[..]) catch |err| {
+        io.print("honey install: cannot start stage-2 build: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
+        return .install_build_failed
+    }
+    if (build_status != 0) {
+        io.print("honey install: stage-2 build exited with status {}\n", io.stderr(runtime), {build_status}) catch |_| {}
+        return .install_build_failed
+    }
+    if (try install_kind(target) != .file) {
+        io.write_all(io.stderr(runtime), "honey install: stage-2 build did not produce the candidate executable\n") catch |_| {}
+        return .install_build_failed
+    }
+    try install_executable_mode(target)
+    tests [7][;0]u8 :: [target.ptr[..target.len;0], "test", "--project", frozen.root, "--check", "install-source", mode]
+    test_status :: process.run(allocator, tests[..]) catch |err| {
+        io.print("honey install: cannot start candidate source tests: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
         return .install_check_failed
     }
     if (test_status != 0) {
@@ -365,8 +440,22 @@ install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, r
 }
 
 @hide:file
+install_bootstrap_path proc(allocator mem.Allocator, input []u8) []mut u8 ! InstallError {
+    if (input.len == 0) return .invalid_install
+    for input |byte| {
+        if (byte == '/') return try terminated(allocator, input)
+    }
+    paths := mem.split_scalar(u8, install_environment("PATH"), ':')
+    while (mem.next(u8, &paths)) |directory| {
+        path :: try join(allocator, (if (directory.len == 0) "." else directory), input)
+        if (try fs.kind(allocator, path) == .file and c.access(ptrcast!(path.ptr), 1) == 0) return path
+        free_text(allocator, path)
+    }
+    return .invalid_install
+}
+
+@hide:file
 install_smoke proc(allocator mem.Allocator, runtime io.Io, compiler []u8, mode [;0]u8) void ! InstallError {
-    # /tmp keeps the smoke project outside the checkout, regardless of PREFIX.
     temporary :: try install_temp_directory(allocator, "/tmp", "honey-install-smoke.XXXXXX")
     defer free_text(allocator, temporary)
     defer install_remove_tree(allocator, temporary) catch |_| {}

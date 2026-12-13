@@ -76,14 +76,14 @@ def main():
         for package in ("std", "ffi"):
             (dist / package).symlink_to(snapshot / package, target_is_directory=True)
         run("launch-stage1", 0, bootstrap, "build", snapshot / "source", "-o", stage1, cwd=snapshot)
-        run("launch-build", 0, stage1, "build", root / "source", "-o", compiler, "--release")
+        run("launch-build", 0, stage1, "build", "--project", root, "--artifact", "honey", "-o", compiler, "--release")
         stage1.unlink()
         digest = hashlib.sha256(compiler.read_bytes()).hexdigest()
         (evidence / "compiler.sha256").write_text(digest + "\n")
 
         # Doctor: no version flag exists. Check this build's identity and public usage.
         _, usage = run("doctor", 2, compiler)
-        assert b"usage: honey run <file-or-directory>" in usage, usage
+        assert b"usage: honey build" in usage and b"--source NAME" in usage, usage
         assert os.access(compiler, os.X_OK)
         assert hashlib.sha256(compiler.read_bytes()).hexdigest() == digest
         for relative in ("std/build/build.hon", "std/mem/mem.hon", "ffi/c/stdio.hon"):
@@ -125,6 +125,11 @@ def main():
                                          entry, entry, "a b", "", "héllø 世界", "--release")
                     assert stdout == stderr == b"", (stdout, stderr)
                     stdout, stderr = run("execution-no-arguments-" + label, 80, compiler, "run", entry)
+                    assert stdout == stderr == b"", (stdout, stderr)
+                for mode in ("--debug", "--release"):
+                    stdout, stderr = run("execution-named-" + mode[2:], 23, compiler, "run", mode,
+                                         "--project", argument_project, "--source", "app", "--",
+                                         package, "a b", "", "héllø 世界", "--release")
                     assert stdout == stderr == b"", (stdout, stderr)
             else:
                 for entry_label, entry in (("file", source), ("directory", package)):
@@ -182,6 +187,8 @@ def main():
                     ("file", ("test", checks), root),
                     ("directory", ("test", project / "source"), root),
                     ("configured", ("test",), nested),
+                    ("named-debug", ("test", "--check", "unit", "--project", project, "--debug"), root),
+                    ("named-release", ("test", "--release", "--project", project, "--check", "unit"), nested),
                 ):
                     _, stderr = run("tests-" + label, 0, compiler, *command, cwd=cwd)
                     assert b"1 passed, 0 failed\n" in stderr, stderr

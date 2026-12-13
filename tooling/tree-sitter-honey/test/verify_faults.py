@@ -32,6 +32,7 @@ def main():
         os.environ["TREE_SITTER_LIBDIR"] = str(checkout / "control-cache")
         work = checkout / "tooling/tree-sitter-honey"
         shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns("build", "node_modules", "__pycache__", ".honey-*"))
+        shutil.copy2(HONEY / "build.hon", checkout / "build.hon")
         for name in ("source", "std", "ffi", "programs", "tests"):
             (checkout / name).symlink_to(HONEY / name, target_is_directory=True)
         command = [sys.executable, str(work / "test/verify_ci.py"), compiler_option, str(compiler)]

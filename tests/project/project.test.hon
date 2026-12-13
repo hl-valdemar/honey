@@ -19,6 +19,9 @@ standalone_creation_preserves_local_files test {
     expected_minimum :: try support.concat(&context, &[" minos ", minimum_version, "\n"])
     fresh_build :: try support.run(&context, &[context.compiler, "build", root], {})
     try support.expect_result(&context, fresh_build, 0, "", "")
+    _ = try support.put(&context, root, "source/fresh.test.hon", "import \"@std/testing\"\nfresh test { try testing.expect(true) }\n")
+    fresh_tests :: try support.run(&context, &[context.compiler, "test", "--check", "unit", "--project", root], {})
+    try support.expect(&context, fresh_tests.status == 0 and support.contains(fresh_tests.stderr, "1 passed, 0 failed"), "new projects register the unit suite independently of the app build")
     fresh_executable :: try support.path(&context, root, "build/app")
     fresh_metadata :: try support.run(&context, &["otool", "-l", fresh_executable], {})
     try support.expect(&context, fresh_metadata.status == 0 and support.contains(fresh_metadata.stdout, expected_minimum), "new projects record the host minimum in the executable")
@@ -35,7 +38,7 @@ standalone_creation_preserves_local_files test {
     try support.write(&context, memory_path, modified_memory)
     origin :: try support.path(&context, root, ".honey-origin")
     try support.write(&context, origin, "original distribution; locally annotated\n")
-    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"11.0\" })\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n")
+    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"11.0\" } })\n_ = try build.executable(b, { name = \"app\", default = true, source = try build.source(b, { name = \"app\", root = build.tree(\"source\") }) })\n}\n")
     original :: try support.read(&context, config)
     initialized :: try support.run(&context, &[context.compiler, "init"], { cwd = root })
     try support.expect(&context, initialized.status == 0, "init is non-destructive")
@@ -74,7 +77,8 @@ public_config_interprets_real_honey_values test {
     created :: try support.run(&context, &[context.compiler, "new", root], {})
     try support.expect(&context, created.status == 0, "config project initializes")
     build_file :: try support.path(&context, root, "build.hon")
-    try support.write(&context, build_file, "import \"@std/build\"\nname proc() []u8 { return \"configured\" }\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = name(), default = true, source = \"source\", frameworks = &[\"Cocoa\"], lib_paths = &[\"native libraries\"], rpaths = &[\"@executable_path/../native libraries\"], linkage = .automatic })\n}\n")
+    try support.write(&context, build_file, "import \"@std/build\"\nname proc() []u8 { return \"configured\" }\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = name(), default = true, source = try build.source(b, { name = name(), root = build.tree(\"source\"), native = { frameworks = &[\"Cocoa\"], lib_paths = &[build.tree(\"native libraries\")], rpaths = &[\"@executable_path/../native libraries\"], linkage = .automatic } }) })\n}\n")
+    try support.directory(&context, try support.path(&context, root, "native libraries"))
     fixture :: try support.path(&context, context.root, "tests/project/interface")
     fixture_executable :: try support.path(&context, context.temporary, "config-interface")
     compiled :: try support.run(&context, &[context.compiler, "build", fixture, "-o", fixture_executable], {})
@@ -94,12 +98,12 @@ public_config_interprets_real_honey_values test {
     try support.expect(&context, absent.status == 0 and mem.eql(absent.stdout, "name=\nsource=\noutput=\ntarget=arm64-apple-macosx11.0.0\n"), "optional marker-only configs retain the default target and need neither config nor std/build")
     try support.expect(&context, try fs.kind(context.allocator, try support.path(&context, marker, "build")) == .missing, "optional reads have no output-directory side effect")
     required_marker :: try support.run(&context, &[fixture_executable, marker, "required"], {})
-    try support.expect(&context, required_marker.status != 0 and support.contains(required_marker.stderr, "configure"), "required project builds reject marker-only configs")
+    try support.expect_result(&context, required_marker, 0, "name=\nsource=\noutput=\ntarget=arm64-apple-macosx11.0.0\n", "")
     _ = try support.put(&context, marker, "build.hon", "configure proc(\n")
     malformed :: try support.run(&context, &[fixture_executable, marker, "optional"], {})
     try support.expect(&context, malformed.status != 0 and support.contains(malformed.stderr, "build config"), "optional mode never ignores malformed config declarations")
     for (["15.0", "15.2.1", "00015.000.000", "65535.255.255", "00000000000000015.00000000000000255.00000000000000255"]) |version, index| {
-        config_text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"", version, "\" })\n_ = try build.executable(b, { name = \"configured\", default = true, source = \"source\" })\n}\n"])
+        config_text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"", version, "\" } })\n_ = try build.executable(b, { name = \"configured\", default = true, source = try build.source(b, { name = \"configured\", root = build.tree(\"source\") }) })\n}\n"])
         try support.write(&context, build_file, config_text)
         configured :: try support.run(&context, &[fixture_executable, root, "required"], {})
         expected :: match index {
@@ -112,58 +116,58 @@ public_config_interprets_real_honey_values test {
     }
     try support.write(&context, build_file,
         `import "@std/build"
-        `config proc(b @build.Context) []u8 { return b.target.macos_deployment_target }
-        `artifacts proc(b @build.Context) []u8 { return config(b) }
-        `checks proc(b @build.Context) []u8 { return artifacts(b) }
-        `translate_c proc(b @build.Context) []u8 { return checks(b) }
+        `config proc() []u8 { return "configured" }
+        `artifacts proc() []u8 { return config() }
+        `checks proc() []u8 { return artifacts() }
+        `translate_c proc() []u8 { return checks() }
         `configure proc(b @mut build.Context) void ! build.Error {
         `    version [4]mut u8 := ['1', '5', '.', '0']
-        `    try build.set_target(b, { macos_deployment_target = version })
+        `    try build.project(b, { target = { macos_deployment_target = version } })
         `    version[0] = '2'
-        `    _ = try build.executable(b, { name = translate_c(b), default = true, source = "source" })
+        `    _ = try build.executable(b, { name = translate_c(), default = true, source = try build.source(b, { name = translate_c(), root = build.tree("source") }) })
         `}
         `
     )
     target_helper :: try support.run(&context, &[fixture_executable, root, "required"], {})
-    try support.expect(&context, target_helper.status == 0 and support.contains(target_helper.stdout, "name=15.0\n") and support.contains(target_helper.stdout, "target=arm64-apple-macosx15.0.0\n"), "target-derived helper names agree across evaluation passes and retain mutable input text")
+    try support.expect(&context, target_helper.status == 0 and support.contains(target_helper.stdout, "name=configured\n") and support.contains(target_helper.stdout, "target=arm64-apple-macosx15.0.0\n"), "helper names remain ordinary procedures and project settings retain mutable input text")
     try support.write(&context, build_file,
         `import "@std/build"
+        `reject proc(b @mut build.Context, tool build.ExecutableRef) void ! build.Error {
+        `    _ = try build.check(b, { name = "rejected consumer with retained text", command = { tool = build.tool(tool) } })
+        `}
         `fallback proc(b @mut build.Context, api build.BindingsRef) void ! build.Error {
         `    name [8]mut u8 := ['f', 'a', 'l', 'l', 'b', 'a', 'c', 'k']
         `    text [5]mut u8 := ['V', 'A', 'L', 'U', 'E']
         `    definitions [1]mut []u8 := [text]
-        `    _ = try build.executable(b, {
-        `        name = name, default = true, source = "source", bindings = &[api], defines = definitions,
-        `    })
+        `    src :: try build.source(b, { name = name, root = build.tree("source"), bindings = &[api], native = { defines = definitions } })
+        `    _ = try build.executable(b, { name = name, default = true, source = src })
         `    name[0] = 'x'
         `    text[0] = 'X'
         `    definitions[0] = "changed"
         `}
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    first :: try build.executable(b, { name = "first", source = "source" })
+        `    first :: try build.executable(b, { name = "first", source = try build.source(b, { name = "first", root = build.tree("first") }) })
         `    generated :: try build.generate(b, {
-        `        name = "generated", outputs = &["file"], command = { tool = build.external("true") },
+        `        name = "generated", outputs = &["file"], command = { tool = build.external("/bin/sh"), args = &[build.arg("-c"), build.arg("printf 'enum { FIRST = 1 };\\n' > \"$1/file\""), build.arg("sh"), build.destination()] },
         `    })
         `    api :: try build.translate_c(b, {
         `        name = "api", headers = &[build.output(generated, "file")], selection = .all{},
         `    })
-        `    second :: try build.executable(b, { name = "second", source = "source" })
+        `    second :: try build.executable(b, { name = "second", source = try build.source(b, { name = "second", root = build.tree("second") }) })
         `    other :: try build.generate(b, {
-        `        name = "other", outputs = &["file"], command = { tool = build.tool(second) },
+        `        name = "other", outputs = &["file"], command = { tool = build.external("/bin/sh"), args = &[build.arg("-c"), build.arg("printf 'second output\\n' > \"$1/file\""), build.arg("sh"), build.destination()] },
         `    })
-        `    try build.check(b, {
+        `    _ = try build.check(b, {
         `        name = "mapped",
         `        command = {
         `            tool = build.tool(second),
-        `            args = &[build.path(build.artifact(first)), build.path(build.output(other, "file"))],
+        `            args = &[build.path(build.artifact(first)), build.path(build.output(other, "file")), build.path(build.output(generated, "file"))],
         `        },
         `    })
+        `    _ = try build.check(b, { name = "first_runs", command = { tool = build.tool(first) } })
         `    forged := generated.identity
         `    forged.kind = .executable
-        `    build.check(b, {
-        `        name = "rejected consumer with retained text",
-        `        command = { tool = build.tool(build.ExecutableRef{ identity = forged }) },
-        `    }) catch |err| {
+        `    reject(b, build.ExecutableRef{ identity = forged }) catch |err| {
         `        if (err != .invalid_handle) return err
         `        try fallback(b, api)
         `    }
@@ -171,11 +175,36 @@ public_config_interprets_real_honey_values test {
         `
     )
     recovered :: try support.run(&context, &[fixture_executable, root, "required"], {})
-    try support.expect(&context, recovered.status == 0 and support.contains(recovered.stdout, "name=fallback\n") and support.contains(recovered.stdout, "-D\nVALUE\n"), "interleaved producer handles decode correctly and caught wrong-kind registration retains only owned fallback data")
+    try support.expect(&context, recovered.status == 0 and support.contains(recovered.stdout, "name=fallback\n") and support.contains(recovered.stdout, "-D\nVALUE\n"), "caught wrong-kind registration retains only owned fallback data")
+    _ = try support.put(&context, root, "first/main.hon", "import \"@std/io\"\nimport \"@std/process\"\nmain proc(init process.Init) void ! io.WriteError { try io.write_all(io.stdout(init.io), \"first tool\\n\") }\n")
+    _ = try support.put(&context, root, "second/main.hon",
+        `import "@std/io"
+        `import "@std/process"
+        `import "@std/fs"
+        `import "@std/mem"
+        `import "@std/arraylist"
+        `main proc(init process.Init) i32 ! (fs.ReadFileError | io.WriteError) {
+        `    if (init.args.len != 4) return 2
+        `    suffix :: "/build/first"
+        `    if (init.args[1].len < suffix.len or !mem.eql(init.args[1][init.args[1].len - suffix.len..], suffix)) return 3
+        `    other := try fs.read_file(mem.c_allocator, init.io, init.args[2], 1024)
+        `    defer arraylist.deinit(&other)
+        `    generated := try fs.read_file(mem.c_allocator, init.io, init.args[3], 1024)
+        `    defer arraylist.deinit(&generated)
+        `    if (!mem.eql(other.items, "second output\n") or !mem.eql(generated.items, "enum { FIRST = 1 };\n")) return 4
+        `    try io.write_all(io.stdout(init.io), "second tool mapped outputs\n")
+        `    return 0
+        `}
+        `
+    )
+    mapped :: try support.run(&context, [context.compiler, "check", "--check", "mapped"], { cwd = root })
+    try support.expect_result(&context, mapped, 0, "second tool mapped outputs\n", "")
+    first_runs :: try support.run(&context, [context.compiler, "check", "--check", "first_runs"], { cwd = root })
+    try support.expect_result(&context, first_runs, 0, "first tool\n", "")
     for ["c", "C", "__c_types", "__C_TYPES"] |reserved| {
         text :: try support.concat(&context, &[
             "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n",
-            "_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n",
+            "_ = try build.executable(b, { name = \"app\", default = true, source = try build.source(b, { name = \"app\", root = build.tree(\"source\") }) })\n",
             "_ = try build.translate_c(b, { name = \"", reserved, "\", headers = &[build.file(\"api.h\")], selection = .all{} })\n}\n",
         ])
         try support.write(&context, build_file, text)
@@ -183,12 +212,12 @@ public_config_interprets_real_honey_values test {
         try support.expect(&context, rejected.status != 0 and support.contains(rejected.stderr, "non-reserved binding package name"), "reserved binding packages are rejected independent of filesystem case folding")
     }
     for (["", "10.15", "15", "15.", "15..0", "15.0.", "15.0.0.1", "15.0-beta", "-15.0", "15.0 -Wl,-w", "15.0/../../", "0xf.0", "65536.0", "15.256", "15.0.256", "999999999999999999999999999.0", "15.0\\0unsafe"]) |version| {
-        config_text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"", version, "\" })\n_ = try build.executable(b, { name = \"configured\", default = true, source = \"source\" })\n}\n"])
+        config_text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"", version, "\" } })\n_ = try build.executable(b, { name = \"configured\", default = true, source = try build.source(b, { name = \"configured\", root = build.tree(\"source\") }) })\n}\n"])
         try support.write(&context, build_file, config_text)
         rejected :: try support.run(&context, &[fixture_executable, root, "required"], {})
         try support.expect(&context, rejected.status != 0 and support.contains(rejected.stderr, "macos_deployment_target") and support.contains(rejected.stderr, "major.minor[.patch]"), "invalid deployment versions fail with an actionable config diagnostic")
     }
-    try support.expect(&context, try fs.kind(context.allocator, try support.path(&context, root, "build")) == .missing, "configured and invalid deployment targets have no output-directory side effects")
+    try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "build/fallback")), "metadata inspection and invalid configurations never build the default executable")
 }
 
 static_and_shared_native_libraries test {
@@ -211,7 +240,7 @@ static_and_shared_native_libraries test {
     try support.expect(&context, shared.status == 0, "shared library fixture compiles")
     _ = try support.put(&context, root, "source/main.hon", "honey_project_answer c_func() c_int\nmain proc() i32 { return i32(honey_project_answer()) }\n")
     for (["automatic", "static", "shared"]) |mode| {
-        config_text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"native\", default = true, source = \"source\", libraries = &[\"answer\"], lib_paths = &[\"native libraries\"], frameworks = &[\"CoreFoundation\"], rpaths = &[\"@executable_path/../native libraries\"], linkage = .", mode, " })\n}\n"])
+        config_text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"native\", default = true, source = try build.source(b, { name = \"native\", root = build.tree(\"source\"), native = { libraries = &[\"answer\"], lib_paths = &[build.tree(\"native libraries\")], frameworks = &[\"CoreFoundation\"], rpaths = &[\"@executable_path/../native libraries\"], linkage = .", mode, " } }) })\n}\n"])
         _ = try support.put(&context, root, "build.hon", config_text)
         built :: try support.run(&context, &[context.compiler, "build", root], {})
         try support.expect_result(&context, built, 0, "", "")
@@ -221,13 +250,13 @@ static_and_shared_native_libraries test {
     }
     newer_shared :: try support.run(&context, &["clang", "-target", "arm64-apple-macosx15.0.0", "-dynamiclib", c_file, "-framework", "CoreFoundation", "-install_name", "@rpath/libanswer.dylib", "-o", dynamic], {})
     try support.expect_result(&context, newer_shared, 0, "", "")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"native\", default = true, source = \"source\", libraries = &[\"answer\"], lib_paths = &[\"native libraries\"], frameworks = &[\"CoreFoundation\"], rpaths = &[\"@executable_path/../native libraries\"], linkage = .shared })\n}\n")
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"15.0\" } })\n_ = try build.executable(b, { name = \"native\", default = true, source = try build.source(b, { name = \"native\", root = build.tree(\"source\"), native = { libraries = &[\"answer\"], lib_paths = &[build.tree(\"native libraries\")], frameworks = &[\"CoreFoundation\"], rpaths = &[\"@executable_path/../native libraries\"], linkage = .shared } }) })\n}\n")
     newer_build :: try support.run(&context, &[context.compiler, "build", root], {})
     try support.expect_result(&context, newer_build, 0, "", "")
     executable :: try support.path(&context, root, "build/native")
     metadata :: try support.run(&context, &["otool", "-l", executable], {})
     try support.expect(&context, metadata.status == 0 and support.contains(metadata.stdout, "cmd LC_BUILD_VERSION\n") and support.contains(metadata.stdout, " minos 15.0\n"), "configured executable records macOS 15 and links a macOS 15 native library without warnings")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"missing\", default = true, source = \"source\", libraries = &[\"honey_absent_library\"], lib_paths = &[\"native libraries\"], linkage = .static })\n}\n")
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"15.0\" } })\n_ = try build.executable(b, { name = \"missing\", default = true, source = try build.source(b, { name = \"missing\", root = build.tree(\"source\"), native = { libraries = &[\"honey_absent_library\"], lib_paths = &[build.tree(\"native libraries\")], linkage = .static } }) })\n}\n")
     emitted :: try support.run(&context, &[context.compiler, "emit-llvm", try support.path(&context, root, "source")], {})
     try support.expect(&context, emitted.status == 0 and mem.eql(emitted.stderr, "") and support.contains(emitted.stdout, "target triple = \"arm64-apple-macosx15.0.0\""), "IR emission honors the target without requiring configured native libraries to exist")
     missing :: try support.run(&context, &[context.compiler, "build", root], {})
@@ -269,7 +298,8 @@ test_uses_evaluated_config_source_from_nested_directory test {
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    _ = try build.executable(b, { name = "configured", default = true, source = "custom checks" })
+        `    src :: try build.source(b, { name = "configured", root = build.tree("custom checks") })
+        `    _ = try build.test_suite(b, { name = "unit", source = src })
         `}
         `
     )
@@ -279,7 +309,7 @@ test_uses_evaluated_config_source_from_nested_directory test {
     nested :: try support.path(&context, root, "nested/working directory")
     try support.directory(&context, nested)
     passing :: try support.run(&context, &[context.compiler, "test"], { cwd = nested, timeout_seconds = 300 })
-    try support.expect(&context, passing.status == 0 and support.contains(passing.stderr, "configured.test.hon:configured ... ok") and support.contains(passing.stderr, "1 passed, 0 failed\n"), "test resolves the evaluated default executable source from an ancestor project rather than cwd or source")
+    try support.expect(&context, passing.status == 0 and support.contains(passing.stderr, "configured.test.hon:configured ... ok") and support.contains(passing.stderr, "1 passed, 0 failed\n"), "test resolves a registered source-only suite from an ancestor project rather than cwd or source")
     try support.write(&context, checks, "import \"@std/testing\"\nconfigured test { try testing.expect(false) }\n")
     failing :: try support.run(&context, &[context.compiler, "test"], { cwd = nested, timeout_seconds = 300 })
     try support.expect(&context, failing.status == 1 and support.contains(failing.stderr, "0 passed, 1 failed\n"), "configured tests propagate failures")
@@ -301,7 +331,7 @@ configuration_cannot_execute_foreign_commands test {
         `system c_func(command ?*c_char) c_int
         `configure proc(b @mut build.Context) void ! build.Error {
         `    result :: system("touch configuration-executed")
-        `    _ = try build.executable(b, { name = if (result == 0) "executed" else "failed", default = true, source = "source" })
+        `    _ = try build.executable(b, { name = if (result == 0) "executed" else "failed", default = true, source = try build.source(b, { name = if (result == 0) "executed" else "failed", root = build.tree("source") }) })
         `}
         `
     )

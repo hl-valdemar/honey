@@ -404,13 +404,22 @@ failure_message proc(err Error) []u8 {
 
 #! generate packages and shared C declarations in `options.destination`, or project ffi/ when empty.
 #! package names retain their spelling and accept identifier characters plus hyphens.
-#! `options.project` needs a build.hon/build.bro marker; standalone export additionally requires source/.
+#! `options.project` needs a build.hon/build.bro project-root marker.
 #! errors never authorize replacing handwritten or edited output. inputs are borrowed until return.
 #! generated declarations do not imply ownership, lifetime, callback threading or library initialization contracts.
 generate proc(allocator mem.Allocator, runtime io.Io, options Options) void ! Error {
     storage := storage_init(allocator)
     defer storage_deinit(&storage)
-    try generate_inner(&storage, runtime, options)
+    try generate_inner(&storage, runtime, options, false)
+}
+
+#! generates one isolated build binding; canonical record names depend only on their C origins.
+#! inputs are borrowed; all temporary storage is released before returning.
+generate_binding proc(allocator mem.Allocator, runtime io.Io, options Options) void ! Error {
+    if (options.destination.len == 0) return .invalid_options
+    storage := storage_init(allocator)
+    defer storage_deinit(&storage)
+    try generate_inner(&storage, runtime, options, true)
 }
 
 @hide:file
@@ -458,7 +467,7 @@ c_string_literal proc(storage @mut Storage, text []u8) []u8 ! Error {
 }
 
 @hide:file
-generate_inner proc(storage @mut Storage, runtime io.Io, options Options) void ! Error {
+generate_inner proc(storage @mut Storage, runtime io.Io, options Options, isolated bool) void ! Error {
     if (!package_name(options.name) or reserved_package(options.name)) return .invalid_options
     for (options.omit_prefix) |part| {
         if (!identifier(part)) return .invalid_options
@@ -466,11 +475,6 @@ generate_inner proc(storage @mut Storage, runtime io.Io, options Options) void !
     if (options.headers.len == 0 or options.target.len == 0 or (options.all and options.symbols.len != 0) or (!options.all and options.symbols.len == 0)) return .invalid_options
     if (!(prefix(options.target, "arm64-apple-") or prefix(options.target, "aarch64-apple-")) or (find(options.target, "macos") == null and find(options.target, "darwin") == null)) {
         try io.write_all(io.stderr(runtime), "translate-c: only Darwin arm64 targets are supported\n")
-        return .invalid_options
-    }
-    source_parts [2][]u8 :: [options.project, "/source"]
-    if (options.destination.len == 0 and try fs.kind(storage.allocator, try join(storage, source_parts[..])) != .directory) {
-        try io.write_all(io.stderr(runtime), "translate-c: --project must contain source/ (run honey init first)\n")
         return .invalid_options
     }
     honey_marker_parts [2][]u8 :: [options.project, "/build.hon"]
@@ -506,7 +510,7 @@ generate_inner proc(storage @mut Storage, runtime io.Io, options Options) void !
     defer arraylist.deinit(&json.nodes)
     # Clang owns all parsing, preprocessing, name lookup and C semantic checking.
     # We consume only its declarations and canonical type spellings, never C source.
-    context := try context_init(storage, runtime, &json, options, headers.items)
+    context := try context_init(storage, runtime, &json, options, headers.items, isolated)
     defer context_deinit(&context)
     context.input = unit.path
     context.unit_source = unit_source
@@ -569,6 +573,8 @@ Context :: struct {
     common arraylist.ArrayList(Entry)
     binding_origins arraylist.ArrayList(Entry)
     symbols arraylist.ArrayList(Entry)
+    record_labels arraylist.ArrayList(Entry)
+    isolated bool = false
     shared bool = false
     canonical bool = false
     defining_typedef []u8 = ""
@@ -579,12 +585,14 @@ Context :: struct {
     recipe []u8 = ""
 }
 @hide:file
-context_init proc(storage @mut Storage, runtime io.Io, json @Json, options Options, headers [][]u8) Context ! Error {
+context_init proc(storage @mut Storage, runtime io.Io, json @Json, options Options, headers [][]u8, isolated bool) Context ! Error {
     context := Context{
         storage = storage, runtime = runtime, json = json, options = options, headers = headers,
         declarations = arraylist.init(storage.allocator), bindings = arraylist.init(storage.allocator),
         common = arraylist.init(storage.allocator), symbols = arraylist.init(storage.allocator),
         binding_origins = arraylist.init(storage.allocator),
+        record_labels = arraylist.init(storage.allocator),
+        isolated = isolated,
     }
     errdefer context_deinit(&context)
     # Clang elides filenames relative to the preceding serialized source location,
@@ -617,7 +625,13 @@ context_init proc(storage @mut Storage, runtime io.Io, json @Json, options Optio
         context.declarations.items[index].record_label = label
         context.declarations.items[index].canonical_name = try escaped(storage, label)
     }
-    try assign_record_names(&context)
+    if (isolated) {
+        for context.declarations.items |declaration, index| {
+            if (!kind(json, declaration.node, "RecordDecl")) continue
+            context.declarations.items[index].canonical_name = try join(storage,
+                &["__honey_record_", try number(storage, hash(declaration.identity))])
+        }
+    } else try assign_record_names(&context)
     while true {
         collision := false
         for (context.declarations.items) |declaration| {
@@ -639,6 +653,7 @@ context_deinit proc(context @mut Context) void {
     arraylist.deinit(&context.common)
     arraylist.deinit(&context.binding_origins)
     arraylist.deinit(&context.symbols)
+    arraylist.deinit(&context.record_labels)
 }
 @hide:file
 collect_declaration proc(context @mut Context, node usize, file []u8) void ! Error {
@@ -1267,6 +1282,7 @@ select_all_item proc(context @mut Context, index ?usize, name, definition []u8) 
     isolated.common = arraylist.init(context.storage.allocator)
     isolated.binding_origins = arraylist.init(context.storage.allocator)
     isolated.symbols = arraylist.init(context.storage.allocator)
+    isolated.record_labels = arraylist.init(context.storage.allocator)
     defer context_deinit(&isolated)
     try arraylist.reserve(&isolated.declarations, context.declarations.items.len)
     for context.declarations.items |declaration| try arraylist.append(&isolated.declarations, declaration)
@@ -1291,6 +1307,7 @@ select_all_item proc(context @mut Context, index ?usize, name, definition []u8) 
     for isolated.common.items |entry| try entry_put(context, &context.common, entry.key, entry.text)
     for isolated.bindings.items |entry| try entry_put(context, &context.bindings, entry.key, entry.text)
     for isolated.symbols.items |entry| try entry_put(context, &context.symbols, entry.key, entry.text)
+    for isolated.record_labels.items |entry| try label_put(&context.record_labels, entry.key, entry.text)
 }
 @hide:file
 emit_pending proc(context @mut Context) void ! Error {
@@ -1324,6 +1341,8 @@ emit_declaration proc(context @mut Context, index usize) void ! Error {
         record_parts [4][]u8 :: ["# C record identity: ", try json_quote(context.storage, declaration.identity), "\n", try render_record(context, node, canonical)]
         text :: try join(context.storage, record_parts[..])
         try entry_put(context, &context.common, canonical, text)
+        if (context.isolated) try label_put(&context.record_labels, canonical,
+            try escaped(context.storage, declaration.record_label))
         if (name.len != 0) {
             public_name :: try record_public_name(context, index)
             explanation_parts [5][]u8 :: ["# C tag ", name, " is exported as ", public_name, " to avoid its ordinary C namespace.\n"]
@@ -2039,13 +2058,14 @@ entries_json proc(storage @mut Storage, entries []Entry) []u8 ! Error {
     return try retain_list(storage, &result)
 }
 @hide:file
-manifest proc(context @Context, name, source []u8, common, symbols []Entry) []u8 ! Error {
+manifest proc(context @Context, name, source []u8, common, symbols, labels []Entry) []u8 ! Error {
     package_recipe []u8 :: if (mem.eql(name, "__c_types")) "{\"generator\":\"honey shared C declarations format 2\",\"inputs\":\"sibling binding packages' .honey-cimport recipes\"}" else context.recipe
-    parts [13][]u8 :: [
+    parts [15][]u8 :: [
         "{\"generator\":\"honey-cimport-2\",\"name\":", try json_quote(context.storage, name),
         ",\"target\":", try json_quote(context.storage, context.options.target), ",\"source\":", try json_quote(context.storage, source),
         ",\"recipe\":", package_recipe, ",\"common\":", try entries_json(context.storage, common),
-        ",\"symbols\":", try entries_json(context.storage, symbols), "}\n",
+        ",\"symbols\":", try entries_json(context.storage, symbols),
+        ",\"record_labels\":", try entries_json(context.storage, labels), "}\n",
     ]
     return try join(context.storage, parts[..])
 }
@@ -2069,6 +2089,37 @@ source_text proc(storage @mut Storage, entries []Entry, common bool, namespace [
         }
     }
     return try retain_list(storage, &result)
+}
+
+@hide:file
+shared_source_text proc(storage @mut Storage, common, labels []Entry) []u8 ! Error {
+    if (labels.len == 0) return try source_text(storage, common, true, "")
+    entries := arraylist.init(Entry, storage.allocator)
+    defer arraylist.deinit(&entries)
+    for common |entry| try arraylist.append(&entries, entry)
+    for labels |label| {
+        ambiguous := false
+        for labels |other| {
+            if (mem.eql(label.text, other.text) and !mem.eql(label.key, other.key)) ambiguous = true
+        }
+        for common |entry| {
+            if (mem.eql(entry.key, label.text)) ambiguous = true
+        }
+        if (ambiguous) continue
+        try arraylist.append(&entries, Entry{
+            key = label.text, text = try join(storage, &[label.text, " :: alias ", label.key, "\n"]),
+        })
+    }
+    sort.sort(entry_before, entries.items)
+    return try source_text(storage, entries.items, true, "")
+}
+
+@hide:file
+label_put proc(labels @mut arraylist.ArrayList(Entry), canonical, label []u8) void ! Error {
+    for labels.items |entry| {
+        if (mem.eql(entry.key, canonical) and mem.eql(entry.text, label)) return
+    }
+    try arraylist.append(labels, Entry{ key = canonical, text = label })
 }
 @hide:file
 lstat c_func(path ?*c_char, result ?*mut c.Stat) c_int
@@ -2116,13 +2167,16 @@ preflight proc(context @Context, directory []u8, previous ?@Json) void ! Error {
     if (!mem.eql(actual, json_text(previous?, 1, "source"))) return .unsafe_output
 }
 @hide:file
-merge_manifest proc(context @Context, parsed @Json, common, symbols @mut arraylist.ArrayList(Entry)) void ! Error {
-    fields [2][]u8 :: ["common", "symbols"]
+merge_manifest proc(context @Context, parsed @Json, common, symbols, labels @mut arraylist.ArrayList(Entry)) void ! Error {
+    fields [3][]u8 :: ["common", "symbols", "record_labels"]
     for (fields) |field| {
         child := parsed.nodes.items[property(parsed, 1, field)].first
         while (child != 0) {
-            entries :: if (mem.eql(field, "common")) common else symbols
-            try entry_put(context, entries, json_text(parsed, child, "key"), json_text(parsed, child, "text"))
+            entries :: if (mem.eql(field, "common")) common else if (mem.eql(field, "symbols")) symbols else labels
+            key :: json_text(parsed, child, "key")
+            text :: json_text(parsed, child, "text")
+            if (mem.eql(field, "record_labels")) try label_put(labels, key, text)
+            else try entry_put(context, entries, key, text)
             child = parsed.nodes.items[child].next
         }
     }
@@ -2267,6 +2321,7 @@ check_companions proc(context @Context, directory, generated []u8) void ! Error 
             return .conflicting_declaration
         }
     }
+    if (context.isolated) return
     for parsed.sources.items |file| {
         path :: file.path
         tree :: ast.view(&parsed.builder, file.root)
@@ -2326,6 +2381,53 @@ check_companions proc(context @Context, directory, generated []u8) void ! Error 
     }
 }
 
+#! assembles shared declarations from the already translated packages in one private source view.
+#! all package companions must be staged first. no C translation is repeated.
+#! inputs are borrowed; all temporary storage is released before returning.
+merge_bindings proc(allocator mem.Allocator, runtime io.Io, options Options) void ! Error {
+    if (options.destination.len == 0) return .invalid_options
+    storage := storage_init(allocator)
+    defer storage_deinit(&storage)
+    try private_root(&storage, options.project, options.destination)
+    json := try json_parse(&storage, "{}")
+    defer arraylist.deinit(&json.nodes)
+    context := try context_init(&storage, runtime, &json, options, &[], false)
+    defer context_deinit(&context)
+    shared :: try join(&storage, &[options.destination, "/__c_types"])
+    previous := try read_manifest(&context, shared)
+    defer {
+        if previous |saved| {
+            parsed := saved
+            arraylist.deinit(&parsed.nodes)
+        }
+    }
+    if previous |saved| try preflight(&context, shared, &saved)
+    else try preflight(&context, shared, null)
+    try make_directory(&storage, shared)
+    directory := try fs.open_directory(allocator, options.destination)
+    defer fs.close_directory(&directory) catch |_| {}
+    while (try fs.next(&directory)) |entry| {
+        if (mem.eql(entry.name, "__c_types")) continue
+        if (entry.kind != .directory and entry.kind != .unknown) continue
+        package :: try join(&storage, &[options.destination, "/", entry.name])
+        parsed := (try read_manifest(&context, package)) orelse return .unsafe_output
+        defer arraylist.deinit(&parsed.nodes)
+        if (!mem.eql(json_text(&parsed, 1, "target"), options.target)) return .conflicting_declaration
+        try preflight(&context, package, &parsed)
+        try merge_manifest(&context, &parsed, &context.common, &context.symbols, &context.record_labels)
+        try check_companions(&context, package, json_text(&parsed, 1, "source"))
+    }
+    sort.sort(entry_before, context.common.items)
+    sort.sort(entry_before, context.symbols.items)
+    sort.sort(entry_before, context.record_labels.items)
+    source :: try shared_source_text(&storage, context.common.items, context.record_labels.items)
+    saved :: try manifest(&context, "__c_types", source, context.common.items, context.symbols.items, context.record_labels.items)
+    try check_companions(&context, shared, source)
+    try make_directory(&storage, shared)
+    try atomic_write(&storage, runtime, try join(&storage, &[shared, "/bindings.hon"]), source)
+    try atomic_write(&storage, runtime, try join(&storage, &[shared, "/.honey-cimport"]), saved)
+}
+
 @hide:file
 install proc(context @mut Context) void ! Error {
     storage :: context.storage
@@ -2368,6 +2470,8 @@ install proc(context @mut Context) void ! Error {
     defer arraylist.deinit(&merged_common)
     merged_symbols := arraylist.init(Entry, storage.allocator)
     defer arraylist.deinit(&merged_symbols)
+    merged_labels := arraylist.init(Entry, storage.allocator)
+    defer arraylist.deinit(&merged_labels)
     directory := try fs.open_directory(storage.allocator, root)
     defer fs.close_directory(&directory) catch |_| {}
     while (try fs.next(&directory)) |entry| {
@@ -2382,20 +2486,22 @@ install proc(context @mut Context) void ! Error {
                 try report(context, other_path, "binding target differs from this project's other generated C packages; use a separate project for another target")
                 return .conflicting_declaration
             }
-            try merge_manifest(context, &other, &merged_common, &merged_symbols)
+            try merge_manifest(context, &other, &merged_common, &merged_symbols, &merged_labels)
         }
     }
     for context.common.items |entry| try entry_put(context, &merged_common, entry.key, entry.text)
     for context.symbols.items |entry| try entry_put(context, &merged_symbols, entry.key, entry.text)
+    for context.record_labels.items |entry| try label_put(&merged_labels, entry.key, entry.text)
     sort.sort(entry_before, context.bindings.items)
     sort.sort(entry_before, context.common.items)
     sort.sort(entry_before, context.symbols.items)
     sort.sort(entry_before, merged_common.items)
     sort.sort(entry_before, merged_symbols.items)
+    sort.sort(entry_before, merged_labels.items)
     package_source :: try source_text(storage, context.bindings.items, false, context.namespace)
-    shared_source :: try source_text(storage, merged_common.items, true, context.namespace)
-    package_manifest :: try manifest(context, context.options.name, package_source, context.common.items, context.symbols.items)
-    shared_manifest :: try manifest(context, "__c_types", shared_source, merged_common.items, merged_symbols.items)
+    shared_source :: try shared_source_text(storage, merged_common.items, merged_labels.items)
+    package_manifest :: try manifest(context, context.options.name, package_source, context.common.items, context.symbols.items, context.record_labels.items)
+    shared_manifest :: try manifest(context, "__c_types", shared_source, merged_common.items, merged_symbols.items, merged_labels.items)
     try check_companions(context, package, package_source)
     try check_companions(context, shared, shared_source)
     # All collisions, ownership and modification checks finish before the first output write.

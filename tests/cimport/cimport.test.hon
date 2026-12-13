@@ -325,7 +325,7 @@ omitted_target_uses_project_configuration_and_override_preserves_validation test
     root :: try support.path(&context, context.temporary, "project")
     created :: try support.run(&context, &[context.compiler, "new", root], {})
     try support.expect_result(&context, created, 0, "", "")
-    config :: try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\", libraries = &[\"not_installed\"], linkage = .static })\n}\n")
+    config :: try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"15.0\" } })\n_ = try build.executable(b, { name = \"app\", default = true, source = try build.source(b, { name = \"app\", root = build.tree(\"source\"), native = { libraries = &[\"not_installed\"], linkage = .static } }) })\n}\n")
     header :: try support.put(&context, root, "version.h", "#if __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ == 150000\ntypedef long Version;\n#else\ntypedef int Version;\n#endif\n")
     source :: try support.put(&context, root, "source/main.hon", "binding :: import \"@ffi/versioned\"\nmain proc() i32 { return i32(sizeof!(binding.Version)) }\n")
     for ([false, true]) |override| {
@@ -355,7 +355,7 @@ omitted_target_uses_project_configuration_and_override_preserves_validation test
     ]
     for graphs |graph| {
         try support.write(&context, config, try support.concat(&context, &[
-            "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n",
+            "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"15.0\" } })\n",
             graph, "}\n",
         ]))
         translated :: try support.run(&context, &[context.compiler, "translate-c", "versioned", "--project", root, "--header", header, "--all"], {})
@@ -611,9 +611,10 @@ explicit_prefix_omission_preserves_c_linkage test {
     config :: try support.put(&context, project, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    _ = try build.executable(b, { name = "app", default = true, source = "source" })
+        `    src :: try build.source(b, { name = "app", root = build.tree("source") })
+        `    app :: try build.executable(b, { name = "app", default = true, source = src })
+        `    try build.install(b, { executable = app, default = true, version = "prefix-check" })
         `}
-        `installation :: build.InstallConfig{ version = "prefix-check" }
         `
     )
     header :: try support.put(&context, project, "prefix.h",
@@ -680,7 +681,7 @@ explicit_prefix_omission_preserves_c_linkage test {
     try support.expect(&context, hidden.status == 1, "original C function remained publicly accessible")
     renamed_selection :: try translate(&context, project, "short", header, &["move"])
     try support.expect(&context, renamed_selection.status == 1 and mem.eql(bindings, try support.read(&context, bindings_path)), "--symbol stopped selecting original C names or failure modified bindings")
-    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n")
+    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"15.0\" } })\n_ = try build.executable(b, { name = \"app\", default = true, source = try build.source(b, { name = \"app\", root = build.tree(\"source\") }) })\n}\n")
     changed :: try translate_omitting(&context, project, "short", header, selections[..], &["ns_n"])
     try support.expect_result(&context, changed, 0, "", "")
     try support.expect(&context, support.contains(try support.read(&context, bindings_path), "s_ONCE c_int :: 3") and support.contains(try support.read(&context, recipe_path), "\"omit_prefix\":[\"ns_n\"]"), "changing prefix did not regenerate the public API and recipe")
@@ -689,7 +690,7 @@ explicit_prefix_omission_preserves_c_linkage test {
     default_project :: try support.path(&context, context.temporary, "default_project")
     initialized :: try support.run(&context, &[context.compiler, "new", default_project], {})
     try support.expect_result(&context, initialized, 0, "", "")
-    _ = try support.put(&context, default_project, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.set_target(b, { macos_deployment_target = \"15.0\" })\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n")
+    _ = try support.put(&context, default_project, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\ntry build.project(b, { target = { macos_deployment_target = \"15.0\" } })\n_ = try build.executable(b, { name = \"app\", default = true, source = try build.source(b, { name = \"app\", root = build.tree(\"source\") }) })\n}\n")
     implicit :: try support.run(&context, &[context.compiler, "translate-c", "short-lib", "--project", default_project, "--header", header, "--symbol", "ns_TARGET", "--omit-prefix", "ns_"], {})
     try support.expect_result(&context, implicit, 0, "", "")
     try support.expect(&context, support.contains(try support.read(&context, try support.path(&context, default_project, "ffi/short-lib/bindings.hon")), "TARGET c_int :: 15"), "project target or explicit prefix was ignored for a hyphenated package")
@@ -704,7 +705,7 @@ prefix_name_failures_preserve_previous_outputs test {
     project :: try support.path(&context, context.temporary, "project")
     created :: try support.run(&context, &[context.compiler, "new", project], {})
     try support.expect_result(&context, created, 0, "", "")
-    _ = try support.put(&context, project, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n")
+    _ = try support.put(&context, project, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"app\", default = true, source = try build.source(b, { name = \"app\", root = build.tree(\"source\") }) })\n}\n")
     header :: try support.put(&context, project, "prefix.h", "extern int ns_ok(void);\n")
     generated :: try translate_omitting(&context, project, "short", header, &["ns_ok"], &["ns_", "NS_"])
     try support.expect_result(&context, generated, 0, "", "")
@@ -768,7 +769,7 @@ private_binding_view_preserves_companions_and_project_imports test {
         `configure proc(b @mut build.Context) void ! build.Error {
         `    first :: try build.translate_c(b, { name = "first", headers = &[build.file("shared.h")], selection = .symbols{&["Shared"]} })
         `    second :: try build.translate_c(b, { name = "second", headers = &[build.file("shared.h")], selection = .symbols{&["Shared", "BONUS"]} })
-        `    _ = try build.executable(b, { name = "app", default = true, source = "src", bindings = &[first, second] })
+        `    _ = try build.executable(b, { name = "app", default = true, source = try build.source(b, { name = "app", root = build.tree("src"), bindings = &[first, second] }) })
         `}
         `
     )
@@ -844,9 +845,9 @@ private_and_standalone_c_types_keep_their_own_abi test {
     _ = try support.put(&context, project, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    try build.set_target(b, { macos_deployment_target = "11.0" })
+        `    try build.project(b, { target = { macos_deployment_target = "11.0" } })
         `    api :: try build.translate_c(b, { name = "api", headers = &[build.file("packet.h")], selection = .all{} })
-        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[api] })
+        `    _ = try build.executable(b, { name = "app", default = true, source = try build.source(b, { name = "app", root = build.tree("source"), bindings = &[api] }) })
         `}
         `
     )
@@ -893,7 +894,7 @@ implicit_companion_imports_precede_generated_packages test {
         `configure proc(b @mut build.Context) void ! build.Error {
         `    first :: try build.translate_c(b, { name = "first", headers = &[build.file("first.h")], selection = .all{} })
         `    later :: try build.translate_c(b, { name = "later-sibling", headers = &[build.file("later.h")], selection = .all{} })
-        `    _ = try build.executable(b, { name = "app", default = true, source = "source", bindings = &[first, later] })
+        `    _ = try build.executable(b, { name = "app", default = true, source = try build.source(b, { name = "app", root = build.tree("source"), bindings = &[first, later] }) })
         `}
         `
     )
@@ -914,8 +915,8 @@ companion_collisions_use_real_file_and_package_scopes test {
     _ = try support.put(&context, project, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    try build.set_target(b, { macos_deployment_target = "11.0" })
-        `    _ = try build.executable(b, { name = "app", default = true, source = "source" })
+        `    try build.project(b, { target = { macos_deployment_target = "11.0" } })
+        `    _ = try build.executable(b, { name = "app", default = true, source = try build.source(b, { name = "app", root = build.tree("source") }) })
         `}
         `
     )

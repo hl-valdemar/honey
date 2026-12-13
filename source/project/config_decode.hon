@@ -13,7 +13,7 @@ GraphDecode :: struct {
     kinds []u8
     indices []usize
     starts [3]usize
-    counts [3]usize
+    counts [5]usize
 }
 
 @hide
@@ -87,18 +87,21 @@ read_identity proc(module @ir.Module, outcome @interpreter.Outcome, graph @Graph
     owner :: interpreter.evaluation_pointer(outcome, module, ir.aggregate_item(module, value, 0)) orelse return .invalid_config
     index :: ir.aggregate_item(module, value, 1)
     kind :: ir.aggregate_item(module, value, 2)
-    if (owner.identity != graph.owner.identity or owner.byte_offset != graph.owner.byte_offset
+    if (
+        owner.identity != graph.owner.identity or owner.byte_offset != graph.owner.byte_offset
         or index.uninitialized or index.type != .usize
-        or kind.uninitialized or kind.data.unsigned > 2) return .invalid_config
+        or kind.uninitialized or kind.data.unsigned > 4
+    ) return .invalid_config
     tag :: usize(kind.data.unsigned)
-    if (rem!(index.data.unsigned, u64(3)) != u64(tag)) return .invalid_config
-    ordinal :: divtrunc!(index.data.unsigned, u64(3))
+    if (expected) |required| {
+        if (required != u8(tag)) return .invalid_config
+    } else if (tag >= 3) return .invalid_config
+    if (rem!(index.data.unsigned, u64(5)) != u64(tag)) return .invalid_config
+    ordinal :: divtrunc!(index.data.unsigned, u64(5))
     if (ordinal >= u64(graph.counts[tag])) return .invalid_config
+    if (tag >= 3) return usize(ordinal)
     node :: graph.indices[graph.starts[tag] + usize(ordinal)]
     if (graph.kinds[node] != u8(tag)) return .invalid_config
-    if (expected) |required| {
-        if (required != graph.kinds[node]) return .invalid_config
-    }
     return node
 }
 
@@ -209,36 +212,59 @@ read_target proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @
 }
 
 @hide:file
-read_executable proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value) ExecutableConfig ! Error {
-    if (!record_fields(module, value, 12)) return .invalid_config
-    source :: try read_text(config, module, outcome, ir.aggregate_item(module, value, 2))
-    if (source.len == 0) {
-        try io.write_all(io.stderr(runtime), "honey build: executable.source must be nonempty\n")
-        return .invalid_config
-    }
-    references :: try config_slice(module, ir.aggregate_item(module, value, 3))
-    bindings :: try config_allocate(usize, config, references.count)
-    for bindings |@binding, index| {
+read_handle proc(module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value, kind u8) usize ! Error {
+    if (!record_fields(module, value, 1)) return .invalid_config
+    return try read_identity(module, outcome, graph, ir.aggregate_item(module, value, 0), kind)
+}
+
+@hide:file
+read_handles proc(config @mut Config, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value, kind u8) []mut usize ! Error {
+    references :: try config_slice(module, value)
+    result :: try config_allocate(usize, config, references.count)
+    for result |@entry, index| {
         item :: try config_element(config.allocator, module, outcome, references, index)
         defer mem.free(config.allocator, item.storage)
-        if (!record_fields(module, item.value, 1)) return .invalid_config
-        binding^ = try read_identity(module, outcome, graph, ir.aggregate_item(module, item.value, 0), u8(2))
+        entry^ = try read_handle(module, outcome, graph, item.value, kind)
     }
-    libraries :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 4), false, false)
+    return result
+}
+
+@hide:file
+read_source proc(config @mut Config, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value) SourceConfig ! Error {
+    if (!record_fields(module, value, 4)) return .invalid_config
+    name :: try read_text(config, module, outcome, ir.aggregate_item(module, value, 0))
+    if (!valid_name(name)) return .invalid_config
+    root :: try read_ref(config, module, outcome, graph, ir.aggregate_item(module, value, 1))
+    bindings :: try read_handles(config, module, outcome, graph, ir.aggregate_item(module, value, 2), 2)
+    native :: ir.aggregate_item(module, value, 3)
+    if (!record_fields(module, native, 9)) return .invalid_config
+    libraries :: try read_texts(config, module, outcome, ir.aggregate_item(module, native, 0), false, false)
     for libraries |library| { if (!valid_name(library)) return .invalid_config }
-    lib_paths :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 5), true, false)
-    includes :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 6), true, false)
-    defines :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 7), false, false)
-    links :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 8), false, false)
-    frameworks :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 9), false, false)
-    rpaths :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 10), false, false)
-    linkage :: ir.aggregate_item(module, value, 11)
+    lib_paths :: try read_refs(config, module, outcome, graph, ir.aggregate_item(module, native, 1))
+    includes :: try read_refs(config, module, outcome, graph, ir.aggregate_item(module, native, 2))
+    defines :: try read_texts(config, module, outcome, ir.aggregate_item(module, native, 3), false, false)
+    inputs :: try read_refs(config, module, outcome, graph, ir.aggregate_item(module, native, 4))
+    flags :: try read_texts(config, module, outcome, ir.aggregate_item(module, native, 5), false, false)
+    frameworks :: try read_texts(config, module, outcome, ir.aggregate_item(module, native, 6), false, false)
+    rpaths :: try read_texts(config, module, outcome, ir.aggregate_item(module, native, 7), false, false)
+    linkage :: ir.aggregate_item(module, native, 8)
     if (linkage.uninitialized or linkage.data.unsigned > 2) return .invalid_config
-    return ExecutableConfig{
-        source = try config_path(config, source), target = config.target, bindings = bindings,
-        libraries = libraries, lib_paths = lib_paths, includes = includes, defines = defines,
-        links = links, frameworks = frameworks, rpaths = rpaths, linkage = u8(linkage.data.unsigned),
+    return SourceConfig{
+        name = name, root = root, bindings = bindings,
+        native = NativeConfig{
+            libraries = libraries, lib_paths = lib_paths, includes = includes, defines = defines,
+            inputs = inputs, flags = flags, frameworks = frameworks, rpaths = rpaths,
+            linkage = u8(linkage.data.unsigned),
+        },
     }
+}
+
+@hide:file
+read_executable proc(config @mut Config, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value) ExecutableConfig ! Error {
+    if (!record_fields(module, value, 4)) return .invalid_config
+    source :: try read_handle(module, outcome, graph, ir.aggregate_item(module, value, 2), 3)
+    checks :: try read_handles(config, module, outcome, graph, ir.aggregate_item(module, value, 3), 4)
+    return ExecutableConfig{ source = source, checks = checks }
 }
 
 @hide:file
@@ -269,7 +295,7 @@ reserved_binding_name proc(name []u8) bool {
 
 @hide:file
 read_translation proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value, name []u8) TranslationConfig ! Error {
-    if (!record_fields(module, value, 9)) return .invalid_config
+    if (!record_fields(module, value, 7)) return .invalid_config
     if (!valid_identifier(name, true) or reserved_binding_name(name)) {
         try io.write_all(io.stderr(runtime), "honey build: translate_c.name must be a non-reserved binding package name\n")
         return .invalid_config
@@ -306,15 +332,9 @@ read_translation proc(config @mut Config, runtime io.Io, module @ir.Module, outc
     }
     includes :: try read_refs(config, module, outcome, graph, ir.aggregate_item(module, value, 5))
     defines :: try read_texts(config, module, outcome, ir.aggregate_item(module, value, 6), false, false)
-    clang :: try read_text(config, module, outcome, ir.aggregate_item(module, value, 7))
-    sysroot :: try read_text(config, module, outcome, ir.aggregate_item(module, value, 8))
-    if (clang.len == 0) {
-        try io.write_all(io.stderr(runtime), "honey build: translate_c.clang must be nonempty\n")
-        return .invalid_config
-    }
     return TranslationConfig{
         headers = headers, all = all, symbols = symbols, includes = includes,
-        defines = defines, omit_prefix = omit_prefix, clang = clang, sysroot = sysroot,
+        defines = defines, omit_prefix = omit_prefix,
     }
 }
 
@@ -329,11 +349,12 @@ node_kind proc(module @ir.Module, value ir.Value) u8 ! Error {
 
 @hide:file
 read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @interpreter.Outcome, value ir.Value) void ! Error {
-    if (!record_fields(module, value, 4)) return .invalid_config
+    if (!record_fields(module, value, 7)) return .invalid_config
     owner :: interpreter.evaluation_pointer(outcome, module, ir.aggregate_item(module, value, 0)) orelse return .invalid_config
     nodes :: try config_slice(module, ir.aggregate_item(module, value, 1))
-    checks :: try config_slice(module, ir.aggregate_item(module, value, 2))
-    config.target = try read_target(config, runtime, module, outcome, ir.aggregate_item(module, value, 3))
+    sources :: try config_slice(module, ir.aggregate_item(module, value, 2))
+    checks :: try config_slice(module, ir.aggregate_item(module, value, 3))
+    installations :: try config_slice(module, ir.aggregate_item(module, value, 4))
     kinds :: try mem.alloc(u8, config.allocator, nodes.count)
     defer mem.free(config.allocator, kinds)
     config.artifacts = try config_allocate(ArtifactConfig, config, nodes.count)
@@ -345,7 +366,7 @@ read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @i
         kinds[index] = kind
         kind_counts[usize(kind)] += 1
         definition :: ir.aggregate_item(module, item.value, usize(kind))
-        expected :: match kind { 0: usize(12), 1: usize(5), else: usize(9) }
+        expected :: match kind { 0: usize(4), 1: usize(5), else: usize(7) }
         if (!record_fields(module, definition, expected)) return .invalid_config
         name :: try read_text(config, module, outcome, ir.aggregate_item(module, definition, 0))
         if (!valid_name(name)) {
@@ -373,14 +394,23 @@ read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @i
     }
     graph :: GraphDecode{
         owner = owner, kinds = kinds, indices = indices, starts = starts,
-        counts = [kind_counts[0], kind_counts[1], kind_counts[2]],
+        counts = [kind_counts[0], kind_counts[1], kind_counts[2], sources.count, checks.count],
+    }
+    config.sources = try config_allocate(SourceConfig, config, sources.count)
+    for config.sources |@entry, index| {
+        item :: try config_element(config.allocator, module, outcome, sources, index)
+        defer mem.free(config.allocator, item.storage)
+        entry^ = try read_source(config, module, outcome, &graph, item.value)
+        for config.sources[..index] |previous| {
+            if (mem.eql(previous.name, entry.name)) return plan_failure(runtime, entry.name, "duplicate source name")
+        }
     }
     for config.artifacts |@entry, index| {
         item :: try config_element(config.allocator, module, outcome, nodes, index)
         defer mem.free(config.allocator, item.storage)
         definition :: ir.aggregate_item(module, item.value, usize(kinds[index]))
         if (kinds[index] == 0) {
-            entry.producer = .executable{try read_executable(config, runtime, module, outcome, &graph, definition)}
+            entry.producer = .executable{try read_executable(config, module, outcome, &graph, definition)}
         } else if (kinds[index] == 1) {
             spec :: try read_command(config, runtime, module, outcome, &graph, ir.aggregate_item(module, definition, 2))
             inputs :: try read_refs(config, module, outcome, &graph, ir.aggregate_item(module, definition, 3))
@@ -394,28 +424,75 @@ read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @i
     for config.checks |@entry, index| {
         item :: try config_element(config.allocator, module, outcome, checks, index)
         defer mem.free(config.allocator, item.storage)
-        if (!record_fields(module, item.value, 3)) return .invalid_config
-        name :: try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 0))
-        spec :: try read_command(config, runtime, module, outcome, &graph, ir.aggregate_item(module, item.value, 1))
-        inputs :: try read_refs(config, module, outcome, &graph, ir.aggregate_item(module, item.value, 2))
-        entry^ = CheckConfig{ name = name, command = spec, inputs = inputs }
+        kind :: try node_kind(module, item.value)
+        definition :: ir.aggregate_item(module, item.value, usize(kind))
+        expected :: if (kind == 1) usize(4) else if (kind == 0) usize(3) else usize(2)
+        if (!record_fields(module, definition, expected)) return .invalid_config
+        entry.name = try read_text(config, module, outcome, ir.aggregate_item(module, definition, 0))
+        if (!valid_name(entry.name)) return .invalid_config
+        if (kind == 0) {
+            spec :: try read_command(config, runtime, module, outcome, &graph, ir.aggregate_item(module, definition, 1))
+            inputs :: try read_refs(config, module, outcome, &graph, ir.aggregate_item(module, definition, 2))
+            entry.producer = .command{CommandCheckConfig{ command = spec, inputs = inputs }}
+        } else {
+            source :: try read_handle(module, outcome, &graph, ir.aggregate_item(module, definition, 1), 3)
+            if (kind == 1) {
+                rules :: ir.aggregate_item(module, definition, 2)
+                if (!record_fields(module, rules, 1)) return .invalid_config
+                redundant :: try read_bool(ir.aggregate_item(module, rules, 0))
+                violations :: ir.aggregate_item(module, definition, 3)
+                if (violations.uninitialized or violations.data.unsigned > 1) return .invalid_config
+                entry.producer = .lint{LintCheckConfig{
+                    source = source, redundant_capture_parens = redundant, report = violations.data.unsigned == 1,
+                }}
+            } else entry.producer = .tests{TestCheckConfig{ source = source }}
+        }
     }
+    config.installations = try config_allocate(InstallationConfig, config, installations.count)
+    for config.installations |@entry, index| {
+        item :: try config_element(config.allocator, module, outcome, installations, index)
+        defer mem.free(config.allocator, item.storage)
+        if (!record_fields(module, item.value, 4)) return .invalid_config
+        executable :: try read_handle(module, outcome, &graph, ir.aggregate_item(module, item.value, 0), 0)
+        is_default :: try read_bool(ir.aggregate_item(module, item.value, 1))
+        recipe_version :: try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 2))
+        bootstrap :: ir.aggregate_item(module, item.value, 3)
+        if (!record_fields(module, bootstrap, 2) or !module.arrays.items[usize(bootstrap.array_type)].is_union) return .invalid_config
+        compiler ?BuildTool := null
+        if (ir.union_active(module, bootstrap, 1)) {
+            compiler = try read_tool(config, module, outcome, &graph, ir.aggregate_item(module, bootstrap, 1))
+        } else if (!ir.union_active(module, bootstrap, 0)) return .invalid_config
+        for config.installations[..index] |previous| {
+            if (previous.executable == executable) return plan_failure(runtime, config.artifacts[executable].name, "duplicate installation recipe")
+        }
+        if (is_default) {
+            if (config.default_installation != null) return plan_failure(runtime, "installations", "multiple default installations")
+            config.default_installation = index
+        }
+        entry^ = InstallationConfig{ executable = executable, default = is_default, version = recipe_version, bootstrap = compiler }
+    }
+    project :: ir.aggregate_item(module, value, 5)
+    if (!record_fields(module, project, 2)) return .invalid_config
+    target :: ir.aggregate_item(module, project, 0)
+    if (!record_fields(module, target, 1)) return .invalid_config
+    config.target = try read_target(config, runtime, module, outcome, ir.aggregate_item(module, target, 0))
+    tools :: ir.aggregate_item(module, project, 1)
+    if (!record_fields(module, tools, 2)) return .invalid_config
+    config.compiler_tool = try read_tool(config, module, outcome, &graph, ir.aggregate_item(module, tools, 0))
+    sysroot :: ir.aggregate_item(module, tools, 1)
+    if (!record_fields(module, sysroot, 2)) return .invalid_config
+    if (try read_bool(ir.aggregate_item(module, sysroot, 0))) {
+        config.sysroot = try read_ref(config, module, outcome, &graph, ir.aggregate_item(module, sysroot, 1))
+    }
+    config.project_declared = try read_bool(ir.aggregate_item(module, value, 6))
 }
 
 @hide
 decode_snapshot proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @interpreter.Outcome) void ! Error {
     value :: outcome.value
-    if (!record_fields(module, value, 8)) return .invalid_config
-    try config_evaluation_failure(runtime, ir.aggregate_item(module, value, 6))
-    config.install_version = try read_text(config, module, outcome, ir.aggregate_item(module, value, 0))
-    config.install_self_hosted = try read_bool(ir.aggregate_item(module, value, 1))
-    bootstrap :: try read_text(config, module, outcome, ir.aggregate_item(module, value, 2))
-    if (bootstrap.len != 0) config.install_bootstrap = try config_path(config, bootstrap)
-    config.lint.on_build = try read_bool(ir.aggregate_item(module, value, 3))
-    config.lint.fail_on_violation = try read_bool(ir.aggregate_item(module, value, 4))
-    config.lint.redundant_capture_parens = try read_bool(ir.aggregate_item(module, value, 5))
-    graphs :: try config_slice(module, ir.aggregate_item(module, value, 7))
-    if (graphs.count == 0) return
+    if (!record_fields(module, value, 2)) return .invalid_config
+    try config_evaluation_failure(runtime, ir.aggregate_item(module, value, 0))
+    graphs :: try config_slice(module, ir.aggregate_item(module, value, 1))
     if (graphs.count != 1) return .invalid_config
     graph :: try config_element(config.allocator, module, outcome, graphs, 0)
     defer mem.free(config.allocator, graph.storage)

@@ -18,14 +18,46 @@ installation_preserves_bootstrap_and_recovers_from_failed_upgrades test {
             try support.path(&context, context.root, package),
             try support.path(&context, checkout, package), true)
     }
-    configuration :: try support.read(&context, try support.path(&context, context.root, "build.hon"))
-    _ = try support.put(&context, checkout, "native/bootstrap.h", "enum { BOOTSTRAP_MARKER = 42 };\n")
-    with_bindings :: try support.replace(&context, configuration,
-        "    honey :: try build.executable(b, {",
-        "    bootstrap_bindings :: try build.translate_c(b, { name = \"bootstrap_bindings\", headers = &[build.file(\"native/bootstrap.h\")], selection = .all{} })\n    honey :: try build.executable(b, {")
-    with_dependencies :: try support.replace(&context, with_bindings, "source = \"source\",", "source = \"source\", bindings = &[bootstrap_bindings],")
-    _ = try support.put(&context, checkout, "build.hon",
-        try support.replace(&context, with_dependencies, "name = \"honey\"", "name = \"honey-stage1\""))
+    _ = try support.put(&context, checkout, "native/dependency.h", "enum { NATIVE_MARKER = 42 };\n")
+    native_llvm :: "define i32 @snapshot_native_marker() {\nentry:\n    ret i32 42\n}\n"
+    native_input :: try support.put(&context, checkout, "stage1.ll", native_llvm)
+    _ = try support.put(&context, checkout, "ffi/__c_types/vendored.hon", "VendoredRecord :: c_struct { value c_int }\n")
+    _ = try support.put(&context, checkout, "ffi/vendored/vendored.hon", "vendored__c_types :: import \"@ffi/__c_types\"\nVendoredRecord :: alias vendored__c_types.VendoredRecord\n")
+    shared :: try support.path(&context, context.temporary, "external shared package")
+    _ = try support.put(&context, shared, "shared.hon", "answer proc() c_int { return 42 }\n")
+    try support.symlink(&context, shared, try support.path(&context, checkout, "shared"))
+    _ = try support.put(&context, checkout, "producer.sh",
+        `set -eu
+        `test ! -e "$0.count"
+        `printf '1\n' > "$0.count"
+        `cp -R "$2/." "$1/"
+        `printf 'enum { BOOTSTRAP_MARKER = 42 };\ntypedef struct BootstrapRecord { int value; } BootstrapRecord;\nint bootstrap_test(void);\n' > "$1/bootstrap.h"
+        `printf 'import "@ffi/bootstrap_bindings"\nimport "@ffi/vendored"\nshared :: import "@shared"\nbootstrap_marker :: bootstrap_bindings.BOOTSTRAP_MARKER\nsnapshot_native_marker c_func() c_int\nbootstrap_records proc() bool {\n    private :: bootstrap_bindings.BootstrapRecord{ value = 40 }\n    ordinary :: vendored.VendoredRecord{ value = 2 }\n    return private.value + ordinary.value == shared.answer()\n}\n' > "$1/bootstrap_marker.hon"
+        `printf 'import "@std/testing"\nimport "@ffi/bootstrap_bindings"\nbootstrap_binding test {\n    try testing.expect(bootstrap_marker == 42)\n    try testing.expect(bootstrap_bindings.bootstrap_test() == 42)\n    try testing.expect(bootstrap_records())\n    try testing.expect(snapshot_native_marker() == 42)\n}\n' > "$1/bootstrap_marker.test.hon"
+        `printf '#include "bootstrap.h"\n#include "dependency.h"\n#include <stdio.h>\n#include <stdlib.h>\nint bootstrap_test(void) { FILE *f = fopen(getenv("INSTALL_TEST_MARKER"), "w"); if (!f) return -1; fputs("tested\\n", f); fclose(f); return NATIVE_MARKER; }\n' > "$1/bootstrap.c"
+        `
+    )
+    _ = try support.put(&context, checkout, "unrelated/failure.test.hon", "import \"@std/testing\"\nunrelated_failure test { try testing.expect(false) }\n")
+    build_file :: try support.put(&context, checkout, "build.hon",
+        `import "@std/build"
+        `version proc() []u8 { return "selfhost-fixture" }
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    generated :: try build.generate(b, {
+        `        name = "compiler-source", outputs = &["bootstrap_marker.hon", "bootstrap_marker.test.hon", "bootstrap.h", "bootstrap.c"],
+        `        inputs = &[build.tree("source"), build.file("producer.sh")],
+        `        command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("producer.sh")), build.destination(), build.path(build.tree("source"))] },
+        `    })
+        `    bindings :: try build.translate_c(b, { name = "bootstrap_bindings", headers = &[build.output(generated, "bootstrap.h")], selection = .all{} })
+        `    src :: try build.source(b, { name = "compiler", root = build.artifact(generated), bindings = &[bindings], native = { includes = &[build.tree("native")], inputs = &[build.output(generated, "bootstrap.c"), build.file("stage1.ll")] } })
+        `    unrelated :: try build.source(b, { name = "unrelated", root = build.tree("unrelated") })
+        `    _ = try build.test_suite(b, { name = "unrelated-failure", source = unrelated })
+        `    _ = try build.check(b, { name = "unrelated-command", command = { tool = build.external("/usr/bin/false") } })
+        `    compiler :: try build.executable(b, { name = "honey-stage1", source = src })
+        `    _ = try build.generate(b, { name = "default-files", default = true, outputs = &["unused"], command = { tool = build.external("must-not-run-during-install") } })
+        `    try build.install(b, { executable = compiler, default = true, version = version(), bootstrap = .self_hosted{build.external("false")} })
+        `}
+        `
+    )
     prefix :: try support.path(&context, context.temporary, "user prefix")
     prefix_environment :: try support.concat(&context, &["PREFIX=", prefix])
     bootstrap_environment :: try support.concat(&context, &["BOOTSTRAP=", context.compiler])
@@ -33,12 +65,28 @@ installation_preserves_bootstrap_and_recovers_from_failed_upgrades test {
     previous :: try support.path(&context, prefix, "opt/honey-stage1/previous")
     original :: try support.run(&context, &["cksum", context.compiler], {})
     try support.expect(&context, original.status == 0, original.stderr)
-    first_install :: try support.run(&context, &["/usr/bin/env", prefix_environment, bootstrap_environment, context.compiler, "install", checkout], { timeout_seconds = 300 })
+    producer_count :: try support.path(&context, checkout, "producer.sh.count")
+    test_marker :: try support.path(&context, context.temporary, "selected-source-tested")
+    test_environment :: try support.concat(&context, &["INSTALL_TEST_MARKER=", test_marker])
+    first_install :: try support.run(&context, &["/usr/bin/env", prefix_environment, bootstrap_environment, test_environment, context.compiler, "install", checkout], { timeout_seconds = 300 })
     if (first_install.status != 0) try support.expect(&context, false, try support.concat(&context, &[first_install.stdout, first_install.stderr]))
+    try support.expect(&context, mem.eql(try support.read(&context, producer_count), "1\n"), "installation prepares the selected generated source and native input once")
+    try support.expect(&context, mem.eql(try support.read(&context, test_marker), "tested\n"), "self-host validation runs selected source tests without a registered suite")
+    private_bindings :: try support.path(&context, checkout, "ffi/bootstrap_bindings")
+    try support.expect(&context, try fs.kind(context.allocator, private_bindings) == .missing, "installation keeps translated bindings private")
+    reset :: try support.run(&context, &["/bin/rm", producer_count, test_marker], {})
+    try support.expect_result(&context, reset, 0, "", "")
+    external_source :: try support.path(&context, context.temporary, "external compiler")
+    try support.copy_tree(&context, try support.path(&context, checkout, "build/compiler-source"), external_source, false)
+    _ = try support.put(&context, external_source, "build.hon", "")
+    try support.write(&context, build_file, try support.replace(&context, try support.read(&context, build_file),
+        "root = build.artifact(generated)", "root = build.tree(\"../external compiler\")"))
     first :: try active_target(&context, launcher)
     second_bootstrap :: try support.concat(&context, &["BOOTSTRAP=", launcher])
-    upgraded :: try support.run(&context, &["/usr/bin/env", prefix_environment, second_bootstrap, launcher, "install", checkout], { timeout_seconds = 300 })
+    upgraded :: try support.run(&context, &["/usr/bin/env", prefix_environment, second_bootstrap, test_environment, launcher, "install", checkout], { timeout_seconds = 300 })
     if (upgraded.status != 0) try support.expect(&context, false, try support.concat(&context, &[upgraded.stdout, upgraded.stderr]))
+    try support.expect(&context, mem.eql(try support.read(&context, producer_count), "1\n") and mem.eql(try support.read(&context, test_marker), "tested\n"), "upgrade freezes an external source with its own build marker, configured imports, and one prepared generation")
+    try support.expect(&context, mem.eql(try support.read(&context, native_input), native_llvm), "self-hosting preserves the declared project-root stage1.ll input")
     second :: try active_target(&context, launcher)
     try support.expect(&context, !mem.eql(first, second) and try fs.kind(context.allocator, first) == .file, "upgrade keeps the previous compiler in a separate installation")
     try support.expect(&context, mem.eql(try active_target(&context, previous), first), "upgrade records the previous installation")
@@ -57,7 +105,18 @@ installation_preserves_bootstrap_and_recovers_from_failed_upgrades test {
     executable :: try support.path(&context, project, "build/app")
     ran :: try support.run(&context, &[executable], {})
     try support.expect_result(&context, ran, 0, "", "")
-    installed_project :: try support.run(&context, &["/usr/bin/env", prefix_environment, launcher, "install", project], { cwd = context.temporary, timeout_seconds = 300 })
+    unregistered :: try support.run(&context, &["/usr/bin/env", prefix_environment, launcher, "install", project], { cwd = context.temporary })
+    try support.expect(&context, unregistered.status == 2, "new projects do not implicitly register installation")
+    _ = try support.put(&context, project, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "app", root = build.tree("source") })
+        `    app :: try build.executable(b, { name = "app", source = src, default = true })
+        `    try build.install(b, { executable = app, default = true })
+        `}
+        `
+    )
+    installed_project :: try support.run(&context, &["/usr/bin/env", prefix_environment, launcher, "install", "--project", project], { cwd = context.temporary, timeout_seconds = 300 })
     try support.expect(&context, installed_project.status == 0, installed_project.stderr)
     installed_application :: try support.path(&context, prefix, "bin/app")
     ran_installed :: try support.run(&context, &[installed_application], {})
@@ -85,25 +144,37 @@ project_install_builds_upgrades_and_rolls_back test {
     try support.expect_result(&context, created, 0, "", "")
     build_file :: try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `configure proc(b @mut build.Context) void ! build.Error { _ = try build.executable(b, { name = "installed-app", default = true, source = "source" }) }
-        `settings proc() build.InstallConfig { return build.InstallConfig{ version = "0.3.0-dev" } }
-        `installation :: $settings()
+        `version proc() []u8 { return "0.3.0-dev" }
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "app", root = build.tree("source") })
+        `    app :: try build.executable(b, { name = "installed-app", default = true, source = src })
+        `    try build.install(b, { executable = app, version = version() })
+        `    fallback_source :: try build.source(b, { name = "fallback", root = build.file("fallback/main.hon") })
+        `    fallback :: try build.executable(b, { name = "default-app", source = fallback_source })
+        `    try build.install(b, { executable = fallback, default = true, version = version() })
+        `}
         `
     )
     original_config :: try support.read(&context, build_file)
     source :: try support.put(&context, root, "source/main.hon", "main proc() i32 { return 41 }\n")
+    _ = try support.put(&context, root, "fallback/main.hon", "main proc() i32 { return 7 }\n")
     prefix :: try support.path(&context, context.temporary, "prefix ' ; $")
     environment :: try support.concat(&context, &["PREFIX=", prefix])
     launcher :: try support.path(&context, prefix, "bin/installed-app")
     previous :: try support.path(&context, prefix, "opt/installed-app/previous")
-    installed :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root, "--debug"], { cwd = context.temporary, timeout_seconds = 300 })
+    installed_default :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root, "--debug"], { cwd = context.temporary, timeout_seconds = 300 })
+    try support.expect(&context, installed_default.status == 0, installed_default.stderr)
+    default_launcher :: try support.path(&context, prefix, "bin/default-app")
+    ran_default :: try support.run(&context, &[default_launcher], {})
+    try support.expect_result(&context, ran_default, 7, "", "")
+    installed :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root, "--artifact", "installed-app", "--debug"], { cwd = context.temporary, timeout_seconds = 300 })
     try support.expect(&context, installed.status == 0, installed.stderr)
     first :: try active_target(&context, launcher)
     try support.expect(&context, support.has_suffix(first, "/0.3.0-dev-install.1/bin/installed-app"), "first installation has the helper-produced version and sequence")
     ran_first :: try support.run(&context, &[launcher], {})
     try support.expect_result(&context, ran_first, 41, "", "")
     try support.write(&context, source, "main proc() i32 { return 42 }\n")
-    upgraded :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", "--release", root], { cwd = context.temporary, timeout_seconds = 300 })
+    upgraded :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", "--release", "--artifact", "installed-app", "--project", root], { cwd = context.temporary, timeout_seconds = 300 })
     try support.expect(&context, upgraded.status == 0, upgraded.stderr)
     second :: try active_target(&context, launcher)
     try support.expect(&context, !mem.eql(first, second) and mem.eql(try active_target(&context, previous), first), "project upgrade preserves previous release")
@@ -112,7 +183,7 @@ project_install_builds_upgrades_and_rolls_back test {
     ran_second :: try support.run(&context, &[launcher], {})
     try support.expect_result(&context, ran_second, 42, "", "")
     try support.write(&context, source, "main proc( invalid syntax\n")
-    failed :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root], { timeout_seconds = 300 })
+    failed :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root, "--artifact", "installed-app"], { timeout_seconds = 300 })
     try support.expect(&context, failed.status != 0, "failed build rejects installation")
     try support.expect(&context, mem.eql(try active_target(&context, launcher), second) and mem.eql(try active_target(&context, previous), first), "failed build preserves active and previous release")
     still_active :: try support.run(&context, &[launcher], {})
@@ -133,7 +204,7 @@ native_installer_preserves_unmanaged_paths_and_never_runs_applications test {
     created :: try support.run(&context, &[context.compiler, "new", root], {})
     try support.expect_result(&context, created, 0, "", "")
     _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { unreachable }\n")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"safe-app\", default = true, source = \"source\" })\n}\n")
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n    src :: try build.source(b, { name = \"app\", root = build.tree(\"source\") })\n    app :: try build.executable(b, { name = \"safe-app\", default = true, source = src })\n    try build.install(b, { executable = app, default = true, version = \"0.0.0-dev\" })\n}\n")
     _ = try support.put(&context, root, "install.sh", "#!/bin/sh\nexit 99\n")
     prefix :: try support.path(&context, context.temporary, "isolated prefix")
     environment :: try support.concat(&context, &["PREFIX=", prefix])
@@ -164,20 +235,23 @@ installation_settings_reject_effects_and_unsafe_versions test {
     prefix :: try support.path(&context, context.temporary, "prefix")
     environment :: try support.concat(&context, &["PREFIX=", prefix])
     for (["", "../escape", "1.0/other", "-option"]) |version| {
-        text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\ninstallation :: build.InstallConfig{ version = \"", version, "\" }\n"])
+        text :: try support.concat(&context, &["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n    src :: try build.source(b, { name = \"app\", root = build.tree(\"source\") })\n    app :: try build.executable(b, { name = \"app\", default = true, source = src })\n    try build.install(b, { executable = app, default = true, version = \"", version, "\" })\n}\n"])
         _ = try support.put(&context, root, "build.hon", text)
         rejected :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root], {})
         try support.expect(&context, rejected.status != 0, "unsafe installation version rejected")
     }
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `configure proc(b @mut build.Context) void ! build.Error { _ = try build.executable(b, { name = "app", default = true, source = "source" }) }
         `system c_func(command ?*c_char) c_int
-        `settings proc() build.InstallConfig {
+        `version proc() []u8 {
         `    result :: system("touch installation-executed")
-        `    return build.InstallConfig{ version = if (result == 0) "executed" else "failed" }
+        `    return if (result == 0) "executed" else "failed"
         `}
-        `installation :: $settings()
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "app", root = build.tree("source") })
+        `    app :: try build.executable(b, { name = "app", default = true, source = src })
+        `    try build.install(b, { executable = app, default = true, version = version() })
+        `}
         `
     )
     rejected :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install"], { cwd = root })
@@ -185,10 +259,10 @@ installation_settings_reject_effects_and_unsafe_versions test {
     launcher :: try support.path(&context, prefix, "bin/app")
     try support.expect(&context, rejected.status != 0 and try fs.kind(context.allocator, marker) == .missing and try fs.kind(context.allocator, launcher) == .missing, "installation configuration cannot execute foreign commands or activate a candidate")
     outside :: try support.put(&context, context.temporary, "outside/main.hon", "main proc() i32 { return 9 }\n")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"app\", default = true, source = \"../outside\" })\n}\ninstallation :: build.InstallConfig{ self_hosted = true, bootstrap = \"/usr/bin/false\" }\n")
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n    src :: try build.source(b, { name = \"app\", root = build.tree(\"../outside\") })\n    app :: try build.executable(b, { name = \"app\", default = true, source = src })\n    try build.install(b, { executable = app, default = true, version = \"0.0.0-dev\", bootstrap = .self_hosted{build.external(\"/usr/bin/false\")} })\n}\n")
     escaped :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root], {})
     try support.expect(&context, escaped.status != 0 and mem.eql(try support.read(&context, outside), "main proc() i32 { return 9 }\n"), "self-host snapshots cannot copy or remove sources outside the project")
-    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"honey\", default = true, source = \"source\" })\n}\n")
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n    src :: try build.source(b, { name = \"app\", root = build.tree(\"source\") })\n    app :: try build.executable(b, { name = \"honey\", default = true, source = src })\n    try build.install(b, { executable = app, default = true, version = \"0.0.0-dev\" })\n}\n")
     reserved :: try support.run(&context, &["/usr/bin/env", environment, context.compiler, "install", root], {})
     try support.expect(&context, reserved.status != 0, "compiler name requires validated self-hosted installation")
 }

@@ -5,14 +5,17 @@ import "@std/arraylist"
 @hide
 Plan :: struct {
     dependencies []mut []mut usize
-    check_dependencies []mut []mut usize
+    source_dependencies []mut []mut usize
+    native_dependencies []mut []mut usize
+    compiler_dependencies []mut usize
+    tool_dependencies []mut usize
     order []mut usize
 }
 
 @hide:file
 Visit :: enum { unseen, active, complete }
 @hide:file
-Frame :: struct { artifact usize, next usize = 0 }
+Frame :: struct { node usize, next usize = 0 }
 
 @hide
 plan_failure proc(runtime io.Io, subject, detail []u8) Failure {
@@ -26,6 +29,17 @@ artifact_index proc(config @Config, name []u8) ?usize {
         if (mem.eql(item.name, name)) return index
     }
     return null
+}
+
+@hide
+is_compiler_artifact proc(config @Config, index usize) bool {
+    return match config.compiler_tool {
+        .external: false
+        .executable |reference|: match reference {
+            .artifact |name|: mem.eql(config.artifacts[index].name, name)
+            else: false
+        }
+    }
 }
 
 @hide:file
@@ -49,12 +63,12 @@ output_overlap proc(left, right []u8) bool {
 reference_dependency proc(config @Config, runtime io.Io, reference BuildRef, executable bool) ?usize ! Error {
     match reference {
         .file |value|: {
-            if (value.len == 0 or value[0] == '/') return plan_failure(runtime, value, "file references must be nonempty project-relative paths")
+            if (value.len == 0) return plan_failure(runtime, value, "file reference is empty")
             return null
         }
         .tree |value|: {
             if (executable) return plan_failure(runtime, value, "a directory is not an executable tool")
-            if (value.len == 0 or value[0] == '/') return plan_failure(runtime, value, "tree references must be nonempty project-relative paths")
+            if (value.len == 0) return plan_failure(runtime, value, "tree reference is empty")
             return null
         }
         .artifact |name|: {
@@ -83,21 +97,29 @@ reference_dependency proc(config @Config, runtime io.Io, reference BuildRef, exe
 }
 
 @hide:file
+add_dependency proc(dependencies @mut arraylist.ArrayList(usize), index usize) void ! Error {
+    for dependencies.items |previous| { if (previous == index) return }
+    try arraylist.append(dependencies, index)
+}
+
+@hide:file
 add_reference proc(config @Config, runtime io.Io, dependencies @mut arraylist.ArrayList(usize), reference BuildRef, executable bool) void ! Error {
-    if (try reference_dependency(config, runtime, reference, executable)) |index| {
-        for dependencies.items |previous| { if (previous == index) return }
-        try arraylist.append(dependencies, index)
+    if (try reference_dependency(config, runtime, reference, executable)) |index| try add_dependency(dependencies, index)
+}
+
+@hide
+add_tool proc(config @Config, runtime io.Io, dependencies @mut arraylist.ArrayList(usize), tool BuildTool) void ! Error {
+    match tool {
+        .external |name|: {
+            if (name.len == 0) return plan_failure(runtime, "tool", "external tool name is empty")
+        }
+        .executable |reference|: try add_reference(config, runtime, dependencies, reference, true)
     }
 }
 
 @hide:file
 command_dependencies proc(config @Config, runtime io.Io, dependencies @mut arraylist.ArrayList(usize), spec BuildCommand, generator bool) void ! Error {
-    match spec.tool {
-        .external |name|: {
-            if (name.len == 0) return plan_failure(runtime, "command", "external tool name is empty")
-        }
-        .executable |reference|: try add_reference(config, runtime, dependencies, reference, true)
-    }
+    try add_tool(config, runtime, dependencies, spec.tool)
     if (spec.timeout_seconds == 0) return plan_failure(runtime, "command", "timeout_seconds must be positive")
     for spec.args |argument| {
         match argument {
@@ -126,8 +148,13 @@ save_dependencies proc(config @mut Config, values []usize) []mut usize ! Error {
     return result
 }
 
+@hide
+append_dependencies proc(values @mut arraylist.ArrayList(usize), dependencies []usize) void ! Error {
+    for dependencies |dependency| try add_dependency(values, dependency)
+}
+
 @hide:file
-translation_reference proc(config @Config, runtime io.Io, reference BuildRef, directory bool) void ! Error {
+typed_reference proc(config @Config, runtime io.Io, reference BuildRef, directory bool) void ! Error {
     valid :: match reference {
         .file: !directory
         .tree: directory
@@ -140,14 +167,61 @@ translation_reference proc(config @Config, runtime io.Io, reference BuildRef, di
             }
         }
     }
-    if (!valid) return plan_failure(runtime, "translate_c", (if (directory) "include references must be directories" else "header references must be files"))
+    if (!valid) return plan_failure(runtime, "reference", (if (directory) "expected a directory reference" else "expected a file reference"))
+}
+
+@hide:file
+node_name proc(config @Config, index usize) []u8 {
+    if (index < config.artifacts.len) return config.artifacts[index].name
+    return config.checks[index - config.artifacts.len].name
 }
 
 @hide
 make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
     if (config.plan) |cached| return cached
-    dependencies :: try config_allocate([]mut usize, config, config.artifacts.len)
-    check_dependencies :: try config_allocate([]mut usize, config, config.checks.len)
+    count :: config.artifacts.len + config.checks.len
+    dependencies :: try config_allocate([]mut usize, config, count)
+    source_dependencies :: try config_allocate([]mut usize, config, config.sources.len)
+    native_dependencies :: try config_allocate([]mut usize, config, config.sources.len)
+    values := arraylist.init(usize, config.allocator)
+    defer arraylist.deinit(&values)
+    try add_tool(config, runtime, &values, config.compiler_tool)
+    compiler_dependencies :: try save_dependencies(config, values.items)
+    if (config.sysroot) |reference| {
+        try typed_reference(config, runtime, reference, true)
+        try add_reference(config, runtime, &values, reference, false)
+    }
+    tools :: try save_dependencies(config, values.items)
+    for config.sources |source, index| {
+        if (!valid_name(source.name)) return plan_failure(runtime, source.name, "invalid source name")
+        for config.sources[..index] |previous| {
+            if (mem.eql(previous.name, source.name)) return plan_failure(runtime, source.name, "duplicate source name")
+        }
+        arraylist.clear(&values)
+        try add_reference(config, runtime, &values, source.root, false)
+        for source.bindings |binding| {
+            if (binding >= config.artifacts.len) return plan_failure(runtime, source.name, "invalid bindings reference")
+            match config.artifacts[binding].producer {
+                .translate_c: try add_dependency(&values, binding)
+                else: return plan_failure(runtime, source.name, "bindings must reference a translation")
+            }
+        }
+        source_dependencies[index] = try save_dependencies(config, values.items)
+        for source.native.inputs |reference| {
+            try typed_reference(config, runtime, reference, false)
+            try add_reference(config, runtime, &values, reference, false)
+        }
+        for source.native.includes |reference| {
+            try typed_reference(config, runtime, reference, true)
+            try add_reference(config, runtime, &values, reference, false)
+        }
+        for source.native.lib_paths |reference| {
+            try typed_reference(config, runtime, reference, true)
+            try add_reference(config, runtime, &values, reference, false)
+        }
+        if (config.sysroot) |reference| try add_reference(config, runtime, &values, reference, false)
+        native_dependencies[index] = try save_dependencies(config, values.items)
+    }
     defaults := usize(0)
     for config.artifacts |artifact, index| {
         if (!valid_name(artifact.name)) return plan_failure(runtime, artifact.name, "invalid artifact name")
@@ -155,19 +229,19 @@ make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
         for config.artifacts[..index] |previous| {
             if (mem.eql(previous.name, artifact.name)) return plan_failure(runtime, artifact.name, "duplicate artifact name")
         }
-    }
-    if (defaults > 1) return plan_failure(runtime, "artifacts", "multiple default artifacts")
-    for config.artifacts |artifact, index| {
-        values := arraylist.init(usize, config.allocator)
-        defer arraylist.deinit(&values)
+        arraylist.clear(&values)
         match artifact.producer {
             .executable |executable|: {
-                for (executable.bindings) |dependency|
-                    try add_reference(config, runtime, &values, .artifact{config.artifacts[dependency].name}, false)
+                if (executable.source >= config.sources.len) return plan_failure(runtime, artifact.name, "invalid source reference")
+                try append_dependencies(&values, native_dependencies[executable.source])
+                if (!is_compiler_artifact(config, index)) try append_dependencies(&values, compiler_dependencies)
+                for executable.checks |check| {
+                    if (check >= config.checks.len) return plan_failure(runtime, artifact.name, "invalid check reference")
+                    try add_dependency(&values, config.artifacts.len + check)
+                }
             }
             .command |generator|: {
-                if (generator.outputs.len == 0)
-                    return plan_failure(runtime, artifact.name, "command producer outputs must be nonempty")
+                if (generator.outputs.len == 0) return plan_failure(runtime, artifact.name, "command producer outputs must be nonempty")
                 for generator.outputs |declared, output_index| {
                     if (!safe_output(declared)) return plan_failure(runtime, declared, "invalid output path")
                     for generator.outputs[..output_index] |previous| {
@@ -178,62 +252,77 @@ make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
                 for generator.inputs |reference| try add_reference(config, runtime, &values, reference, false)
             }
             .translate_c |translation|: {
-                for (translation.headers) |reference| {
-                    try translation_reference(config, runtime, reference, false)
+                for translation.headers |reference| {
+                    try typed_reference(config, runtime, reference, false)
                     try add_reference(config, runtime, &values, reference, false)
                 }
-                for (translation.includes) |reference| {
-                    try translation_reference(config, runtime, reference, true)
+                for translation.includes |reference| {
+                    try typed_reference(config, runtime, reference, true)
                     try add_reference(config, runtime, &values, reference, false)
                 }
+                try append_dependencies(&values, tools)
             }
-        }
-        for values.items |dependency| {
-            if (dependency == index) return plan_failure(runtime, artifact.name, "artifact references itself")
         }
         dependencies[index] = try save_dependencies(config, values.items)
     }
+    if (defaults > 1) return plan_failure(runtime, "artifacts", "multiple default artifacts")
     for config.checks |check, index| {
         if (!valid_name(check.name)) return plan_failure(runtime, check.name, "invalid check name")
         for config.checks[..index] |previous| {
             if (mem.eql(previous.name, check.name)) return plan_failure(runtime, check.name, "duplicate check name")
         }
-        values := arraylist.init(usize, config.allocator)
-        defer arraylist.deinit(&values)
-        try command_dependencies(config, runtime, &values, check.command, false)
-        for check.inputs |reference| try add_reference(config, runtime, &values, reference, false)
-        check_dependencies[index] = try save_dependencies(config, values.items)
+        arraylist.clear(&values)
+        match check.producer {
+            .command |check_spec|: {
+                try command_dependencies(config, runtime, &values, check_spec.command, false)
+                for check_spec.inputs |reference| try add_reference(config, runtime, &values, reference, false)
+            }
+            .lint |settings|: {
+                if (settings.source >= config.sources.len) return plan_failure(runtime, check.name, "invalid lint source")
+                try append_dependencies(&values, source_dependencies[settings.source])
+            }
+            .tests |settings|: {
+                if (settings.source >= config.sources.len) return plan_failure(runtime, check.name, "invalid test source")
+                try append_dependencies(&values, native_dependencies[settings.source])
+                try append_dependencies(&values, compiler_dependencies)
+            }
+        }
+        dependencies[config.artifacts.len + index] = try save_dependencies(config, values.items)
     }
-    visits :: try config_allocate(Visit, config, config.artifacts.len)
+    visits :: try config_allocate(Visit, config, count)
     mem.set(Visit, visits, .unseen)
-    order :: try config_allocate(usize, config, config.artifacts.len)
-    count := usize(0)
+    order :: try config_allocate(usize, config, count)
+    ordered := usize(0)
     stack := arraylist.init(Frame, config.allocator)
     defer arraylist.deinit(&stack)
-    for config.artifacts |_, index| {
+    for dependencies |_, index| {
         if (visits[index] == .complete) continue
-        try arraylist.append(&stack, Frame{ artifact = index })
+        try arraylist.append(&stack, Frame{ node = index })
         visits[index] = .active
         while (stack.items.len != 0) {
             top :: stack.items.len - 1
-            current :: stack.items[top].artifact
+            current :: stack.items[top].node
             next :: stack.items[top].next
             if (next == dependencies[current].len) {
                 visits[current] = .complete
-                order[count] = current
-                count += 1
+                order[ordered] = current
+                ordered += 1
                 stack.items = stack.items[..top]
                 continue
             }
             stack.items[top].next += 1
             child :: dependencies[current][next]
-            if (visits[child] == .active) return plan_failure(runtime, config.artifacts[child].name, "dependency cycle")
+            if (visits[child] == .active) return plan_failure(runtime, node_name(config, child), "dependency cycle")
             if (visits[child] == .complete) continue
             visits[child] = .active
-            try arraylist.append(&stack, Frame{ artifact = child })
+            try arraylist.append(&stack, Frame{ node = child })
         }
     }
-    result :: Plan{ dependencies = dependencies, check_dependencies = check_dependencies, order = order }
+    result :: Plan{
+        dependencies = dependencies, source_dependencies = source_dependencies,
+        native_dependencies = native_dependencies, compiler_dependencies = compiler_dependencies,
+        tool_dependencies = tools, order = order,
+    }
     config.plan = result
     return result
 }

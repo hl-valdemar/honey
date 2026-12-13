@@ -6,7 +6,7 @@ Honey is a statically typed language with compile-time execution, an interpreter
 
 ## build the compiler
 
-from this checkout, using a Honey compiler that supports artifact configuration:
+from this checkout, using a Honey compiler that supports source/check build configuration:
 
 ```sh
 honey build --release
@@ -18,7 +18,7 @@ the example exits with status `120`, without printing. keep the bootstrap execut
 
 Honey was originally bootstrapped with [Bro](../brolang), which implements the same language. older Bro compilers cannot build the current checkout. public compiler releases must follow the [two-release bootstrap policy](AGENTS.md#bootstrap-compatibility-required).
 
-the local bootstrap is the retained `0.0.1` distribution pinned in `build.hon`, including its matching libraries. keep that distribution and the previous known-good compiler when installing newer compilers; the active launcher is not the bootstrap pin. local development pins may be unpublished; public releases still require the published-bootstrap rollout.
+the local bootstrap is the retained `0.0.2-bootstrap-native-optionals.2` distribution pinned in `build.hon`, including its matching libraries. it supports nullable tagged-union defaults and payload captures in assignment matches used by the build API. keep it and the previous known-good compiler when installing newer compilers; the active launcher is not the bootstrap pin. local development pins may be unpublished; public releases still require the published-bootstrap rollout.
 
 when upgrading from an older compiler, bootstrap through an isolated project instead of asking it to evaluate the new configuration:
 
@@ -30,7 +30,7 @@ when upgrading from an older compiler, bootstrap through an isolated project ins
     cp -R source std ffi "$snapshot/"
     : > "$snapshot/build.hon"
     mkdir "$snapshot/build"
-    "$HOME/.local/opt/honey/0.0.1/bin/honey" build "$snapshot/source" -o "$snapshot/build/honey-stage1"
+    "$HOME/.local/opt/honey/0.0.2-bootstrap-native-optionals.2/bin/honey" build "$snapshot/source" -o "$snapshot/build/honey-stage1"
     "$snapshot/build/honey-stage1" build --artifact honey --release
 )
 ```
@@ -106,17 +106,19 @@ hello-honey/build/app
 
 use `honey init` to initialize the current directory. both commands preserve existing files and vendor matching `std/` and `ffi/c/` libraries beside `source/`. those copies belong to the project: edit them locally, preserve compiler-required contracts and upgrade them explicitly. `.honey-origin` records provenance; builds never refresh vendored code.
 
-`build.hon` constructs artifacts and optional checks:
+`build.hon` registers sources, outputs, and optional checks:
 
 ```hon
 import "@std/build"
 
 configure proc(b @mut build.Context) void ! build.Error {
-    try build.set_target(b, { macos_deployment_target = "27.0.1" })
+    try build.project(b, { target = { macos_deployment_target = "27.0.1" } })
+    src :: try build.source(b, { name = "app", root = build.tree("source") })
+    _ = try build.test_suite(b, { name = "unit", source = src })
     _ = try build.executable(b, {
         name = "app",
         default = true,
-        source = "source",
+        source = src,
     })
 }
 ```
@@ -130,50 +132,49 @@ honey build            # debug build: build/app
 honey build --release  # optimized build
 honey build --artifact other # build another named artifact
 honey check            # run declared checks and their prerequisites
-honey test             # tests in the default executable's source
-honey install          # release build installed under $PREFIX (default: ~/.local)
+honey test             # all registered test suites
+honey test --check unit # one named test suite
+honey install          # requires an explicitly registered installation recipe
 honey install --rollback app
 ```
 
-`--debug` disables optimization; `--release` enables it. neither disables runtime safety checks or adds source-level debugger metadata. source-file builds require `-o`, with the mode flag last.
+`--debug` disables optimization; `--release` enables it. neither disables runtime safety checks or adds source-level debugger metadata. source-file builds require `-o`. configured commands accept `--project DIR` and either mode flag.
 
-`build.executable`, `build.translate_c`, and `build.generate` define artifacts and return typed handles. pass those handles to consumers instead of looking up names. `default = true` selects plain `honey build`; named builds and checks do not require a default. multiple defaults are errors. pathless tests, lint, and installation require an executable default.
+`build.source` returns a `SourceRef` shared by executables, lint, and test suites. producer and check registrations return typed handles. pass handles to consumers rather than looking up names. producer `default = true` selects only plain `honey build`; installation has an independent default. lint and tests need no executable. new/init registers `unit` tests, but no lint or installation.
 
 references in tools, arguments, inputs, and binding lists establish dependencies. Honey validates the graph before executing commands, builds shared prerequisites once per invocation, and runs checks explicitly. command arguments are passed without a shell. child working directories, environment overrides, and timeouts do not alter the parent. generation publishes successful outputs at `build/<name>` without rewriting source files. completed run directories remain available to concurrent invocations. no cross-invocation cache is used. see [build configuration](docs/build-graph-proposal.md) for the API and examples.
 
-replace old `config`, `artifacts`, `checks`, and `translate_c` declarations with `configure`. upgrade the compiler and project-local `std/build` together. builds never upgrade vendored libraries automatically.
+replace old `config`, `artifacts`, `checks`, `translate_c`, `lint`, and `installation` declarations with registrations inside `configure`. move target settings into `build.project` and source/native settings into `build.source`. upgrade the compiler and project-local `std/build` together. builds never upgrade vendored libraries automatically.
 
-`run`, `build`, `emit-llvm` and `test` accept a file or package directory. a file selects only that file; a directory loads its source files together. production commands exclude test files and test-only imports. imports have file-local namespaces: `import "@std/io"` makes `io` available, while `helpers :: import "../helpers"` assigns an explicit alias. `@` paths start at the project root.
+`run --source NAME` and `emit-llvm --source NAME` prepare a configured source without compiling its executable. named run arguments follow `--`. standalone `run`, `build`, `emit-llvm`, and `test` accept a file or package directory without borrowing source settings or matching source prefixes. a file selects only that file; a directory loads its source files together. production commands exclude test files and test-only imports. imports have file-local namespaces: `import "@std/io"` makes `io` available, while `helpers :: import "../helpers"` assigns an explicit alias. `@` paths start at the project root.
 
 ## lint
 
 ```sh
-honey lint                  # lint the default executable's source
+honey lint                  # all registered lint checks
+honey lint --check style    # one named lint check
 honey lint source           # lint an explicit package or file
 honey lint source --nonfatal # report violations without failing for lint alone
 ```
 
 the first rule, `redundant_capture_parens`, reports optional outer parentheses on single-line `if` and `while` value captures with one body statement, including a one-statement braced body. it also checks optional `if` expressions. keep parentheses required by the grammar, such as bitwise OR before a capture. multiline forms and non-capture guards are unchanged. lint does not rewrite files or run the program.
 
-add an optional top-level setting beside `configure` in `build.hon`:
+register lint and attach it explicitly to an executable inside `configure`:
 
 ```hon
-lint :: build.LintConfig{
-    on_build = true,
-    fail_on_violation = false,
-    rules = build.LintRules{ redundant_capture_parens = true },
-}
+src :: try build.source(b, { name = "app", root = build.tree("source") })
+style :: try build.lint(b, { name = "style", source = src, violations = .report })
+app :: try build.executable(b, {
+    name = "app", source = src, default = true, checks = &[style],
+})
+try build.install(b, { executable = app, default = true, version = "1.0.0" })
 ```
 
-omitting `lint` leaves the automatic build pass off. explicit `honey lint` still checks the enabled rule and fails for violations by default. `on_build` enables the same rule as a separate pass for project builds and explicit `-o` builds, before native code generation. it does not enable automatic linting for `run`, `test` or `emit-llvm`. imported dependencies are not lint targets.
-
-`fail_on_violation = false` and `--nonfatal` keep lint diagnostics visible without making them failures. syntax/import errors still fail standalone lint; compilation and infrastructure errors still fail builds. standalone lint checks syntax, not semantic types, and needs no `main`.
-
-existing projects without lint settings retain their vendored `std/build`. explicitly update that package from a matching compiler distribution before using `build.LintConfig`; builds never refresh vendored files.
+checks gate native compilation before replacing the output. lint checks only the root package, not imports or build tools. registering lint alone does not enable it for builds. `violations = .report` retains findings without failing; `.fail` is the default. `--nonfatal` overrides only selected lint findings, not prerequisite gates. syntax, compilation, and infrastructure failures remain fatal. standalone path lint uses default rules and does not borrow registered policy.
 
 ## native libraries and C bindings
 
-configure native dependencies in `build.Executable` using `libraries`, `lib_paths`, `includes`, `defines`, `links`, `frameworks` and `rpaths`. paths are project-relative unless absolute. `linkage = .static` or `.shared` selects dependency libraries, not the executable's output kind. see [Executable](std/build/build.hon) for the complete configuration interface.
+configure native dependencies in `build.Source.native` using `libraries`, `lib_paths`, `includes`, `defines`, `inputs`, `flags`, `frameworks`, and `rpaths`. paths are project-relative unless absolute. `linkage = .static` or `.shared` selects dependency libraries, not the executable's output kind. use `build.file` for native inputs and `build.tree` for include/library directories. literal flags never establish dependencies. see [Source](std/build/build.hon) for the complete configuration interface.
 
 for example, with Homebrew raylib installed:
 
@@ -182,7 +183,7 @@ honey translate-c raylib --project hello-raylib \
     --header /opt/homebrew/opt/raylib/include/raylib.h --all
 ```
 
-import the result with `import "@ffi/raylib"`. add `libraries = &["raylib"]` and `lib_paths = &["/opt/homebrew/opt/raylib/lib"]` to the executable definition to link it. the deployment minimum must also satisfy the installed raylib library.
+import the result with `import "@ffi/raylib"`. add `libraries = &["raylib"]` and `lib_paths = &[build.tree("/opt/homebrew/opt/raylib/lib")]` to source native settings to link it. the deployment minimum must also satisfy the installed raylib library.
 
 `translate-c` uses Clang and the project's configured target. repeat `--header` for additional headers, or replace `--all` with repeated `--symbol <name>` options for a strict selection. `-I`, `-D`, `--sysroot` and `--target` control preprocessing and targeting.
 
@@ -194,7 +195,7 @@ bindings live under `ffi/<name>/`, with shared nominal types under `ffi/__c_type
 
 generated bindings translate standard exact-width integer typedefs directly (`uint32_t` becomes `u32`), retaining meaningful library typedefs. function parameter names are preserved, escaping Honey keywords and using `_` for unnamed parameters. external parameter names are documentary and may match type names. type aliases precede constants and functions; ordinary C integers retain target-dependent `c_int`/`c_uint` spellings.
 
-to generate project bindings during `honey build`, define the translation and pass its handle to the executable:
+to generate project bindings during `honey build`, define the translation and pass its handle to the source:
 
 ```hon
 configure proc(b @mut build.Context) void ! build.Error {
@@ -204,10 +205,10 @@ configure proc(b @mut build.Context) void ! build.Error {
         selection = .all{},
         omit_prefix = &["ns_", "NS_"],
     })
-    _ = try build.executable(b, {
-        name = "app", default = true, source = "source",
-        bindings = &[ns],
+    src :: try build.source(b, {
+        name = "app", root = build.tree("source"), bindings = &[ns],
     })
+    _ = try build.executable(b, { name = "app", default = true, source = src })
 }
 ```
 
@@ -233,7 +234,7 @@ the repository's native build configuration declares the compiler, parser oracle
 
 ```sh
 ./build/honey check
-./build/honey check compatibility
+./build/honey check --check compatibility
 ```
 
 Honey builds the compiler and grammar artifacts, then supplies their paths to the compatibility verifier. the verifier checks generated parser files and headers without rewriting them, checks the Zed query, and runs exact literal captures, corpus tests and shared compiler AST assertions. ordinary `honey build` builds only the compiler and does not require Tree-sitter or Node.
@@ -277,7 +278,7 @@ current boundaries:
 
 - native code and C aggregate calling conventions target Darwin arm64 only; unsupported C layouts are diagnosed rather than guessed.
 - compile-time execution is bounded and cannot call foreign functions. project configuration uses the same restricted evaluator, not shell hooks.
-- builds support executable and custom-command artifacts with inferred dependencies and explicit checks. execution is sequential and uncached. package resolution and a public step graph remain out of scope; installation includes only the default executable, not generated assets or native runtime libraries.
+- builds support executable and custom-command artifacts with inferred dependencies and explicit checks. execution is sequential and uncached. package resolution and a public step graph remain out of scope; installation includes only the selected recipe's executable, not generated assets or native runtime libraries.
 - recoverable source errors can still produce output or execute unaffected code. source diagnostics or runtime traps override the program's exit status with `1`; usage or infrastructure failures return `2`. otherwise `run` forwards the program status, while successful compiler/test commands return `0`.
 
 see [TODO.md](TODO.md) for planned work.

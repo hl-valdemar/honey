@@ -1,0 +1,66 @@
+import "@tests/support"
+
+contextual_union_match_captures_reach_fallible_payload_calls test {
+    context := try support.init("contextual_union_match_captures_reach_fallible_payload_calls")
+    defer support.deinit(&context)
+    try support.check_text(&context, "contextual_union_match_captures",
+        `Ref :: union(enum) { file []u8, tree []u8, artifact []u8 }
+        `Error :: enum { invalid }
+        `copy_path proc(path []u8) []u8 ! Error {
+        `    if (path.len != 6) return .invalid
+        `    for "native" |byte, index| { if (path[index] != byte) return .invalid }
+        `    return path
+        `}
+        `rewrite proc(reference Ref) Ref ! Error {
+        `    result [1]mut Ref := [.artifact{""[..]}]
+        `    result[0] = match reference {
+        `        .file |path|: .file{try copy_path(path)}
+        `        .tree |path|: {
+        `            copied :: path
+        `            yield .tree{try copy_path(copied)}
+        `        }
+        `        .artifact: return .invalid
+        `    }
+        `    return result[0]
+        `}
+        `main proc() i32 {
+        `    references [2]Ref :: [.file{"native"[..]}, .tree{"native"[..]}]
+        `    for references |reference| {
+        `        rewritten :: rewrite(reference) catch |_| return 1
+        `        match rewritten {
+        `            .file, .tree |path|: { _ = copy_path(path) catch |_| return 2 }
+        `            .artifact: return 3
+        `        }
+        `    }
+        `    _ = rewrite(.artifact{"unused"[..]}) catch |_| return 0
+        `    return 4
+        `}
+        , support.Expected{ stdout = "", diagnostic = null })
+}
+
+assignment_arm_nested_updates_keep_enum_and_array_contexts test {
+    context := try support.init("assignment_arm_nested_updates_keep_enum_and_array_contexts")
+    defer support.deinit(&context)
+    try support.check_text(&context, "assignment_arm_nested_updates",
+        `Key :: enum { yes, no }
+        `main proc() i32 {
+        `    choices [1]mut Key := [.no]
+        `    result i32 := 0
+        `    result = match true {
+        `        true: {
+        `            scratch := 0
+        `            scratch = 1
+        `            choices[0] = .yes
+        `            number := 1
+        `            number = number + 1.5
+        `            matrix :: [[1, 2]]
+        `            row [_]i64 :: matrix[0]
+        `            if (number != 2.5) return 2
+        `            yield i32(row[0]) + i32(scratch) - 1
+        `        }
+        `        false: i32(0)
+        `    }
+        `    return if (choices[0] == .yes and result == 1) 0 else 1
+        `}
+        , support.Expected{ stdout = "", diagnostic = null })
+}

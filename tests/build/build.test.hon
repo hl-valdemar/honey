@@ -22,13 +22,13 @@ executable_defaults_and_named_builds test {
     config :: try support.put(&context, root, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    app :: try build.executable(b, { name = "app", default = true, source = "source" })
-        `    _ = try build.executable(b, { name = "other", source = "other" })
+        `    app :: try build.executable(b, { name = "app", default = true, source = try build.source(b, { name = "app", root = build.tree("source") }) })
+        `    _ = try build.executable(b, { name = "other", source = try build.source(b, { name = "other", root = build.tree("other") }) })
         `    _ = try build.generate(b, {
         `        name = "unused", command = { tool = build.external("honey-acceptance-absent-tool") },
         `        inputs = &[build.file("source/main.hon")], outputs = &["unused"],
         `    })
-        `    try build.check(b, { name = "app_runs", command = { tool = build.tool(app) } })
+        `    _ = try build.check(b, { name = "app_runs", command = { tool = build.tool(app) } })
         `}
         `
     )
@@ -41,14 +41,16 @@ executable_defaults_and_named_builds test {
     try support.expect_result(&context, named, 0, "", "")
     other :: try support.run(&context, [try support.path(&context, root, "build/other")], {})
     try support.expect_result(&context, other, 7, "", "")
-    failed_check :: try support.run(&context, [context.compiler, "check", "app_runs"], { cwd = root })
+    failed_check :: try support.run(&context, [context.compiler, "check", "--check", "app_runs"], { cwd = root })
     try support.expect(&context, failed_check.status == 1 and support.contains(failed_check.stderr, "app_runs"), "an executable artifact can be a check tool and its nonzero exit fails the check")
     missing_compiler :: try support.run(&context, [context.compiler, "build", "--artifact", "other"], {
         cwd = root, path = context.temporary,
     })
     try support.expect(&context, missing_compiler.status == 2 and support.contains(missing_compiler.stderr, "other") and support.contains(missing_compiler.stderr, "cannot start native compiler"), "artifact failures retain the declaration name and native compiler cause")
     text :: try support.read(&context, config)
-    try support.write(&context, config, try support.replace(&context, text, "source = \"source\"", "source = \"source\", libraries = &[\"honey_absent_default_library\"], linkage = .static"))
+    try support.write(&context, config, try support.replace(&context, text, "root = build.tree(\"other\")", "root = build.tree(\"other\"), native = { libraries = &[\"honey_absent_matching_library\"], linkage = .static }"))
+    poisoned :: try support.run(&context, [context.compiler, "build", "--artifact", "other"], { cwd = root })
+    try support.expect(&context, poisoned.status != 0 and support.contains(poisoned.stderr, "honey_absent_matching_library"), "the matching configured native consumer resolves its own poisoned library")
     explicit_output :: try support.path(&context, context.temporary, "explicit-other")
     explicit :: try support.run(&context, [context.compiler, "build", "other/main.hon", "-o", explicit_output], { cwd = root })
     try support.expect_result(&context, explicit, 0, "", "")
@@ -56,7 +58,7 @@ executable_defaults_and_named_builds test {
     try support.expect_result(&context, explicit_run, 7, "", "")
     _ = try support.put(&context, root, "other/answer.test.hon", "import \"@std/testing\"\nanswer test { try testing.expect(main() == 7) }\n")
     explicit_test :: try support.run(&context, [context.compiler, "test", "other"], { cwd = root })
-    try support.expect(&context, explicit_test.status == 0 and support.contains(explicit_test.stderr, "1 passed, 0 failed"), "explicit sources do not resolve an unrelated default executable's static libraries")
+    try support.expect(&context, explicit_test.status == 0 and support.contains(explicit_test.stderr, "1 passed, 0 failed"), "standalone tests do not borrow native libraries from the exact matching configured source")
     _ = try support.put(&context, root, "standalone/main.hon", "main proc() i32 { return 13 }\n")
     standalone_output :: try support.path(&context, context.temporary, "standalone")
     standalone :: try support.run(&context, [context.compiler, "build", "standalone/main.hon", "-o", standalone_output], { cwd = root })
@@ -70,9 +72,9 @@ executable_defaults_and_named_builds test {
     no_default :: try support.run(&context, [context.compiler, "build", "--artifact", "app"], { cwd = root })
     try support.expect_result(&context, no_default, 0, "", "")
     prefix :: try support.concat(&context, ["PREFIX=", try support.path(&context, context.temporary, "prefix")])
-    for ["build", "test", "lint", "install"] |command| {
+    for ["build", "install"] |command| {
         missing :: try support.run(&context, ["/usr/bin/env", prefix, context.compiler, command], { cwd = root })
-        try support.expect(&context, missing.status == 2 and support.contains(missing.stderr, "default"), "implicit executable consumers require an explicit default")
+        try support.expect(&context, missing.status == 2 and support.contains(missing.stderr, "default"), "build and installation each require an explicit default in their own registry")
     }
     try support.write(&context, config, try support.replace(&context, text, "name = \"other\", source", "name = \"other\", default = true, source"))
     multiple :: try support.run(&context, [context.compiler, "build", "--artifact", "other"], { cwd = root })
@@ -84,29 +86,47 @@ command_defaults_have_private_outputs_and_no_executable_source test {
     defer support.deinit(&context)
     root :: try fixture(&context, "project")
     seed :: try support.put(&context, root, "seed", "original\n")
+    _ = try support.put(&context, root, "source/main.hon", "main proc() i32 {\n    value ?i32 :: 7\n    if (value) |answer| return answer\n    return 0\n}\n")
+    _ = try support.put(&context, root, "source/unit.test.hon", "import \"@std/testing\"\nunit test { try testing.expect(main() == 7) }\n")
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
+        `lint proc(b @mut build.Context, source build.SourceRef) build.CheckRef ! build.Error {
+        `    return try build.lint(b, { name = "style", source = source, violations = .report })
+        `}
+        `installation proc(b @mut build.Context, executable build.ExecutableRef) void ! build.Error {
+        `    try build.install(b, { executable = executable, default = true, version = "independent" })
+        `}
         `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "app", root = build.tree("source") })
+        `    _ = try build.test_suite(b, { name = "unit", source = src })
+        `    _ = try lint(b, src)
+        `    app :: try build.executable(b, { name = "app", source = src })
+        `    try installation(b, app)
         `    copy :: try build.generate(b, {
         `        name = "copy", default = true,
         `        command = { tool = build.external("/bin/cp"), args = &[build.path(build.file("seed")), build.destination()] },
         `        inputs = &[build.file("seed")], outputs = &["seed"],
         `    })
-        `    try build.check(b, { name = "matches", command = { tool = build.external("/usr/bin/cmp"), args = &[build.path(build.output(copy, "seed")), build.path(build.file("seed"))] } })
-        `    try build.check(b, { name = "directory", command = { tool = build.external("/bin/test"), args = &[build.arg("-d"), build.path(build.artifact(copy))] } })
+        `    _ = try build.check(b, { name = "matches", command = { tool = build.external("/bin/sh"), args = &[build.arg("-c"), build.arg("cmp \"$1\" \"$2\" && printf 'matches checked\\n'"), build.arg("sh"), build.path(build.output(copy, "seed")), build.path(build.file("seed"))] } })
+        `    _ = try build.check(b, { name = "directory", command = { tool = build.external("/bin/sh"), args = &[build.arg("-c"), build.arg("test -d \"$1\" && printf 'directory checked\\n'"), build.arg("sh"), build.path(build.artifact(copy))] } })
         `}
         `
     )
     built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
     try support.expect_result(&context, built, 0, "", "")
+    try support.expect(&context, mem.eql(try support.read(&context, try support.path(&context, root, "build/copy/seed")), "original\n"), "plain build publishes the generated default before any checks can regenerate it")
     checked :: try support.run(&context, [context.compiler, "check"], { cwd = root })
-    try support.expect_result(&context, checked, 0, "", "")
+    try support.expect(&context, checked.status == 0 and mem.eql(checked.stdout, "matches checked\ndirectory checked\n") and support.contains(checked.stderr, "1 passed, 0 failed") and support.count(checked.stderr, "lint[redundant_capture_parens]") == 1, "command, lint and test checks each execute independently of the generated build default")
     try support.expect(&context, mem.eql(try support.read(&context, seed), "original\n"), "generation leaves source inputs unchanged")
     prefix :: try support.concat(&context, ["PREFIX=", try support.path(&context, context.temporary, "prefix")])
     for ["test", "lint", "install"] |command| {
-        rejected :: try support.run(&context, ["/usr/bin/env", prefix, context.compiler, command], { cwd = root })
-        try support.expect(&context, rejected.status == 2 and support.contains(rejected.stderr, "executable"), "source and installation commands reject a command-produced default")
+        independent :: try support.run(&context, ["/usr/bin/env", prefix, context.compiler, command], { cwd = root })
+        try support.expect(&context, independent.status == 0, independent.stderr)
+        if mem.eql(command, "test") try support.expect(&context, support.contains(independent.stderr, "1 passed, 0 failed"), "direct test executes the registered suite despite a generated default")
+        if mem.eql(command, "lint") try support.expect(&context, support.count(independent.stderr, "lint[redundant_capture_parens]") == 1, "direct lint executes the registered report check despite a generated default")
     }
+    installed :: try support.run(&context, [try support.path(&context, context.temporary, "prefix/bin/app")], {})
+    try support.expect_result(&context, installed, 7, "", "")
 }
 
 references_infer_dependencies_and_share_prerequisites test {
@@ -118,7 +138,7 @@ references_infer_dependencies_and_share_prerequisites test {
     config :: try support.put(&context, root, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    tool :: try build.executable(b, { name = "tool", source = "tool" })
+        `    tool :: try build.executable(b, { name = "tool", source = try build.source(b, { name = "tool", root = build.tree("tool") }) })
         `    seed :: try build.generate(b, {
         `        name = "seed",
         `        command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("seed.sh")), build.destination()] },
@@ -129,8 +149,8 @@ references_infer_dependencies_and_share_prerequisites test {
         `        command = { tool = build.tool(tool), args = &[build.path(build.output(seed, "value")), build.path(build.file("data/expected")), build.destination()] },
         `        inputs = &[build.artifact(seed), build.tree("data")], outputs = &["result"],
         `    })
-        `    try build.check(b, { name = "matches", command = { tool = build.external("/usr/bin/cmp"), args = &[build.path(build.output(leaf, "result")), build.path(build.file("data/expected"))] }, inputs = &[build.artifact(seed)] })
-        `    try build.check(b, { name = "second", command = { tool = build.external("/usr/bin/printf"), args = &[build.arg("second\n")] }, inputs = &[build.output(leaf, "result")] })
+        `    _ = try build.check(b, { name = "matches", command = { tool = build.external("/usr/bin/cmp"), args = &[build.path(build.output(leaf, "result")), build.path(build.file("data/expected"))] }, inputs = &[build.artifact(seed)] })
+        `    _ = try build.check(b, { name = "second", command = { tool = build.external("/usr/bin/printf"), args = &[build.arg("second\n")] }, inputs = &[build.output(leaf, "result")] })
         `}
         `
     )
@@ -162,9 +182,9 @@ references_infer_dependencies_and_share_prerequisites test {
     )
     all :: try support.run(&context, [context.compiler, "check"], { cwd = root })
     try support.expect(&context, all.status == 0 and all.stderr.len == 0 and support.count(all.stdout, "seed\n") == 1 and support.count(all.stdout, "leaf\n") == 1 and support.count(all.stdout, "second\n") == 1, "all checks infer tool, argument and input dependencies and share prerequisites once")
-    input_only :: try support.run(&context, [context.compiler, "check", "second"], { cwd = root })
+    input_only :: try support.run(&context, [context.compiler, "check", "--check", "second"], { cwd = root })
     try support.expect(&context, input_only.status == 0 and support.count(input_only.stdout, "seed\n") == 1 and support.count(input_only.stdout, "leaf\n") == 1 and support.count(input_only.stdout, "second\n") == 1, "a named check's inputs alone select all required producers")
-    selected :: try support.run(&context, [context.compiler, "check", "matches"], { cwd = root })
+    selected :: try support.run(&context, [context.compiler, "check", "--check", "matches"], { cwd = root })
     try support.expect(&context, selected.status == 0 and selected.stderr.len == 0 and support.count(selected.stdout, "seed\n") == 1 and support.count(selected.stdout, "leaf\n") == 1 and !support.contains(selected.stdout, "second\n"), "named checks run only their closure and rerun prerequisites in a new invocation")
     named :: try support.run(&context, [context.compiler, "build", "--artifact", "leaf"], { cwd = root })
     try support.expect(&context, named.status == 0 and support.count(named.stdout, "seed\n") == 1 and support.count(named.stdout, "leaf\n") == 1, "named command artifacts build without a default")
@@ -172,12 +192,12 @@ references_infer_dependencies_and_share_prerequisites test {
         arguments [][;0]u8 :: if (mem.eql(command, "build")) {
             yield &[context.compiler, command, "--artifact", "absent"]
         } else {
-            yield &[context.compiler, command, "absent"]
+            yield &[context.compiler, command, "--check", "absent"]
         }
         unknown :: try support.run(&context, arguments, { cwd = root })
         try support.expect(&context, unknown.status == 2 and unknown.stdout.len == 0 and support.contains(unknown.stderr, "absent"), "unknown selections fail before executing prerequisites")
     }
-    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {}\n")
+    try support.write(&context, config, "import \"@std/build\"\nconfigure proc(_ @mut build.Context) void ! build.Error {}\n")
     empty :: try support.run(&context, [context.compiler, "check"], { cwd = root })
     try support.expect(&context, empty.status == 2 and support.contains(empty.stderr, "check"), "no declared checks is not a successful CI run")
 }
@@ -208,8 +228,8 @@ invalid_graphs_fail_before_any_command test {
     cases :: [
         "_ = try make(b, \"bad\", &[build.output(probe, \"unlisted\")], &[\"done\"])\n",
         "_ = try make(b, \"probe\", &[build.file(\"probe.sh\")], &[\"done\"])\n",
-        "try build.check(b, { name = \"bad\", command = { tool = build.tool(probe) } })\n",
-        "try build.check(b, { name = \"same\", command = { tool = build.external(\"/bin/true\") } })\ntry build.check(b, { name = \"same\", command = { tool = build.external(\"/bin/true\") } })\n",
+        "_ = try build.check(b, { name = \"bad\", command = { tool = build.tool(probe) } })\n",
+        "_ = try build.check(b, { name = \"same\", command = { tool = build.external(\"/bin/true\") } })\n_ = try build.check(b, { name = \"same\", command = { tool = build.external(\"/bin/true\") } })\n",
         "other := build.Context{}\nforeign :: try make(&other, \"foreign\", &[build.file(\"probe.sh\")], &[\"done\"])\n_ = try make(b, \"bad\", &[build.output(foreign, \"done\")], &[\"done\"])\n",
         "_ = try make(b, \"collision\", &[build.file(\"probe.sh\")], &[\"same\", \"same/child\"])\n",
     ]
@@ -245,14 +265,14 @@ preflight_inspection_errors_name_declaration_and_path test {
     try support.write(&context, config,
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    try build.check(b, { name = "broken_cwd", command = { tool = build.external("/usr/bin/touch"), cwd = "loop", args = &[build.arg("executed")] } })
-        `    try build.check(b, { name = "broken_tree", inputs = &[build.tree("loop")], command = { tool = build.external("/usr/bin/touch"), args = &[build.arg("executed")] } })
+        `    _ = try build.check(b, { name = "broken_cwd", command = { tool = build.external("/usr/bin/touch"), cwd = "loop", args = &[build.arg("executed")] } })
+        `    _ = try build.check(b, { name = "broken_tree", inputs = &[build.tree("loop")], command = { tool = build.external("/usr/bin/touch"), args = &[build.arg("executed")] } })
         `}
         `
     )
-    cwd :: try support.run(&context, [context.compiler, "check", "broken_cwd"], { cwd = root })
+    cwd :: try support.run(&context, [context.compiler, "check", "--check", "broken_cwd"], { cwd = root })
     try support.expect(&context, cwd.status == 2 and cwd.stdout.len == 0 and support.contains(cwd.stderr, try support.concat(&context, ["broken_cwd: cannot inspect command working directory '", loop, "'"])), cwd.stderr)
-    tree :: try support.run(&context, [context.compiler, "check", "broken_tree"], { cwd = root })
+    tree :: try support.run(&context, [context.compiler, "check", "--check", "broken_tree"], { cwd = root })
     try support.expect(&context, tree.status == 2 and tree.stdout.len == 0 and support.contains(tree.stderr, "broken_tree: cannot inspect input tree 'loop'"), tree.stderr)
     try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "executed")) and !try support.exists(&context, try support.path(&context, root, "build")), "inspection errors stop preflight before commands or artifact directory creation")
 }
@@ -269,11 +289,11 @@ commands_preserve_argv_and_scope_cwd_and_environment_to_children test {
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
-        `    try build.check(b, { name = "options", command = {
+        `    _ = try build.check(b, { name = "options", command = {
         `        tool = build.external("/bin/sh"), cwd = "working directory", env = &[build.Env{ name = "HONEY_BUILD_ACCEPTANCE", value = "child only" }],
         `        args = &[build.path(build.file("inspect.sh")), build.arg(""), build.arg("two words"), build.arg("λ;$(touch injected)"), build.path(build.file("input"))],
         `    } })
-        `    try build.check(b, { name = "inherited", command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("inherited.sh"))] } })
+        `    _ = try build.check(b, { name = "inherited", command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("inherited.sh"))] } })
         `}
         `
     )
@@ -320,7 +340,7 @@ check_configuration_cannot_execute_foreign_functions test {
         `system c_func(command ?*c_char) c_int
         `configure proc(b @mut build.Context) void ! build.Error {
         `    result :: system("touch configuration-executed")
-        `    try build.check(b, { name = if (result == 0) "effect" else "failed", command = { tool = build.external("/usr/bin/printf"), args = &[build.arg("check ran\n")] } })
+        `    _ = try build.check(b, { name = if (result == 0) "effect" else "failed", command = { tool = build.external("/usr/bin/printf"), args = &[build.arg("check ran\n")] } })
         `}
         `
     )
@@ -340,6 +360,8 @@ legacy_configuration_reports_migration_for_explicit_builds test {
         "artifacts :: &[]\n",
         "checks :: &[]\n",
         "translate_c :: &[]\n",
+        "lint :: false\n",
+        "installation :: false\n",
     ] |declaration| {
         _ = try support.put(&context, root, "build.hon", try support.concat(&context, ["import \"@std/build\"\n", declaration]))
         built :: try support.run(&context, [context.compiler, "build", source, "-o", output], {})
@@ -349,6 +371,15 @@ legacy_configuration_reports_migration_for_explicit_builds test {
         }
     }
     try support.expect(&context, !try support.exists(&context, output), "legacy config rejection does not produce an executable")
+    stale :: try support.path(&context, context.temporary, "stale SDK")
+    try support.copy_tree(&context, try support.path(&context, context.root, "std"), try support.path(&context, stale, "std"), false)
+    _ = try support.put(&context, stale, "build.hon", "import \"@std/build\"\nconfigure proc(_ @mut build.Context) void ! build.Error {}\n")
+    moved :: try support.run(&context, &["/bin/mv", try support.path(&context, stale, "std/build/internal"), try support.path(&context, stale, "retained-build-internal")], {})
+    try support.expect_result(&context, moved, 0, "", "")
+    outdated :: try support.run(&context, &[context.compiler, "build", "--project", stale], {})
+    try support.expect(&context, outdated.status == 2 and outdated.stdout.len == 0
+        and support.contains(outdated.stderr, "std/build/internal") and support.contains(outdated.stderr, "update the vendored std/build")
+        and !try support.exists(&context, try support.path(&context, stale, "build")), "an outdated vendored SDK reports the missing package and its migration action before creating build outputs")
 }
 
 generated_publications_support_symlinked_build_and_reject_replaced_directories test {
@@ -441,7 +472,7 @@ compatibility_helper_descendants_share_the_native_check_lifetime test {
     )
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
-        `configure proc(b @mut build.Context) void ! build.Error { try build.check(b, { name = "held", command = { tool = build.external("/usr/bin/python3"), args = &[build.path(build.file("runner.py"))] } }) }
+        `configure proc(b @mut build.Context) void ! build.Error { _ = try build.check(b, { name = "held", command = { tool = build.external("/usr/bin/python3"), args = &[build.path(build.file("runner.py"))] } }) }
         `
     )
     checked :: try support.run(&context, ["/usr/bin/python3", "-c",
@@ -513,4 +544,275 @@ publication_refuses_backup_and_other_artifact_links test {
     }
     try support.expect(&context, mem.eql(try support.canonical(&context, second), first), "another artifact's publication link is unchanged")
     try support.expect(&context, mem.eql(try support.canonical(&context, backup), backup_target) and mem.eql(try support.read(&context, protected), "user-owned\n"), "an unmanaged backup remains unchanged")
+}
+
+executable_gate_cycle_is_rejected_before_outputs test {
+    context := try support.init("check gate cycle")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { return 0 }\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "app", root = build.tree("source") })
+        `    app :: try build.executable(b, { name = "app", default = true, source = src })
+        `    _ = try build.check(b, { name = "gate", command = { tool = build.tool(app) } })
+        `}
+        `
+    )
+    planner :: try support.path(&context, context.temporary, "planner")
+    compiled :: try support.run(&context, [context.compiler, "build", try support.path(&context, context.root, "tests/build/planner"), "-o", planner], {})
+    try support.expect_result(&context, compiled, 0, "", "")
+    rejected :: try support.run(&context, [planner, root, "cycle"], {})
+    try support.expect(&context, rejected.status == 2 and support.contains(rejected.stderr, "cycle"), "the only cycle crosses the executable gate and its command tool reference")
+    try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "build/app")), "gate cycles fail before compilation")
+    control :: try support.run(&context, [planner, root, "acyclic"], {})
+    try support.expect_result(&context, control, 0, "", "")
+    ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+    try support.expect_result(&context, ran, 0, "", "")
+}
+
+failing_test_gate_prevents_executable_output test {
+    context := try support.init("failed test gate")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { return 23 }\n")
+    unit :: try support.put(&context, root, "source/unit.test.hon", "import \"@std/testing\"\nunit test { try testing.expect(main() == 0) }\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "app", root = build.tree("source") })
+        `    unit :: try build.test_suite(b, { name = "unit", source = src })
+        `    _ = try build.executable(b, { name = "app", default = true, source = src, checks = &[unit] })
+        `}
+        `
+    )
+    output :: try support.path(&context, root, "build/app")
+    failed :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect(&context, failed.status == 1 and support.contains(failed.stderr, "0 passed, 1 failed") and !try support.exists(&context, output), "failing source tests block a valid production executable")
+    _ = try support.put(&context, root, "build/app", "existing output\n")
+    preserved :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect(&context, preserved.status == 1 and mem.eql(try support.read(&context, output), "existing output\n"), "failed tests preserve an existing executable")
+    try support.write(&context, unit, "import \"@std/testing\"\nunit test { try testing.expect(main() == 23) }\n")
+    built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect(&context, built.status == 0 and support.contains(built.stderr, "1 passed, 0 failed"), built.stderr)
+    ran :: try support.run(&context, [output], {})
+    try support.expect_result(&context, ran, 23, "", "")
+}
+
+built_clang_bootstraps_and_compiles_downstream_work test {
+    context := try support.init("built clang bootstrap")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    _ = try support.put(&context, root, "compiler/main.hon", "forward c_func() c_int\nmain proc() i32 { return i32(forward()) }\n")
+    _ = try support.put(&context, root, "wrapper.c",
+        `#include <stdio.h>
+        `#include <string.h>
+        `#include <unistd.h>
+        `extern int *_NSGetArgc(void);
+        `extern char ***_NSGetArgv(void);
+        `int forward(void) {
+        `    int argc = *_NSGetArgc();
+        `    char **argv = *_NSGetArgv();
+        `    const char *phase = "other";
+        `    for (int i = 1; i < argc; ++i) {
+        `        if (strstr(argv[i], "wrapper.c")) return 81;
+        `        if (strstr(argv[i], ".ll")) phase = "native";
+        `        if (!strcmp(argv[i], "-ast-dump=json")) phase = "translate";
+        `    }
+        `    FILE *log = fopen("clang-used", "a");
+        `    if (!log) return 82;
+        `    fprintf(log, "%s\n", phase);
+        `    fclose(log);
+        `    argv[0] = "/usr/bin/clang";
+        `    execv(argv[0], argv);
+        `    return 83;
+        `}
+        `
+    )
+    _ = try support.put(&context, root, "api.h", "enum { BUILT_CLANG_ANSWER = 42 };\n")
+    _ = try support.put(&context, root, "source/main.hon", "import \"@ffi/api\"\nmain proc() i32 { return api.BUILT_CLANG_ANSWER }\n")
+    _ = try support.put(&context, root, "source/unit.test.hon", "import \"@std/testing\"\nunit test { try testing.expect(main() == 42) }\n")
+    config :: try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    compiler :: try build.source(b, { name = "compiler", root = build.tree("compiler"), native = { inputs = &[build.file("wrapper.c")] } })
+        `    clang :: try build.executable(b, { name = "app", source = compiler })
+        `    _ = try build.test_suite(b, { name = "bootstrap_gate", source = compiler })
+        `    api :: try build.translate_c(b, { name = "api", headers = &[build.file("api.h")], selection = .all{} })
+        `    src :: try build.source(b, { name = "consumer", root = build.tree("source"), bindings = &[api] })
+        `    _ = try build.executable(b, { name = "consumer", default = true, source = src })
+        `    _ = try build.test_suite(b, { name = "unit", source = src })
+        `    try build.project(b, { tools = { clang = build.tool(clang) } })
+        `}
+        `
+    )
+    built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+    try support.expect_result(&context, built, 0, "", "")
+    log :: try support.path(&context, root, "clang-used")
+    calls :: try support.read(&context, log)
+    try support.expect(&context, support.contains(calls, "translate\n") and support.contains(calls, "native\n"), "the compiler artifact bootstraps with host Clang and its built wrapper handles downstream translation and linking")
+    ran :: try support.run(&context, [try support.path(&context, root, "build/consumer")], {})
+    try support.expect_result(&context, ran, 42, "", "")
+    try support.write(&context, log, "")
+    tested :: try support.run(&context, [context.compiler, "test", "--check", "unit"], { cwd = root })
+    try support.expect(&context, tested.status == 0 and support.contains(tested.stderr, "1 passed, 0 failed"), tested.stderr)
+    test_calls :: try support.read(&context, log)
+    try support.expect(&context, support.contains(test_calls, "translate\n") and support.contains(test_calls, "native\n"), "test compilation and its binding translation use the built project compiler")
+    planner :: try support.path(&context, context.temporary, "planner")
+    compiled :: try support.run(&context, [context.compiler, "build", try support.path(&context, context.root, "tests/build/planner"), "-o", planner], {})
+    try support.expect_result(&context, compiled, 0, "", "")
+    try support.remove(&context, try support.path(&context, root, "build/app"))
+    try support.write(&context, log, "")
+    rejected :: try support.run(&context, [planner, root, "cycle"], {})
+    try support.expect(&context, rejected.status == 2 and support.contains(rejected.stderr, "cycle") and !try support.exists(&context, try support.path(&context, root, "build/app")) and (try support.read(&context, log)).len == 0, "a compiler gated by tests that need that compiler remains a real cycle")
+    _ = config
+}
+
+nonfatal_lint_does_not_soften_a_required_compiler_gate test {
+    context := try support.init("nonfatal compiler gate")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    _ = try support.put(&context, root, "compiler/main.hon", "main proc() i32 {\n    value ?i32 :: 0\n    if (value) |answer| return answer\n    return 0\n}\n")
+    _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { return 0 }\n")
+    _ = try support.put(&context, root, "api.h", "enum { ANSWER = 42 };\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    compiler :: try build.source(b, { name = "compiler", root = build.tree("compiler") })
+        `    style :: try build.lint(b, { name = "compiler_style", source = compiler })
+        `    clang :: try build.executable(b, { name = "clang", source = compiler, checks = &[style] })
+        `    api :: try build.translate_c(b, { name = "api", headers = &[build.file("api.h")], selection = .all{} })
+        `    src :: try build.source(b, { name = "consumer", root = build.tree("source"), bindings = &[api] })
+        `    _ = try build.lint(b, { name = "consumer_style", source = src })
+        `    try build.project(b, { tools = { clang = build.tool(clang) } })
+        `}
+        `
+    )
+    direct :: try support.run(&context, [context.compiler, "lint", "--check", "compiler_style", "--nonfatal"], { cwd = root })
+    try support.expect(&context, direct.status == 0 and support.contains(direct.stderr, "lint[redundant_capture_parens]"), "an explicitly selected standalone lint can report nonfatal findings")
+    gated :: try support.run(&context, [context.compiler, "lint", "--nonfatal"], { cwd = root })
+    try support.expect(&context, gated.status == 1 and support.contains(gated.stderr, "lint[redundant_capture_parens]") and !try support.exists(&context, try support.path(&context, root, "build/clang")), "a lint root that also gates a required compiler still fails before compiling the tool")
+}
+
+selected_direct_inputs_are_preflighted_before_generators test {
+    context := try support.init("selected source preflight")
+    defer support.deinit(&context)
+    for [
+        "root = build.tree(\"missing-source\")",
+        "root = build.tree(\"source\"), native = { inputs = &[build.file(\"missing-native.c\")] }",
+        "root = build.tree(\"source\"), native = { includes = &[build.tree(\"missing-include\")] }",
+        "root = build.tree(\"source\")",
+    ] |source, index| {
+        root :: try fixture(&context, try support.number(&context, index))
+        _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { return 0 }\n")
+        _ = try support.put(&context, root, "generate.sh", "touch executed\nprintf 'enum { ANSWER = 42 };\\n' > \"$1/api.h\"\n")
+        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [
+            `import "@std/build"
+            `configure proc(b @mut build.Context) void ! build.Error {
+            `    headers :: try build.generate(b, { name = "headers", outputs = &["api.h"], command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("generate.sh")), build.destination()] } })
+            `    api :: try build.translate_c(b, { name = "api", headers = &[build.output(headers, "api.h")], selection = .all{} })
+            ,
+            "    src :: try build.source(b, { name = \"selected\", bindings = &[api], ", source, " })\n",
+            "    _ = try build.executable(b, { name = \"app\", default = true, source = src })\n",
+            if (index == 3) "    try build.project(b, { tools = { sysroot = build.tree(\"missing-sdk\") } })\n" else "",
+            "}\n",
+        ]))
+        rejected :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+        try support.expect(&context, rejected.status == 2 and support.contains(rejected.stderr, "missing-") and !try support.exists(&context, try support.path(&context, root, "executed")) and !try support.exists(&context, try support.path(&context, root, "build")), "missing directly selected source, native, include and sysroot inputs prevent generator effects and publication")
+        if (index == 0) {
+            for ["run", "emit-llvm"] |command| {
+                named :: try support.run(&context, [context.compiler, command, "--source", "selected"], { cwd = root })
+                try support.expect(&context, named.status == 2 and support.contains(named.stderr, "missing-source") and !try support.exists(&context, try support.path(&context, root, "executed")) and !try support.exists(&context, try support.path(&context, root, "build")), "named source operations preflight the direct source before producing binding headers")
+            }
+        }
+    }
+}
+
+configured_output_filenames_are_relative_to_the_invocation_directory test {
+    context := try support.init("configured bare output")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { return 42 }\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    _ = try build.executable(b, { name = "app", default = true, source = try build.source(b, { name = "app", root = build.tree("source") }) })
+        `}
+        `
+    )
+    for ["out", "x"] |name| {
+        built :: try support.run(&context, [context.compiler, "build", "--project", "project", "-o", name], { cwd = context.temporary })
+        try support.expect_result(&context, built, 0, "", "")
+        output :: try support.path(&context, context.temporary, name)
+        try support.expect(&context, try support.is_file(&context, output), "a bare output is a file in the caller's directory")
+        ran :: try support.run(&context, [output], {})
+        try support.expect_result(&context, ran, 42, "", "")
+        try support.expect(&context, !try support.exists(&context, try support.path(&context, root, name)), "the project directory does not receive the caller's output override")
+    }
+    try support.expect(&context, !try support.exists(&context, try support.path(&context, context.temporary, "o")), "preparing out does not create a stray o directory")
+}
+
+forced_library_lookup_searches_the_configured_sysroot test {
+    context := try support.init("configured SDK libraries")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    library :: "honey_sdk_only_answer"
+    native :: try support.put(&context, root, "answer.c", "int honey_sdk_only_answer(void) { return 42; }\n")
+    object :: try support.path(&context, root, "answer.o")
+    compiled :: try support.run(&context, ["/usr/bin/clang", "-target", "arm64-apple-macosx11.0.0", "-c", native, "-o", object], {})
+    try support.expect_result(&context, compiled, 0, "", "")
+    libraries :: try support.path(&context, root, "sdk/usr/lib")
+    try support.directory(&context, libraries)
+    archive :: try support.path(&context, libraries, "libhoney_sdk_only_answer.a")
+    archived :: try support.run(&context, ["/usr/bin/ar", "rcs", archive, object], {})
+    try support.expect_result(&context, archived, 0, "", "")
+    dynamic :: try support.path(&context, libraries, "libhoney_sdk_only_answer.dylib")
+    shared :: try support.run(&context, ["/usr/bin/clang", "-target", "arm64-apple-macosx11.0.0", "-dynamiclib", native, "-install_name", dynamic, "-o", dynamic], {})
+    try support.expect_result(&context, shared, 0, "", "")
+    wrapper :: try support.put(&context, root, "clang",
+        `#!/usr/bin/python3
+        `import os, sys
+        `args = sys.argv[1:]
+        `index = args.index("-isysroot")
+        `assert args[index + 1] == os.path.join(os.path.dirname(__file__), "sdk")
+        `del args[index:index + 2]
+        `os.execv("/usr/bin/clang", ["clang", *args])
+        `
+    )
+    executable :: try support.run(&context, ["/bin/chmod", "+x", wrapper], {})
+    try support.expect_result(&context, executable, 0, "", "")
+    _ = try support.put(&context, root, "source/main.hon", "honey_sdk_only_answer c_func() c_int\nmain proc() i32 { return i32(honey_sdk_only_answer()) }\n")
+    for ["static", "shared"] |mode| {
+        _ = try support.put(&context, root, "build.hon", try support.concat(&context, [
+            "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n",
+            "    try build.project(b, { tools = { clang = build.external(\"", wrapper, "\"), sysroot = build.tree(\"sdk\") } })\n",
+            "    src :: try build.source(b, { name = \"app\", root = build.tree(\"source\"), native = { libraries = &[\"", library, "\"], linkage = .", mode, " } })\n",
+            "    _ = try build.executable(b, { name = \"app\", default = true, source = src })\n}\n",
+        ]))
+        built :: try support.run(&context, [context.compiler, "build"], { cwd = root })
+        try support.expect_result(&context, built, 0, "", "")
+        ran :: try support.run(&context, [try support.path(&context, root, "build/app")], {})
+        try support.expect_result(&context, ran, 42, "", "")
+    }
+}
+
+explicit_translation_tool_and_sysroot_are_relative_to_cwd test {
+    context := try support.init("translation override cwd")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    try support.remove(&context, try support.path(&context, root, "ffi"))
+    try support.directory(&context, try support.path(&context, root, "ffi"))
+    try support.symlink(&context, try support.path(&context, context.root, "ffi/c"), try support.path(&context, root, "ffi/c"))
+    _ = try support.put(&context, root, "build.hon", "import \"@std/build\"\nconfigure proc(_ @mut build.Context) void ! build.Error {}\n")
+    _ = try support.put(&context, context.temporary, "sdk/usr/include/only_here.h", "enum { CWD_SDK_ANSWER = 42 };\n")
+    _ = try support.put(&context, context.temporary, "api.h", "#include <only_here.h>\n")
+    wrapper :: try support.put(&context, context.temporary, "wrapper", "#!/bin/sh\ntouch \"$(dirname \"$0\")/wrapper-used\"\nexec /usr/bin/clang \"$@\"\n")
+    executable :: try support.run(&context, ["/bin/chmod", "+x", wrapper], {})
+    try support.expect_result(&context, executable, 0, "", "")
+    translated :: try support.run(&context, [context.compiler, "translate-c", "cwd_api", "--project", "project", "--clang", "./wrapper", "--sysroot", "./sdk", "--header", "api.h", "--symbol", "CWD_SDK_ANSWER"], { cwd = context.temporary })
+    try support.expect_result(&context, translated, 0, "", "")
+    try support.expect(&context, try support.exists(&context, try support.path(&context, context.temporary, "wrapper-used")), "explicit relative compiler override executes the caller's wrapper")
+    generated :: try support.read(&context, try support.path(&context, root, "ffi/cwd_api/bindings.hon"))
+    try support.expect(&context, support.contains(generated, "CWD_SDK_ANSWER"), generated)
 }

@@ -170,13 +170,13 @@ def main():
             for name in ("std", "ffi"):
                 (distribution / name).symlink_to(snapshot / name, target_is_directory=True)
             run(evidence, "launch-stage1", executable, "build", snapshot / "source", "-o", stage1, cwd=snapshot, own_group=own_group)
-            run(evidence, "launch-build", stage1, "build", HONEY / "source", "-o", compiler, "--release", own_group=own_group)
+            run(evidence, "launch-build", stage1, "build", "--project", HONEY, "--artifact", "honey", "-o", compiler, "--release", own_group=own_group)
             stage1.unlink()
         for name in ("source", "programs", "tests"):
             (distribution / name).symlink_to(HONEY / name, target_is_directory=True)
         (evidence / "compiler.sha256").write_text(hashlib.sha256(compiler.read_bytes()).hexdigest() + "\n")
         _, usage = run(evidence, "doctor", compiler, expected=2, echo=False, own_group=own_group)
-        if b"usage: honey run <file-or-directory>" not in usage:
+        if b"usage: honey build" not in usage or b"--source NAME" not in usage:
             raise RuntimeError("fresh compiler failed its CLI usage probe")
         run(evidence, "reference", sys.executable, ROOT / "test/verify_reference.py", distribution, "--compiler", env=environment, own_group=own_group)
         (evidence / "result.txt").write_text("PASS: compiler/highlighter compatibility\n")

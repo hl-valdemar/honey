@@ -9,7 +9,7 @@ finding :: "lint[redundant_capture_parens]: redundant outer parentheses around v
 capture_source :: "main proc() i32 {\n    value ?i32 :: 42\n    if (value) |answer| return answer\n    return 0\n}\n"
 
 @hide:file
-project_config :: "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n_ = try build.executable(b, { name = \"app\", default = true, source = \"source\" })\n}\n"
+project_config :: "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n    src :: try build.source(b, { name = \"app\", root = build.tree(\"source\") })\n    style :: try build.lint(b, { name = \"style\", source = src, violations = .fail })\n    _ = try build.executable(b, { name = \"app\", default = true, source = src, checks = &[style] })\n}\n"
 
 @hide:file
 fixture proc(context @mut support.Context, name []u8) [;0]u8 ! support.Error {
@@ -20,7 +20,7 @@ fixture proc(context @mut support.Context, name []u8) [;0]u8 ! support.Error {
     return root
 }
 
-standalone_uses_typed_config_and_ignores_on_build test {
+registered_lint_uses_typed_policy_and_standalone_is_independent test {
     context := try support.init("lint standalone")
     defer support.deinit(&context)
     root :: try fixture(&context, "project")
@@ -29,29 +29,33 @@ standalone_uses_typed_config_and_ignores_on_build test {
     _ = try support.put(&context, root, "source/ignored.hon", "broken proc(\n")
     try support.write(&context, config,
         `import "@std/build"
-        `configure proc(b @mut build.Context) void ! build.Error { _ = try build.executable(b, { name = "app", default = true, source = "custom checks" }) }
         `enabled proc() bool { return 3 * 7 == 21 }
-        `lint_settings proc() build.LintConfig {
-        `    return { on_build = false, fail_on_violation = $enabled(), rules = { redundant_capture_parens = $enabled() } }
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    src :: try build.source(b, { name = "app", root = build.tree("custom checks") })
+        `    _ = try build.lint(b, { name = "style", source = src, rules = { redundant_capture_parens = enabled() } })
         `}
-        `lint :: $lint_settings()
         `
     )
     nested :: try support.path(&context, root, "nested/working directory")
     try support.directory(&context, nested)
     fatal :: try support.run(&context, [context.compiler, "lint"], { cwd = nested })
-    try support.expect(&context, fatal.status == 1 and fatal.stdout.len == 0 and support.count(fatal.stderr, finding) == 1, "standalone evaluates typed top-level lint settings despite on_build=false")
+    try support.expect(&context, fatal.status == 1 and fatal.stdout.len == 0 and support.count(fatal.stderr, finding) == 1, "registered source-only lint evaluates typed rule settings")
     location :: try support.concat(&context, ["--> ", source, ":3:8\n"])
     try support.expect(&context, support.contains(fatal.stderr, location) and support.contains(fatal.stderr, "3 |     if (value) |answer| return answer\n") and support.contains(fatal.stderr, "^"), "finding names the actual source, line, column and source excerpt")
+    checked :: try support.run(&context, [context.compiler, "check", "--check", "style", "--project", root], {})
+    try support.expect(&context, checked.status == 1 and mem.eql(checked.stderr, fatal.stderr), "check routes use the same lint findings policy")
     nonfatal :: try support.run(&context, [context.compiler, "lint", "--nonfatal"], { cwd = nested })
     try support.expect(&context, nonfatal.status == 0 and mem.eql(nonfatal.stderr, fatal.stderr), "--nonfatal changes only the violation exit status")
     explicit :: try support.run(&context, [context.compiler, "lint", source], { cwd = context.temporary })
-    try support.expect(&context, explicit.status == 1 and mem.eql(explicit.stderr, fatal.stderr), "explicit file lint loads the same optional typed config")
-    try support.write(&context, config, try support.concat(&context, [project_config, "lint :: build.LintConfig{ fail_on_violation = false }\n"]))
-    configured_nonfatal :: try support.run(&context, [context.compiler, "lint", source], {})
-    try support.expect(&context, configured_nonfatal.status == 0 and mem.eql(configured_nonfatal.stderr, fatal.stderr), "configured nonfatal lint still renders findings")
-    try support.write(&context, config, try support.concat(&context, [project_config, "lint :: build.LintConfig{ rules = { redundant_capture_parens = false } }\n"]))
-    disabled :: try support.run(&context, [context.compiler, "lint", source], {})
+    try support.expect(&context, explicit.status == 1 and mem.eql(explicit.stderr, fatal.stderr), "standalone file lint uses default policy independently of registered checks")
+    configured :: try support.read(&context, config)
+    try support.write(&context, config, try support.replace(&context, configured, "name = \"style\", source = src", "name = \"style\", source = src, violations = .report"))
+    configured_nonfatal :: try support.run(&context, [context.compiler, "lint", "--check", "style", "--project", root], {})
+    try support.expect(&context, configured_nonfatal.status == 0 and mem.eql(configured_nonfatal.stderr, fatal.stderr), "report policy retains findings on registered lint")
+    still_fatal :: try support.run(&context, [context.compiler, "lint", source], {})
+    try support.expect(&context, still_fatal.status == 1 and mem.eql(still_fatal.stderr, fatal.stderr), "standalone lint never borrows a matching configured source's policy")
+    try support.write(&context, config, try support.replace(&context, configured, "redundant_capture_parens = enabled()", "redundant_capture_parens = false"))
+    disabled :: try support.run(&context, [context.compiler, "lint", "--check", "style", "--project", root], {})
     try support.expect_result(&context, disabled, 0, "", "")
     try support.expect(&context, try fs.kind(context.allocator, try support.path(&context, root, "build")) == .missing, "standalone lint never creates a build directory")
 }
@@ -62,17 +66,17 @@ build_lint_blocks_outputs_and_nonfatal_builds_continue test {
     root :: try fixture(&context, "project")
     source :: try support.put(&context, root, "source/main.hon", capture_source)
     config :: try support.path(&context, root, "build.hon")
-    fatal_config :: try support.concat(&context, [project_config, "lint :: build.LintConfig{ on_build = true }\n"])
-    nonfatal_config :: try support.concat(&context, [project_config, "lint :: build.LintConfig{ on_build = true, fail_on_violation = false }\n"])
+    fatal_config :: project_config
+    nonfatal_config :: try support.replace(&context, project_config, "violations = .fail", "violations = .report")
     project_output :: try support.path(&context, root, "build/app")
     explicit_output :: try support.path(&context, context.temporary, "explicit output/app")
     for [false, true] |explicit| {
         output :: if (explicit) explicit_output else project_output
         directory :: if (explicit) try support.path(&context, context.temporary, "explicit output") else try support.path(&context, root, "build")
         arguments [][;0]u8 :: if (explicit) {
-            yield &[context.compiler, "build", source, "-o", output]
+            yield &[context.compiler, "build", "--project", root, "--artifact", "app", "-o", output]
         } else {
-            yield &[context.compiler, "build", root]
+            yield &[context.compiler, "build", "--project", root]
         }
         try support.write(&context, config, fatal_config)
         blocked :: try support.run(&context, arguments, {})
@@ -92,25 +96,25 @@ build_lint_blocks_outputs_and_nonfatal_builds_continue test {
     ran :: try support.run(&context, [context.compiler, "run", source], {})
     try support.expect_result(&context, ran, 42, "", "")
     emitted :: try support.run(&context, [context.compiler, "emit-llvm", source], {})
-    try support.expect(&context, emitted.status == 0 and !support.contains(emitted.stderr, finding) and support.contains(emitted.stdout, "define"), "on_build does not enable lint for IR emission")
+    try support.expect(&context, emitted.status == 0 and !support.contains(emitted.stderr, finding) and support.contains(emitted.stdout, "define"), "executable gates do not lint standalone IR emission")
 }
 
 nonfatal_lint_does_not_hide_compiler_or_infrastructure_errors test {
     context := try support.init("lint failure classes")
     defer support.deinit(&context)
     root :: try fixture(&context, "project")
-    _ = try support.put(&context, root, "build.hon", try support.concat(&context, [project_config, "lint :: build.LintConfig{ on_build = true, fail_on_violation = false }\n"]))
+    _ = try support.put(&context, root, "build.hon", try support.replace(&context, project_config, "violations = .fail", "violations = .report"))
     source :: try support.put(&context, root, "source/main.hon", try support.replace(&context, capture_source, "return answer", "return true"))
     syntax_only :: try support.run(&context, [context.compiler, "lint", source, "--nonfatal"], {})
     try support.expect(&context, syntax_only.status == 0 and support.contains(syntax_only.stderr, finding), "standalone lint does not perform semantic typechecking")
-    type_error :: try support.run(&context, [context.compiler, "build", source, "-o", context.executable], {})
+    type_error :: try support.run(&context, [context.compiler, "build", "--project", root, "--artifact", "app", "-o", context.executable], {})
     try support.expect(&context, type_error.status == 1 and support.contains(type_error.stderr, finding) and support.contains(type_error.stderr, "error:"), "nonfatal lint still fails a compiler type error")
     try support.write(&context, source, "main proc() i32 {\n    return\n")
     for ["lint", "build"] |command| {
         arguments [][;0]u8 :: if mem.eql(command, "lint") {
             yield &[context.compiler, command, source, "--nonfatal"]
         } else {
-            yield &[context.compiler, command, source, "-o", context.executable]
+            yield &[context.compiler, command, "--project", root, "--artifact", "app", "-o", context.executable]
         }
         syntax_error :: try support.run(&context, arguments, {})
         try support.expect(&context, syntax_error.status == 1 and support.contains(syntax_error.stderr, "error:"), "nonfatal lint never turns compiler syntax failure into success")
@@ -118,7 +122,7 @@ nonfatal_lint_does_not_hide_compiler_or_infrastructure_errors test {
     try support.write(&context, source, capture_source)
     blocker :: try support.put(&context, context.temporary, "not a directory", "blocked\n")
     output :: try support.path(&context, blocker, "app")
-    infrastructure :: try support.run(&context, [context.compiler, "build", source, "-o", output], {})
+    infrastructure :: try support.run(&context, [context.compiler, "build", "--project", root, "--artifact", "app", "-o", output], {})
     try support.expect(&context, infrastructure.status == 2, "nonfatal findings do not downgrade output infrastructure failures")
     missing :: try support.path(&context, context.temporary, "missing.hon")
     missing_path :: try support.run(&context, [context.compiler, "lint", missing, "--nonfatal"], {})
@@ -133,18 +137,20 @@ invalid_and_missing_config_remain_usage_failures test {
     source :: try support.put(&context, root, "source/main.hon", capture_source)
     config :: try support.path(&context, root, "build.hon")
     for [
-        "lint :: build.LintConfig{\n",
-        "lint :: build.LintConfig{ rules = { unknown_rule = false } }\n",
-        "lint :: build.LintConfig{ fail_on_violation = 7 }\n",
-        "lint :: false\n",
+        "_ = try build.lint(b, { name = \"style\", source = src, rules = { unknown_rule = false } })\n",
+        "_ = try build.lint(b, { name = \"style\", source = src, violations = 7 })\n",
+        "_ = try build.lint(b, false)\n",
     ] |declaration| {
-        try support.write(&context, config, try support.concat(&context, [project_config, declaration]))
+        text :: try support.concat(&context, ["import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\nsrc :: try build.source(b, { name = \"app\", root = build.tree(\"source\") })\n", declaration, "}\n"])
+        try support.write(&context, config, text)
         rejected :: try support.run(&context, [context.compiler, "lint", source, "--nonfatal"], {})
-        try support.expect(&context, rejected.status == 2 and rejected.stderr.len != 0, "malformed, unknown-rule and wrongly typed lint config stay status 2 under --nonfatal")
+        try support.expect(&context, rejected.status == 2 and rejected.stderr.len != 0, "unknown-rule and wrongly typed lint definitions stay status 2 under --nonfatal")
     }
-    try support.write(&context, config, "# required configure procedure is absent\n")
+    try support.write(&context, config, "# project-root marker\n")
     absent :: try support.run(&context, [context.compiler, "lint", "--nonfatal"], { cwd = root })
-    try support.expect(&context, absent.status == 2 and support.contains(absent.stderr, "configure"), "implicit lint requires a configure procedure")
+    try support.expect(&context, absent.status == 2 and support.contains(absent.stderr, "no matching checks") and !support.contains(absent.stderr, "build config"), "marker-only metadata loads successfully but has no lint check to select")
+    marker_standalone :: try support.run(&context, [context.compiler, "lint", source, "--nonfatal"], { cwd = root })
+    try support.expect(&context, marker_standalone.status == 0 and support.count(marker_standalone.stderr, finding) == 1, "standalone lint remains available in a marker-only project")
     unconfigured :: try support.path(&context, context.temporary, "no project")
     standalone :: try support.put(&context, unconfigured, "main.hon", capture_source)
     no_config :: try support.run(&context, [context.compiler, "lint", "--nonfatal"], { cwd = unconfigured })
@@ -159,7 +165,7 @@ imported_dependency_findings_are_excluded test {
     context := try support.init("lint package boundary")
     defer support.deinit(&context)
     root :: try fixture(&context, "project")
-    _ = try support.put(&context, root, "build.hon", try support.concat(&context, [project_config, "lint :: build.LintConfig{ on_build = true }\n"]))
+    _ = try support.put(&context, root, "build.hon", project_config)
     dependency :: try support.put(&context, root, "dependency/dependency.hon", "answer proc() i32 {\n    value ?i32 :: 42\n    if (value) |result| return result\n    return 0\n}\n")
     source :: try support.put(&context, root, "source/main.hon", "import \"@dependency\"\nmain proc() i32 { return dependency.answer() }\n")
     package :: try support.path(&context, root, "source")
@@ -172,11 +178,35 @@ imported_dependency_findings_are_excluded test {
     try support.write(&context, source, "import \"@dependency\"\nmain proc() i32 {\n    value ?i32 :: dependency.answer()\n    if (value) |answer| return answer\n    return 0\n}\n")
     for ["lint", "build"] |command| {
         arguments [][;0]u8 :: if mem.eql(command, "lint") {
-            yield &[context.compiler, command, package]
+            yield &[context.compiler, command, "--check", "style", "--project", root]
         } else {
             yield &[context.compiler, command, root]
         }
         rejected :: try support.run(&context, arguments, {})
-        try support.expect(&context, rejected.status == 1 and support.count(rejected.stderr, finding) == 1 and support.contains(rejected.stderr, source) and !support.contains(rejected.stderr, dependency), "standalone and automatic lint report only root-package sources")
+        try support.expect(&context, rejected.status == 1 and support.count(rejected.stderr, finding) == 1 and support.contains(rejected.stderr, source) and !support.contains(rejected.stderr, dependency), "registered lint and executable gates report only root-package sources")
     }
+}
+
+nonfatal_selected_lint_does_not_override_tool_gates test {
+    context := try support.init("lint prerequisite policy")
+    defer support.deinit(&context)
+    root :: try fixture(&context, "project")
+    _ = try support.put(&context, root, "tool/main.hon", capture_source)
+    _ = try support.put(&context, root, "source/main.hon", "main proc() i32 { return 0 }\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    tool_src :: try build.source(b, { name = "tool", root = build.tree("tool") })
+        `    gate :: try build.lint(b, { name = "tool_style", source = tool_src })
+        `    tool :: try build.executable(b, { name = "tool", source = tool_src, checks = &[gate] })
+        `    headers :: try build.generate(b, { name = "headers", outputs = &["api.h"], command = { tool = build.tool(tool), args = &[build.destination()] } })
+        `    api :: try build.translate_c(b, { name = "api", headers = &[build.output(headers, "api.h")], selection = .all{} })
+        `    src :: try build.source(b, { name = "app", root = build.tree("source"), bindings = &[api] })
+        `    _ = try build.lint(b, { name = "app_style", source = src })
+        `}
+        `
+    )
+    rejected :: try support.run(&context, [context.compiler, "lint", "--check", "app_style", "--nonfatal", "--project", root], {})
+    try support.expect(&context, rejected.status == 1 and support.count(rejected.stderr, finding) == 1 and support.contains(rejected.stderr, "tool/main.hon"), "nonfatal applies only to selected lint, never unrelated prerequisite gates")
+    try support.expect(&context, !try support.exists(&context, try support.path(&context, root, "build/tool")), "fatal prerequisite lint prevents native tool compilation")
 }
