@@ -1,12 +1,40 @@
 import contextlib
 import io
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import verify
+
+
+class VerificationGuardTest(unittest.TestCase):
+    def test_optimized_python_fails_before_allocating_evidence(self):
+        for flags, optimization in ((["-O"], ""), (["-OO"], ""), ([], "1"), ([], "2")):
+            with self.subTest(flags=flags, optimization=optimization), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                helper = root / ".omp/skills/verify-honey/scripts/verify.py"
+                helper.parent.mkdir(parents=True)
+                shutil.copyfile(verify.__file__, helper)
+                result = subprocess.run(
+                    [sys.executable, *flags, str(helper), "execution"],
+                    env={**os.environ, "PYTHONOPTIMIZE": optimization},
+                    cwd=root, capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"verification requires assertions", result.stderr)
+                self.assertFalse((root / "build").exists())
+
+    def test_unexpected_program_output_fails_verification(self):
+        for stdout, stderr in ((b"unexpected output\n", b""), (b"", b"unexpected diagnostic\n")):
+            with self.subTest(stdout=stdout, stderr=stderr):
+                with self.assertRaisesRegex(RuntimeError, "expected empty stdout and stderr"):
+                    verify.require_silent(stdout, stderr)
 
 
 class StartupCleanupTest(unittest.TestCase):
@@ -25,7 +53,6 @@ class StartupCleanupTest(unittest.TestCase):
                 path = Path(allocate(*args, **kwargs))
                 created[kind] = path
                 if kind == "evidence":
-                    # Exercise a real filesystem error, not a mocked write.
                     (path / "run.json").mkdir()
                 return str(path)
 

@@ -73,23 +73,13 @@ bindings use a private FFI view with one importer-owned shared `__c_types` merge
 
 ## definitions
 
-| operation | result | required fields |
-| --- | --- | --- |
-| `project` | `void` | optional shared `target` and `tools` |
-| `source` | `SourceRef` | `name`, `root Ref` |
-| `executable` | `ExecutableRef` | `name`, `source SourceRef` |
-| `translate_c` | `BindingsRef` | `name`, `headers []Ref`, `selection` |
-| `generate` | `GeneratedRef` | `name`, `command`, `outputs` |
-| `lint` | `CheckRef` | `name`, `source SourceRef` |
-| `test_suite` | `CheckRef` | `name`, `source SourceRef` |
-| `check` | `CheckRef` | `name`, `command` |
-| `install` | `void` | `executable ExecutableRef` |
+[build API](../std/build/build.hon) defines the operations; [configuration types](../std/build/internal/internal.hon) define their fields and defaults.
 
-all operations are qualified with `build.` and take the context first. context-owned definitions copy retained text and slices. source, artifact, and check names have separate namespaces. artifact names are unique across producer kinds and must remain distinct under output filesystem case-folding and normalization. handles must belong to this context and have the expected kind.
+source, artifact, and check names have separate namespaces. artifact names must remain distinct under output filesystem case-folding and normalization.
 
-`Source.bindings []BindingsRef` and all optional slices default empty. `Source.native` holds `libraries`, `lib_paths []Ref`, `includes []Ref`, `defines`, `inputs []Ref`, `flags`, `frameworks`, `rpaths`, and `linkage = .automatic`. native inputs are files; include and library paths are directories. flags are literal arguments and never establish dependencies. `.static` and `.shared` select dependency libraries, not executable output kinds.
+native inputs are files; include and library paths are directories. flags are literal arguments and never establish dependencies. `.static` and `.shared` select dependency libraries, not executable output kinds.
 
-`TranslateC.selection` is `.all{}` or `.symbols{&[... ]}` with nonempty symbols. optional `includes []Ref`, `defines`, and `omit_prefix` default empty. prefixes are nonempty C identifiers; the first matching prefix is removed. package names cannot be `c` or `__c_types`. compiler and sysroot settings belong to `Project.tools`, not individual translations.
+translation prefixes are nonempty C identifiers; the first matching prefix is removed. package names cannot be `c` or `__c_types`.
 
 `Generate.outputs` is nonempty. output paths are relative to the private destination, cannot be absolute or contain `..`, and cannot overlap. every declared output must exist as a file before consumers run. `inputs []Ref` may be empty; tool and argument references still establish dependencies.
 
@@ -110,7 +100,7 @@ all operations are qualified with `build.` and take the context first. context-o
 | `arg(text)` | literal argument with no dependency |
 | `destination()` | generator's private output directory |
 
-`Command` requires `tool`; optional fields are `args []Arg`, `cwd = "."`, `env []Env`, and positive `timeout_seconds = 300`. environment entries have `name` and `value`. `Check` accepts additional `inputs []Ref`. commands inherit streams and environment. overrides and working directories affect only the child. literal arguments have no shell expansion. referenced paths resolve from the project, regardless of command working directory. supervised process groups are cleaned up on timeout, cancellation, or owner exit.
+commands inherit streams and environment. overrides and working directories affect only the child. literal arguments have no shell expansion. referenced paths resolve from the project, regardless of command working directory. supervised process groups are cleaned up on timeout, cancellation, or owner exit.
 
 ## selection and execution
 

@@ -12,10 +12,17 @@ import subprocess
 import tempfile
 
 
+def require_silent(stdout, stderr):
+    if stdout or stderr:
+        raise RuntimeError(f"expected empty stdout and stderr, got {stdout!r}, {stderr!r}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("feature", choices=("execution", "native", "projects", "tests", "bindings"))
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("verification requires assertions; rerun without Python -O or PYTHONOPTIMIZE")
     root = Path(__file__).resolve().parents[4]
     evidence_root = root / "build/verification/honey"
     evidence_root.mkdir(parents=True, exist_ok=True)
@@ -31,7 +38,6 @@ def main():
             try:
                 status = process.wait(timeout=300)
             except BaseException:
-                # Kill only this action's process group, including compiler children.
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -81,7 +87,6 @@ def main():
         digest = hashlib.sha256(compiler.read_bytes()).hexdigest()
         (evidence / "compiler.sha256").write_text(digest + "\n")
 
-        # Doctor: no version flag exists. Check this build's identity and public usage.
         _, usage = run("doctor", 2, compiler)
         assert b"usage: honey build" in usage and b"--source NAME" in usage, usage
         assert os.access(compiler, os.X_OK)
@@ -100,7 +105,7 @@ def main():
             if args.feature == "execution":
                 for label, entry in (("file", source), ("directory", package)):
                     stdout, stderr = run("execution-" + label, 120, compiler, "run", entry)
-                    assert stdout == stderr == b"", (stdout, stderr)
+                    require_silent(stdout, stderr)
                 argument_project = scratch / "argument project"
                 run("execution-project-new", 0, compiler, "new", argument_project)
                 source = argument_project / "source/main.hon"
@@ -123,14 +128,14 @@ def main():
                 for label, entry in (("file", source), ("directory", package)):
                     stdout, stderr = run("execution-arguments-" + label, 23, compiler, "run",
                                          entry, entry, "a b", "", "héllø 世界", "--release")
-                    assert stdout == stderr == b"", (stdout, stderr)
+                    require_silent(stdout, stderr)
                     stdout, stderr = run("execution-no-arguments-" + label, 80, compiler, "run", entry)
-                    assert stdout == stderr == b"", (stdout, stderr)
+                    require_silent(stdout, stderr)
                 for mode in ("--debug", "--release"):
                     stdout, stderr = run("execution-named-" + mode[2:], 23, compiler, "run", mode,
                                          "--project", argument_project, "--source", "app", "--",
                                          package, "a b", "", "héllø 世界", "--release")
-                    assert stdout == stderr == b"", (stdout, stderr)
+                    require_silent(stdout, stderr)
             else:
                 for entry_label, entry in (("file", source), ("directory", package)):
                     for mode in ("--debug", "--release"):
@@ -138,13 +143,14 @@ def main():
                         executable = scratch / label
                         run(label + "-build", 0, compiler, "build", entry, "-o", executable, mode)
                         stdout, stderr = run(label + "-run", 120, executable)
-                        assert stdout == stderr == b"", (stdout, stderr)
+                        require_silent(stdout, stderr)
                         run(label + "-metadata", 0, "file", executable)
                 for label, entry in (("file", source), ("directory", package)):
                     run("native-ir-" + label, 0, compiler, "emit-llvm", entry)
                     executable = scratch / ("from-ir-" + label)
                     run("native-ir-" + label + "-link", 0, "clang", "-target", "arm64-apple-macosx11.0.0", "-x", "ir", evidence / ("native-ir-" + label + ".stdout"), "-o", executable)
-                    run("native-ir-" + label + "-run", 120, executable)
+                    stdout, stderr = run("native-ir-" + label + "-run", 120, executable)
+                    require_silent(stdout, stderr)
 
         if args.feature in ("projects", "tests", "bindings"):
             project = scratch / "hello honey"
@@ -156,7 +162,8 @@ def main():
 
             if args.feature == "projects":
                 run("project-fresh-build", 0, compiler, "build", project)
-                run("project-fresh-run", 0, project / "build/app")
+                stdout, stderr = run("project-fresh-run", 0, project / "build/app")
+                require_silent(stdout, stderr)
                 source = project / "source/main.hon"
                 source.write_text("main proc() i32 { return 42 }\n")
                 local = project / "std/local-edit.hon"
