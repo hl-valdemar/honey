@@ -1,0 +1,47 @@
+import "@tests/support"
+import "@std/mem"
+
+sdk_schema_checks_order_tags_backing_and_mutability_before_evaluation test {
+    context := try support.init("SDK schema compatibility")
+    defer support.deinit(&context)
+    root :: try support.path(&context, context.temporary, "project")
+    try support.directory(&context, root)
+    try support.copy_tree(&context, try support.path(&context, context.root, "std"), try support.path(&context, root, "std"), true)
+    try support.symlink(&context, try support.path(&context, context.root, "ffi"), try support.path(&context, root, "ffi"))
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    _ = try build.check(b, { name = "schema", command = { tool = build.external("/usr/bin/printf"), args = &[build.arg("accepted\n")] } })
+        `}
+        `
+    )
+    sdk :: try support.path(&context, root, "std/build/internal/internal.hon")
+    original :: try support.read(&context, sdk)
+    changes :: [
+        ["lib_paths []Ref = &[]\n    includes []Ref = &[]", "includes []Ref = &[]\n    lib_paths []Ref = &[]"],
+        ["name []u8, value []u8", "value []u8, name []u8"],
+        ["sources usize = 0\n    nodes usize = 0", "nodes usize = 0\n    sources usize = 0"],
+        ["file []u8, tree []u8", "tree []u8, file []u8"],
+        ["all void, symbols [][]u8", "everything void, symbols [][]u8"],
+        ["automatic = 0, static = 1, shared = 2", "automatic = 0, static = 2, shared = 1"],
+        ["enum(u8) { fail = 0, report = 1 }", "enum(u32) { fail = 0, report = 1 }"],
+        ["executable = 0, generated = 1", "executable = 1, generated = 0"],
+        ["lib_paths []Ref = &[]", "lib_paths []mut Ref = &[]"],
+        ["native void, self_hosted Tool", "self_hosted Tool, native void"],
+        ["text []u8, path Ref, destination void", "path Ref, text []u8, destination void"],
+    ]
+    for changes |change| {
+        try support.expect(&context, support.contains(original, change[0]), "the schema mutation must modify its private SDK fixture")
+        try support.write(&context, sdk, try support.replace(&context, original, change[0], change[1]))
+        result :: try support.run(&context, [context.compiler, "check", "--check", "schema"], { cwd = root })
+        try support.expect(&context, result.status == 2 and result.stdout.len == 0 and support.contains(result.stderr, "incompatible std/build/internal SDK schema"), result.stderr)
+    }
+    compatible :: try support.replace(&context, original, "timeout_seconds u32 = 300", "timeout_seconds u32 = 7")
+    private_state :: try support.replace(&context, compatible, "kind_counts [5]mut usize", "vendor_bookkeeping bool = false\n    kind_counts [5]mut usize")
+    named_errors :: try support.replace(&context, private_state, "invalid_handle, invalid_config, capacity_exceeded", "invalid_config, invalid_handle, capacity_exceeded")
+    compatible_with_helpers :: try support.concat(&context, [named_errors, "\n# vendored comments and unrelated declarations are allowed\nVendorExtra :: struct { ignored u32 }\nvendor_helper proc() usize { return 7 }\n"])
+    try support.write(&context, sdk, compatible_with_helpers)
+    accepted :: try support.run(&context, [context.compiler, "check", "--check", "schema"], { cwd = root })
+    try support.expect_result(&context, accepted, 0, "accepted\n", "")
+    try support.expect(&context, mem.eql(try support.read(&context, sdk), compatible_with_helpers), "inspection never rewrites compatible vendored edits")
+}

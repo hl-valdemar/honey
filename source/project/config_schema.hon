@@ -1,0 +1,184 @@
+import "@std/mem"
+import "@std/io"
+import "@std/arraylist"
+import "@source/ast"
+import "@source/compilation"
+import "@source/diagnostics"
+typecheck :: import "@source/sema/check"
+
+@hide:file
+SchemaInspection :: struct {
+    actual ast.NodeId
+    expected ast.NodeId
+    compatible bool = false
+    mismatch []u8 = "type declarations"
+}
+
+@hide:file
+schema_c_layout proc(tree @ast.Tree, record typecheck.RecordType) bool {
+    return (
+        record.declaration != ast.NodeId(maxval!(u32))
+        and ast.expr_kind(tree, record.declaration) == .record_type
+        and ast.record_c_layout(tree, record.declaration)
+    )
+}
+
+# compare the checked representation, not source spelling, defaults, or nominal declaration IDs.
+@hide:file
+same_schema proc(tree @ast.Tree, checked @typecheck.Result, actual, expected typecheck.Type, depth usize) bool {
+    if (depth >= 128 or actual.kind != expected.kind or actual.nominal != ast.NodeId(maxval!(u32))) return false
+    match expected.kind {
+        .record: {
+            left :: typecheck.record_type(checked, actual.record_type)
+            right :: typecheck.record_type(checked, expected.record_type)
+            if (left.is_union != right.is_union or left.fields.len != right.fields.len) return false
+            if (!left.is_union and schema_c_layout(tree, left) != schema_c_layout(tree, right)) return false
+            if (left.is_union) {
+                if (left.tag_type.kind != right.tag_type.kind) return false
+                if (!same_schema(tree, checked, left.declared_tag_type, right.declared_tag_type, depth + 1)) return false
+            }
+            for right.fields |field, index| {
+                other :: left.fields[index]
+                if ((other.name == null) != (field.name == null)) return false
+                if (field.name) |name| {
+                    if (!mem.eql(ast.source_text(tree, ast.node_span(tree, other.name?)), ast.source_text(tree, ast.node_span(tree, name)))) return false
+                }
+                if (!same_schema(tree, checked, other.type, field.type, depth + 1)) return false
+            }
+            return true
+        }
+        .enumeration: {
+            left :: typecheck.enum_type(checked, actual.enum_type)
+            right :: typecheck.enum_type(checked, expected.enum_type)
+            if (left.backing != right.backing or left.members.len != right.members.len) return false
+            for right.members |member, index| {
+                other :: left.members[index]
+                if (other.magnitude != member.magnitude or other.negative != member.negative
+                    or !mem.eql(ast.source_text(tree, ast.node_span(tree, other.name)), ast.source_text(tree, ast.node_span(tree, member.name)))) return false
+            }
+            return true
+        }
+        .array, .slice, .optional: {
+            left :: typecheck.array_type(checked, actual.array_type)
+            right :: typecheck.array_type(checked, expected.array_type)
+            if ((left.sentinel == null) != (right.sentinel == null)) return false
+            if (left.sentinel) |sentinel| {
+                if (sentinel != right.sentinel?) return false
+            }
+            return (
+                left.len == right.len and left.mutable == right.mutable
+                and same_schema(tree, checked, left.element, right.element, depth + 1)
+            )
+        }
+        .pointer: {
+            left :: typecheck.pointer_type(checked, actual.pointer_type)
+            right :: typecheck.pointer_type(checked, expected.pointer_type)
+            return (
+                left.mutable == right.mutable and left.many == right.many
+                and same_schema(tree, checked, left.element, right.element, depth + 1)
+            )
+        }
+        .none, .u8, .u32, .usize, .bool, .void, .anyopaque: return true
+        else: return false
+    }
+}
+
+@hide:file
+inspect_schema proc(context @mut anyopaque, tree @ast.Tree, checked @typecheck.Result) void {
+    inspection :: ptrcast!(@mut SchemaInspection, context)
+    actual := typecheck.type_of(checked, inspection.actual)
+    expected := typecheck.type_of(checked, inspection.expected)
+    if (actual.kind != .type_value or expected.kind != .type_value) return
+    actual.kind = actual.value_kind
+    expected.kind = expected.value_kind
+    if (actual.kind != .record or expected.kind != .record) return
+    left :: typecheck.record_type(checked, actual.record_type)
+    right :: typecheck.record_type(checked, expected.record_type)
+    if (left.fields.len != right.fields.len) return
+    for right.fields |field, index| {
+        if (!same_schema(tree, checked, left.fields[index].type, field.type, 0)) {
+            inspection.mismatch = ast.source_text(tree, ast.node_span(tree, field.name?))
+            return
+        }
+    }
+    inspection.compatible = true
+}
+
+#! validate the complete positional decoder contract before either configure evaluation pass.
+@hide
+validate_config_schema proc(session @mut compilation.Compilation, runtime io.Io, store @mut diagnostics.Store, internal_package compilation.PackageId) void ! Error {
+    package :: try compilation.add_package(session)
+    manifest := arraylist.init(u8, session.allocator)
+    defer arraylist.deinit(&manifest)
+    try append_config_source(&manifest, sdk_schema_source)
+    manifest_file :: try compilation.add_source(session, package, "<honey-sdk-schema>", &manifest, store)
+    manifest_tree :: ast.view(&session.builder, compilation.source(session, manifest_file).root)
+    wrapper := arraylist.init(u8, session.allocator)
+    defer arraylist.deinit(&wrapper)
+    try append_config_source(&wrapper, "__honey_internal :: import \"internal\"\n")
+    for [false, true] |actual| {
+        try append_config_source(&wrapper, (if (actual) "Actual :: struct {\n" else "Expected :: struct {\n"))
+        for (0..ast.package_decl_count(&manifest_tree)) |index| {
+            declaration :: ast.statement_decl(&manifest_tree, ast.package_decl(&manifest_tree, index))
+            name :: ast.source_text(&manifest_tree, declaration.name)
+            try append_config_source(&wrapper, name)
+            try append_config_source(&wrapper, (if (actual) " __honey_internal." else " "))
+            try append_config_source(&wrapper, name)
+            try append_config_source(&wrapper, "\n")
+        }
+        try append_config_source(&wrapper, "}\n")
+    }
+    wrapper_file :: try compilation.add_source(session, package, "<honey-sdk-schema-roots>", &wrapper, store)
+    imported :: compilation.declaration(session, wrapper_file, 0)
+    try arraylist.append(&session.imports, compilation.Import{ node = imported.node, target = internal_package })
+    expected :: compilation.declaration(session, wrapper_file, 1)
+    actual :: compilation.declaration(session, wrapper_file, 2)
+    wrapper_tree :: ast.view(&session.builder, compilation.source(session, wrapper_file).root)
+    expected_view :: ast.statement_decl(&wrapper_tree, expected.node)
+    actual_view :: ast.statement_decl(&wrapper_tree, actual.node)
+    inspection := SchemaInspection{ actual = actual_view.initializer, expected = expected_view.initializer }
+    try compilation.inspect_checked(session, package, store, compilation.Inspection{ context = ptrcast!(@mut anyopaque, &inspection), inspect = inspect_schema })
+    if (!inspection.compatible or diagnostics.count(store) != 0) {
+        try io.print("honey build: incompatible std/build/internal SDK schema at {s}; use the build SDK shipped with this compiler (compatible helper, default and comment edits are allowed)\n", io.stderr(runtime), {inspection.mismatch})
+        try report_config_diagnostics(runtime, session, store)
+        return .invalid_config
+    }
+}
+
+# this is the decoder's schema manifest, deliberately independent of vendored SDK implementation.
+@hide:file
+sdk_schema_source ::
+    `Linkage :: enum(u8) { automatic = 0, static = 1, shared = 2 }
+    `NodeKind :: enum(u8) { executable = 0, generated = 1, bindings = 2, source = 3, check = 4 }
+    `Identity :: struct { owner @u8, index usize, kind NodeKind }
+    `SourceRef :: struct { identity Identity }
+    `CheckRef :: struct { identity Identity }
+    `ExecutableRef :: struct { identity Identity }
+    `GeneratedRef :: struct { identity Identity }
+    `BindingsRef :: struct { identity Identity }
+    `OutputRef :: struct { artifact Identity, path []u8 }
+    `Ref :: union(enum) { file []u8, tree []u8, artifact Identity, output OutputRef }
+    `Tool :: union(enum) { external []u8, executable ExecutableRef }
+    `Arg :: union(enum) { text []u8, path Ref, destination void }
+    `Env :: struct { name []u8, value []u8 }
+    `Command :: struct { tool Tool, args []Arg, cwd []u8, env []Env, timeout_seconds u32 }
+    `Target :: struct { macos_deployment_target []u8 }
+    `Tools :: struct { clang Tool, sysroot ?Ref }
+    `Project :: struct { target Target, tools Tools }
+    `Native :: struct { libraries [][]u8, lib_paths []Ref, includes []Ref, defines [][]u8, inputs []Ref, flags [][]u8, frameworks [][]u8, rpaths [][]u8, linkage Linkage }
+    `Source :: struct { name []u8, root Ref, bindings []BindingsRef, native Native }
+    `Executable :: struct { name []u8, default bool, source SourceRef, checks []CheckRef }
+    `Selection :: union(enum) { all void, symbols [][]u8 }
+    `TranslateC :: struct { name []u8, default bool, headers []Ref, selection Selection, omit_prefix [][]u8, includes []Ref, defines [][]u8 }
+    `Generate :: struct { name []u8, default bool, command Command, inputs []Ref, outputs [][]u8 }
+    `Check :: struct { name []u8, command Command, inputs []Ref }
+    `LintRules :: struct { redundant_capture_parens bool }
+    `Violations :: enum(u8) { fail = 0, report = 1 }
+    `Lint :: struct { name []u8, source SourceRef, rules LintRules, violations Violations }
+    `TestSuite :: struct { name []u8, source SourceRef }
+    `Bootstrap :: union(enum) { native void, self_hosted Tool }
+    `Install :: struct { executable ExecutableRef, default bool, version []u8, bootstrap Bootstrap }
+    `GraphNode :: union(enum) { executable Executable, command Generate, translate_c TranslateC }
+    `CheckNode :: union(enum) { command Check, lint Lint, tests TestSuite }
+    `GraphCounts :: struct { sources usize, nodes usize, checks usize, installations usize, refs usize, args usize, env usize, texts usize, bindings usize, check_refs usize, bytes usize }
+    `
