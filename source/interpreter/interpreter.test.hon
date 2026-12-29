@@ -1611,6 +1611,107 @@ union_storage_overlays_nested_record_and_array_payloads_and_copies_by_value test
     try testing.expect_equal(u64(85), outcome.value.data.unsigned)
 }
 
+record_padding_survives_typed_writes_memory_operations_and_retained_access test {
+    kinds [2]bool :: [false, true]
+    for (kinds) |global| {
+        module := ir.init(mem.c_allocator)
+        defer ir.deinit(&module)
+        store := diagnostics.init(mem.c_allocator)
+        defer diagnostics.deinit(&store)
+        fields [2]ir.RecordField :: [ir.RecordField{ type = .u8 }, ir.RecordField{ type = .u32 }]
+        shape :: try ir.add_record(&module, fields[..])
+        leaves [2]mut ir.Value := [
+            ir.Value{ type = .u8, data = ir.ValueData{ unsigned = 7 } },
+            ir.Value{ type = .u32, data = ir.ValueData{ unsigned = 99 } },
+        ]
+        initial :: ir.Instruction{
+            op = .constant, type = .record, array_type = shape,
+            constant = ir.Value{ type = .record, array_type = shape, data = ir.ValueData{ elements = leaves[..] } },
+        }
+        main :: try add_function(&module, &[], 0, .u8)
+        module.entry = main
+        if (global) {
+            initializer :: try add_function(&module, &[], 0, .record)
+            module.functions.items[usize(initializer)].result_array_type = shape
+            value :: try ir.emit(&module, initializer, ir.BlockId(0), initial)
+            return_value(&module, initializer, value)
+            try arraylist.append(&module.globals, ir.Global{
+                type = .record, array_type = shape, initializer = initializer,
+                span = diagnostics.Span{ start = 0, end = 0 },
+            })
+        } else {
+            _ = try ir.add_local(&module, main, .record, shape)
+            value :: try ir.emit(&module, main, ir.BlockId(0), initial)
+            try emit(&module, main, ir.Instruction{ op = .store_local, left = value })
+        }
+        root :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = if (global) ir.Op.address_global else ir.Op.address_local,
+            type = .address, pointee = .record, array_type = shape,
+        })
+        pointer :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .pointer_from_address, type = .pointer, left = root,
+        })
+        pointers [3]mut ir.ValueId := undefined
+        for (0..usize(3)) |i| {
+            offset :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+                op = .constant, type = .usize,
+                constant = ir.Value{ type = .usize, data = ir.ValueData{ unsigned = u64(i + 1) } },
+            })
+            pointers[i] = try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+                op = .pointer_offset, type = .pointer, pointee = .u8, left = pointer, right = offset,
+            })
+        }
+        byte :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .constant, type = .u8, constant = ir.Value{ type = .u8, data = ir.ValueData{ unsigned = 77 } },
+        })
+        address :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .pointer_address, type = .address, pointee = .u8, left = pointers[0],
+        })
+        try emit(&module, main, ir.Instruction{ op = .store_address, left = address, right = byte })
+        count :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .constant, type = .usize, constant = ir.Value{ type = .usize, data = ir.ValueData{ unsigned = 1 } },
+        })
+        try emit(&module, main, ir.Instruction{
+            op = .memory_set, pointee = .u8, left = pointers[1], right = byte, extra = count,
+        })
+        try emit(&module, main, ir.Instruction{
+            op = .memory_copy, pointee = .u8, left = pointers[2], right = pointers[0], extra = count,
+        })
+        field :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .field_address, type = .address, pointee = .u32, left = root, slot = 1,
+        })
+        number :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .constant, type = .u32, constant = ir.Value{ type = .u32, data = ir.ValueData{ unsigned = 123 } },
+        })
+        try emit(&module, main, ir.Instruction{ op = .store_address, left = field, right = number })
+        view :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .pointer_address, type = .address, pointee = .u8, left = pointers[2],
+        })
+        read :: try ir.emit(&module, main, ir.BlockId(0), ir.Instruction{
+            op = .load_address, type = .u8, left = view,
+        })
+        return_value(&module, main, read)
+        outcome := try run(mem.c_allocator, &module, &store, &[])
+        defer deinit(&outcome)
+        try testing.expect(outcome.trap == null)
+        try testing.expect_equal(u64(77), outcome.value.data.unsigned)
+        module.functions.items[usize(main)].result = .pointer
+        return_value(&module, main, pointer)
+        retained := try run_evaluation(mem.c_allocator, &module, &store)
+        defer deinit(&retained)
+        try testing.expect(retained.trap == null)
+        for (1..usize(4)) |i| {
+            observed :: evaluation_byte(&retained, &module, retained.value, i)
+            try testing.expect(observed != null)
+            try testing.expect_equal(u64(77), observed?.data.unsigned)
+        }
+        observed :: evaluation_element(&retained, &module, retained.value, 0, .record, shape)
+        try testing.expect(observed != null)
+        try testing.expect_equal(u64(7), ir.aggregate_item(&module, observed?, 0).data.unsigned)
+        try testing.expect_equal(u64(123), ir.aggregate_item(&module, observed?, 1).data.unsigned)
+    }
+}
+
 tagged_unions_preserve_actual_tags_and_trap_inactive_value_and_address_projections test {
     operations [2]ir.Op :: [.field, .field_address]
     for (operations) |operation| {

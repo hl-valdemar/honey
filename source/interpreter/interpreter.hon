@@ -158,11 +158,7 @@ evaluation_storage proc(outcome @Outcome, module @ir.Module, pointer ir.Value) ?
     if (evaluation_pointer(outcome, module, pointer) == null) return null
     memory :: &outcome.evaluation_memory?[0]
     location :: memory.pointers.items[usize(pointer.data.unsigned)]
-    if (location.bytes.len != 0) return location.bytes
-    cells :: memory.scratch[..pointer_size(module, location)]
-    mem.set(cells, ir.Value{ type = .u8, data = ir.ValueData{ unsigned = 0 } })
-    ir.write_storage(module, cells, location.root^)
-    return cells
+    return pointer_storage(module, location, memory.scratch)
 }
 
 #! borrows one checked typed element from retained evaluation storage; null means an invalid pointer/range.
@@ -234,25 +230,24 @@ execute proc(
     global_cells usize := 0
     for (module.globals.items) |global| {
         if (!ir.aggregate(global.type)) continue
-        cells :: module.arrays.items[usize(global.array_type)].cells
-        if (cells > maxval!(usize) - global_cells) return .storage_limit_reached
+        cells :: module.arrays.items[usize(global.array_type)].byte_size
+        if (cells > divtrunc!(maxval!(usize), sizeof!(ir.Value)) - global_cells) return .storage_limit_reached
         global_cells += cells
     }
     aggregate_globals :: try mem.alloc(ir.Value, allocator, global_cells)
     defer if (!transferred) mem.free(allocator, aggregate_globals)
+    mem.set(aggregate_globals, ir.Value{ type = .u8 })
     global_offset usize := 0
     for (module.globals.items) |global, i| {
         if (global.initializer == null) globals[i].status = .ready
         if (!ir.aggregate(global.type)) continue
-        cells :: module.arrays.items[usize(global.array_type)].cells
-        globals[i].value = aggregate_view(global.type, global.array_type, aggregate_globals[global_offset..global_offset + cells])
+        cells :: module.arrays.items[usize(global.array_type)].byte_size
+        globals[i].value = ir.read_storage(module, global.type, global.array_type,
+            aggregate_globals[global_offset..global_offset + cells], true)
         global_offset += cells
     }
-    # byte reinterpretation reuses run-wide scratch; loads are copied before the next instruction.
-    scratch_size usize := 16
-    for (module.arrays.items) |shape| {
-        if (shape.byte_size > scratch_size) scratch_size = shape.byte_size
-    }
+    # only scalar roots need byte-reinterpretation scratch; aggregate roots own native bytes.
+    scratch_size usize :: 16
     scratch :: try mem.alloc(ir.Value, allocator, scratch_size)
     defer if (!transferred) mem.free(allocator, scratch)
     source_scratch :: try mem.alloc(ir.Value, allocator, scratch_size)
@@ -317,11 +312,13 @@ execute proc(
                 ir.Value{ type = .usize, data = ir.ValueData{ unsigned = u64(argument.len) } })
         }
         args :: ir.aggregate_item(module, frames.items[0].locals[0].value, 1)
-        args.data.elements[0] = try pointer_value(&pointers, Pointer{
+        args_shape :: module.arrays.items[usize(args.array_type)]
+        ir.write_storage(module, args.data.elements[args_shape.fields[0].byte_offset..], try pointer_value(&pointers, Pointer{
             root = &descriptor_root, root_type = .u8, root_array = ir.no_array,
             byte_offset = 0, bytes = descriptors[..startup_arguments.len * 16], readonly = true,
-        })
-        args.data.elements[1] = ir.Value{ type = .usize, data = ir.ValueData{ unsigned = u64(startup_arguments.len) } }
+        }))
+        ir.write_storage(module, args.data.elements[args_shape.fields[1].byte_offset..],
+            ir.Value{ type = .usize, data = ir.ValueData{ unsigned = u64(startup_arguments.len) } })
         try push_frame(allocator, module, &frames, system, ir.no_value, null)
         frames.items[1].entry_io = true
     }
@@ -615,25 +612,19 @@ execute proc(
                         if (distance < size) return try runtime_trap(diagnostic_store, .overlapping_memory_copy, instruction.span)
                     }
                 }
-                destination_size :: pointer_size(module, destination)
-                destination_bytes :: scratch[..destination_size]
-                mem.set(destination_bytes, ir.Value{ type = .u8, data = ir.ValueData{ unsigned = 0 } })
-                ir.write_storage(module, destination_bytes, destination.root^)
+                destination_bytes :: pointer_storage(module, destination, scratch)
                 target :: destination_bytes[destination.byte_offset..destination.byte_offset + size]
                 if (instruction.op == .memory_copy) {
-                    source_bytes := source.bytes
-                    if (source_bytes.len == 0) {
-                        source_bytes = source_scratch[..pointer_size(module, source)]
-                        mem.set(source_bytes, ir.Value{ type = .u8, data = ir.ValueData{ unsigned = 0 } })
-                        ir.write_storage(module, source_bytes, source.root^)
-                    }
+                    source_bytes :: pointer_storage(module, source, source_scratch)
                     memcopy!(target, source_bytes[source.byte_offset..source.byte_offset + size])
                 } else {
                     element :: frames.items[frame_index].values[usize(instruction.right)]
                     for 0..usize(count) |index| ir.write_storage(module, target[index * width..], element)
                 }
-                restored :: ir.read_storage(module, destination.root_type, destination.root_array, destination_bytes, true)
-                copy_value(module, destination.root, restored)
+                if (destination.bytes.len == 0 and !destination.root^.raw) {
+                    restored :: ir.read_storage(module, destination.root_type, destination.root_array, destination_bytes, true)
+                    copy_value(module, destination.root, restored)
+                }
                 continue
             }
             .index: {
@@ -656,6 +647,7 @@ execute proc(
                     array_type = instruction.array_type,
                     cells = &[],
                     initialized = &local.initialized,
+                    raw = local.value.raw,
                 }
                 address.root = &local.value
                 address.root_type = address.type
@@ -686,6 +678,7 @@ execute proc(
                     array_type = instruction.array_type,
                     cells = &[],
                 }
+                address.raw = global.value.raw
                 address.root = &global.value
                 address.root_type = address.type
                 address.root_array = address.array_type
@@ -973,6 +966,16 @@ pointer_range proc(module @ir.Module, pointer Pointer, size usize) bool {
 }
 
 @hide:file
+pointer_storage proc(module @ir.Module, pointer Pointer, scratch []mut ir.Value) []mut ir.Value {
+    if (pointer.bytes.len != 0) return pointer.bytes
+    if (pointer.root^.raw) return pointer.root^.data.elements
+    cells :: scratch[..pointer_size(module, pointer)]
+    mem.set(cells, ir.Value{ type = .u8 })
+    ir.write_storage(module, cells, pointer.root^)
+    return cells
+}
+
+@hide:file
 pointer_address proc(module @ir.Module, pointer Pointer, type ir.Type, shape ir.ArrayId) ?Address {
     size :: ir.storage_size(module, type, shape)
     if (!pointer_range(module, pointer, size)) return null
@@ -1149,10 +1152,15 @@ push_frame proc(
     addresses :: try mem.alloc(Address, allocator, address_count)
     errdefer mem.free(allocator, addresses)
     for (signature.array_storage.items) |storage| {
-        cells :: module.arrays.items[usize(storage.array_type)].cells
-        value :: aggregate_view(module.arrays.items[usize(storage.array_type)].kind, storage.array_type, aggregate[storage.offset..storage.offset + cells])
-        if (storage.local) locals[usize(storage.index)].value = value
-        else values[usize(storage.index)] = value
+        shape :: module.arrays.items[usize(storage.array_type)]
+        count :: if (storage.local) shape.byte_size else shape.cells
+        cells :: aggregate[storage.offset..storage.offset + count]
+        value := aggregate_view(shape.kind, storage.array_type, cells)
+        if (storage.local) {
+            mem.set(cells, ir.Value{ type = .u8 })
+            value.raw = true
+            locals[usize(storage.index)].value = value
+        } else values[usize(storage.index)] = value
     }
     # typed IR assigns each temporary before use; only local slots need initialization flags.
     try arraylist.append(frames, Frame{

@@ -1,0 +1,68 @@
+import "@tests/support"
+
+explicit_record_padding_survives_typed_writes_and_byte_intrinsics test {
+    context := try support.init("explicit record padding")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context, "record_padding",
+        `Pair :: struct { tag u8, value u32 }
+        `CPair :: c_struct { tag c_uchar, value c_uint }
+        `main proc() i32 {
+        `    value Pair := { tag = 7, value = 99 }
+        `    bytes :: ptrcast!(@mut [8]mut u8, &value)
+        `    bytes[1] = 77
+        `    value.value = 123
+        `    view :: ptrcast!(@[8]u8, &value)
+        `    if (view[1] != 77 or value.tag != 7 or value.value != 123) return 1
+        `    memset!(bytes[2..3], u8(55))
+        `    memcopy!(bytes[3..4], bytes[1..2])
+        `    value.tag = 9
+        `    if (view[1] != 77 or view[2] != 55 or view[3] != 77) return 2
+        `    if (value.tag != 9 or value.value != 123) return 3
+        `    c_value CPair := { tag = 3, value = 17 }
+        `    c_bytes :: ptrcast!(@mut [8]mut u8, &c_value)
+        `    c_bytes[2] = 61
+        `    c_value.value = 29
+        `    if (ptrcast!(@[8]u8, &c_value)[2] != 61) return 4
+        `    if (c_value.tag != 3 or c_value.value != 29) return 5
+        `    return 42
+        `}
+        , support.Expected{ status = 42, stdout = "", diagnostic = null },
+    )
+}
+
+explicit_nested_tail_padding_and_global_storage_keep_independent_bytes test {
+    context := try support.init("nested and global record padding")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context, "nested_padding",
+        `Tail :: struct { value u32, tag u8 }
+        `Rows :: struct { prefix u8, rows [2]mut Tail }
+        `global Rows := { prefix = 3, rows = [{ value = 10, tag = 1 }, { value = 20, tag = 2 }] }
+        `parameter proc(value Tail) u8 {
+        `    bytes :: ptrcast!(@mut [8]mut u8, constcast!(&value))
+        `    bytes[5] = 63
+        `    return ptrcast!(@[8]u8, &value)[5]
+        `}
+        `main proc() i32 {
+        `    local Rows := { prefix = 4, rows = [{ value = 30, tag = 5 }, { value = 40, tag = 6 }] }
+        `    local_bytes :: ptrcast!(@mut [20]mut u8, &local)
+        `    local_bytes[17] = 81
+        `    local.rows[1].value = 41
+        `    local.rows[0].tag = 7
+        `    if (ptrcast!(@[20]u8, &local)[17] != 81) return 1
+        `    global_pointer :: &global
+        `    global_bytes :: ptrcast!(@mut [20]mut u8, global_pointer)
+        `    global_bytes[17] = 92
+        `    global_pointer.rows[1].value = 21
+        `    if (global_bytes[17] != 92 or local_bytes[17] != 81) return 2
+        `    memcopy!(global_bytes[9..10], local_bytes[17..18])
+        `    if (global_bytes[9] != 81 or global_bytes[17] != 92) return 3
+        `    if (global.prefix != 3 or global.rows[0].value != 10 or global.rows[1].value != 21) return 4
+        `    if (local.prefix != 4 or local.rows[0].value != 30 or local.rows[1].value != 41) return 5
+        `    if (parameter(local.rows[0]) != 63) return 6
+        `    return 43
+        `}
+        , support.Expected{ status = 43, stdout = "", diagnostic = null },
+    )
+}

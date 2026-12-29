@@ -295,7 +295,7 @@ RecordField :: struct {
 }
 
 #! fixed recursive aggregate shape; cells count interpreter slots, byte_size describes native layout.
-#! unions retain overlapping byte cells; ordinary aggregates retain flattened scalar leaves.
+#! unions and addressable roots retain native byte cells; instruction temporaries retain flat leaves.
 ArrayType :: struct {
     kind Type = .array
     element Type = .invalid
@@ -756,6 +756,7 @@ write_storage proc(module @Module, cells []mut Value, value Value) void {
     }
     if (aggregate(value.type)) {
         shape :: module.arrays.items[usize(value.array_type)]
+        if (shape.byte_size == 0) return
         if (value.raw or shape.is_union) {
             memcopy!(cells[..shape.byte_size], value.data.elements)
             return
@@ -828,9 +829,14 @@ write_storage proc(module @Module, cells []mut Value, value Value) void {
     }
 }
 
-#! converts raw aggregate projections into the caller's preallocated flattened segment.
+#! copies into preallocated native-byte roots or flattened instruction temporaries.
 copy_aggregate proc(module @Module, destination Value, source Value) void {
+    if (destination.raw) {
+        write_storage(module, destination.data.elements, source)
+        return
+    }
     shape :: module.arrays.items[usize(source.array_type)]
+    if (shape.cells == 0) return
     if (!source.raw or shape.is_union) {
         memcopy!(destination.data.elements, source.data.elements)
         return
@@ -860,7 +866,8 @@ union_active proc(module @Module, value Value, field usize) bool {
 
 @hide:file
 prepare_storage proc(module @Module, function @mut Function, index u32, shape ArrayId, local bool) void ! (mem.AllocError | diagnostics.CapacityError) {
-    cells :: module.arrays.items[usize(shape)].cells
+    descriptor :: module.arrays.items[usize(shape)]
+    cells :: if (local) descriptor.byte_size else descriptor.cells
     if (cells > divtrunc!(maxval!(usize), sizeof!(Value)) - function.aggregate_cells) return .storage_limit_reached
     try arraylist.append(&function.array_storage, ArrayStorage{
         index = index,

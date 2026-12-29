@@ -19,7 +19,7 @@ shape_and_segment_limits_preserve_zero_leaf_arrays_and_allow_retry test {
         yield no_array
     }
     try testing.expect(rejected)
-    full :: try add_array(&module, .int, no_array, limit - 2, false, null)
+    full :: try add_array(&module, .u8, no_array, limit - 2, false, null)
     empty :: try add_array(&module, .bool, no_array, 0, false, null)
     zero_rows :: try add_array(&module, .array, empty, maxval!(usize), false, null)
     try arraylist.append(&module.functions, init_function(module.allocator))
@@ -237,6 +237,49 @@ sentinel_array_storage_preserves_nested_and_raw_trailing_cells test {
         yield no_array
     }
     try testing.expect(rejected)
+}
+
+copies_between_raw_roots_and_flat_values_without_aliasing test {
+    module := init(mem.c_allocator)
+    defer deinit(&module)
+    fields [2]RecordField :: [RecordField{ type = .u8 }, RecordField{ type = .u32 }]
+    shape :: try add_record(&module, fields[..])
+    bytes [8]mut Value := undefined
+    mem.set(bytes[..], Value{ type = .u8 })
+    leaves [2]mut Value := [
+        Value{ type = .u8, data = ValueData{ unsigned = 7 } },
+        Value{ type = .u32, data = ValueData{ unsigned = 99 } },
+    ]
+    destination :: read_storage(&module, .record, shape, bytes[..], true)
+    copy_aggregate(&module, destination, Value{
+        type = .record, array_type = shape, data = ValueData{ elements = leaves[..] },
+    })
+    try testing.expect_equal(u64(7), aggregate_item(&module, destination, 0).data.unsigned)
+    try testing.expect_equal(u64(99), aggregate_item(&module, destination, 1).data.unsigned)
+    flat [2]mut Value := undefined
+    copy_aggregate(&module, Value{
+        type = .record, array_type = shape, data = ValueData{ elements = flat[..] },
+    }, destination)
+    try testing.expect_equal(u64(7), flat[0].data.unsigned)
+    try testing.expect_equal(u64(99), flat[1].data.unsigned)
+    flat[0] = Value{ type = .u8, data = ValueData{ unsigned = 11 } }
+    try testing.expect_equal(u64(7), aggregate_item(&module, destination, 0).data.unsigned)
+    bytes[0] = Value{ type = .u8, data = ValueData{ unsigned = 13 } }
+    try testing.expect_equal(u64(11), flat[0].data.unsigned)
+}
+
+zero_sized_aggregate_copies_preserve_neighboring_storage test {
+    module := init(mem.c_allocator)
+    defer deinit(&module)
+    empty :: try add_record(&module, &[])
+    huge :: try add_array(&module, .record, empty, maxval!(usize), false, null)
+    neighbor [1]mut Value := [Value{ type = .u8, data = ValueData{ unsigned = 123 } }]
+    raw :: read_storage(&module, .array, huge, neighbor[..0], true)
+    flat :: Value{ type = .array, array_type = huge, data = ValueData{ elements = neighbor[..0] } }
+    write_storage(&module, neighbor[..0], flat)
+    copy_aggregate(&module, raw, flat)
+    copy_aggregate(&module, flat, raw)
+    try testing.expect_equal(u64(123), neighbor[0].data.unsigned)
 }
 
 @hide:file
