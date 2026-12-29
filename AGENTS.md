@@ -1,5 +1,11 @@
 style: before writing or reviewing `.hon` code, read [docs/style.md](docs/style.md).
 
+## workflow routing (required)
+
+- Before changing project files or preparing a PR, read [the jj and Gitea PR workflow](.omp/skills/pr-workflow/SKILL.md).
+- For compiler CLI verification, read [verify-honey](.omp/skills/verify-honey/SKILL.md).
+- For changes to slice typing, lowering, checks, or pointer/length construction, read [verify-slice-bounds](.omp/skills/verify-slice-bounds/SKILL.md).
+
 ## bootstrap compatibility (required)
 
 ### local development
