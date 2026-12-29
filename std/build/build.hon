@@ -30,7 +30,12 @@ LintRules :: alias internal.LintRules
 Violations :: alias internal.Violations
 Lint :: alias internal.Lint
 TestSuite :: alias internal.TestSuite
-Bootstrap :: alias internal.Bootstrap
+BuildCapture :: alias internal.BuildCapture
+CaptureRef :: alias internal.CaptureRef
+PayloadMode :: alias internal.PayloadMode
+Payload :: alias internal.Payload
+InstallArg :: alias internal.InstallArg
+InstallCheck :: alias internal.InstallCheck
 Install :: alias internal.Install
 
 @hide:file
@@ -82,7 +87,7 @@ copy_texts proc(b @mut internal.State, values [][]u8) [][]u8 ! Error {
 kind_index proc(kind internal.NodeKind) usize {
     return match kind {
         .executable: usize(0), .generated: usize(1), .bindings: usize(2),
-        .source: usize(3), .check: usize(4),
+        .source: usize(3), .check: usize(4), .capture: usize(5),
     }
 }
 
@@ -90,13 +95,13 @@ kind_index proc(kind internal.NodeKind) usize {
 validate_identity proc(b @internal.State, value internal.Identity, kind internal.NodeKind) void ! Error {
     if (value.owner != ptrcast!(@u8, b) or value.kind != kind) return .invalid_handle
     tag :: kind_index(kind)
-    if (rem!(value.index, usize(5)) != tag or divtrunc!(value.index, usize(5)) >= b.kind_counts[tag]) return .invalid_handle
+    if (rem!(value.index, usize(6)) != tag or divtrunc!(value.index, usize(6)) >= b.kind_counts[tag]) return .invalid_handle
 }
 
 @hide:file
 next_identity proc(b @internal.State, kind internal.NodeKind) internal.Identity {
     tag :: kind_index(kind)
-    return internal.Identity{ owner = ptrcast!(@u8, b), index = b.kind_counts[tag] * 5 + tag, kind = kind }
+    return internal.Identity{ owner = ptrcast!(@u8, b), index = b.kind_counts[tag] * 6 + tag, kind = kind }
 }
 
 @hide:file
@@ -105,7 +110,7 @@ validate_ref proc(b @internal.State, value Ref) void ! Error {
         .file, .tree: {}
         .artifact |identity|: {
             match identity.kind {
-                .executable, .generated, .bindings: try validate_identity(b, identity, identity.kind)
+                .executable, .generated, .bindings, .capture: try validate_identity(b, identity, identity.kind)
                 .source, .check: return .invalid_handle
             }
         }
@@ -131,7 +136,7 @@ validate_command proc(b @internal.State, value Command) void ! Error {
     try validate_tool(b, value.tool)
     for value.args |argument| {
         match argument {
-            .text, .destination: {}
+            .text, .destination, .mode: {}
             .path |reference|: try validate_ref(b, reference)
         }
     }
@@ -166,6 +171,16 @@ copy_tool proc(b @mut internal.State, value Tool) Tool ! Error {
 }
 
 @hide:file
+copy_env proc(b @mut internal.State, env []Env) []Env ! Error {
+    environment :: try reserve(b, b.env, &b.counts.env, env.len)
+    for env |entry, index| {
+        copied :: Env{ name = try copy_text(b, entry.name), value = try copy_text(b, entry.value) }
+        if (!b.counting) environment[index] = copied
+    }
+    return environment
+}
+
+@hide:file
 copy_command proc(b @mut internal.State, value Command) Command ! Error {
     command_tool :: try copy_tool(b, value.tool)
     arguments :: try reserve(b, b.args, &b.counts.args, value.args.len)
@@ -174,17 +189,13 @@ copy_command proc(b @mut internal.State, value Command) Command ! Error {
             .text |text|: .text{try copy_text(b, text)}
             .path |reference|: .path{try copy_ref(b, reference)}
             .destination: .destination{}
+            .mode: .mode{}
         }
         if (!b.counting) arguments[index] = copied
     }
-    environment :: try reserve(b, b.env, &b.counts.env, value.env.len)
-    for value.env |entry, index| {
-        copied :: Env{ name = try copy_text(b, entry.name), value = try copy_text(b, entry.value) }
-        if (!b.counting) environment[index] = copied
-    }
     return Command{
         tool = command_tool, args = arguments, cwd = try copy_text(b, value.cwd),
-        env = environment, timeout_seconds = value.timeout_seconds,
+        env = try copy_env(b, value.env), timeout_seconds = value.timeout_seconds,
     }
 }
 
@@ -359,22 +370,92 @@ test_suite proc(context @mut Context, value TestSuite) CheckRef ! Error {
     return CheckRef{ identity = identity }
 }
 
-install proc(context @mut Context, value Install) void ! Error {
+#! registers the inputs and gates of an executable without building that executable.
+capture proc(context @mut Context, value BuildCapture) CaptureRef ! Error {
     b :: try state(context)
     try validate_identity(b, value.executable.identity, .executable)
-    match value.bootstrap {
-        .native: {}
-        .self_hosted |compiler|: try validate_tool(b, compiler)
-    }
     counts :: b.counts
     errdefer b.counts = counts
-    bootstrap Bootstrap :: match value.bootstrap {
-        .native: .native{}
-        .self_hosted |compiler|: .self_hosted{try copy_tool(b, compiler)}
+    copied :: BuildCapture{ name = try copy_text(b, value.name), executable = value.executable }
+    slot :: try reserve(b, b.nodes, &b.counts.nodes, 1)
+    if (!b.counting) slot[0] = .capture{copied}
+    identity :: next_identity(b, .capture)
+    b.kind_counts[5] += 1
+    return CaptureRef{ identity = identity }
+}
+
+@hide:file
+valid_install_path proc(text []u8, whole_root bool) bool {
+    if (whole_root and text.len == 1 and text[0] == '.') return true
+    start := usize(0)
+    for (usize(0)..(text.len + 1)) |cursor| {
+        if (cursor != text.len) {
+            if (text[cursor] == 0) return false
+            if (text[cursor] != '/') continue
+        }
+        length :: cursor - start
+        if (length == 0 or (text[start] == '.' and (length == 1 or (length == 2 and text[start + 1] == '.'))))
+            return false
+        start = cursor + 1
+    }
+    return true
+}
+
+@hide:file
+copy_install_check proc(b @mut internal.State, value InstallCheck) InstallCheck ! Error {
+    try validate_tool(b, value.tool)
+    if (value.timeout_seconds == 0) return .invalid_config
+    arguments :: try reserve(b, b.install_args, &b.counts.install_args, value.args.len)
+    for value.args |argument, index| {
+        copied InstallArg :: match argument {
+            .text |text|: .text{try copy_text(b, text)}
+            .path |reference|: {
+                try validate_ref(b, reference)
+                yield .path{try copy_ref(b, reference)}
+            }
+            .candidate_path |text|: {
+                if (!valid_install_path(text, true)) return .invalid_config
+                yield .candidate_path{try copy_text(b, text)}
+            }
+            .workspace: .workspace{}
+            .mode: .mode{}
+        }
+        if (!b.counting) arguments[index] = copied
+    }
+    return InstallCheck{
+        tool = try copy_tool(b, value.tool), args = arguments,
+        env = try copy_env(b, value.env), timeout_seconds = value.timeout_seconds,
+    }
+}
+
+#! registers a named payload and candidate-local checks without executing them.
+install proc(context @mut Context, value Install) void ! Error {
+    b :: try state(context)
+    if (value.payload.len == 0) return .invalid_config
+    counts :: b.counts
+    errdefer b.counts = counts
+    payload :: try reserve(b, b.payloads, &b.counts.payloads, value.payload.len)
+    for value.payload |entry, index| {
+        try validate_ref(b, entry.source)
+        if (!valid_install_path(entry.destination, value.payload.len == 1)) return .invalid_config
+        copied :: Payload{
+            source = try copy_ref(b, entry.source), destination = try copy_text(b, entry.destination), mode = entry.mode,
+        }
+        if (!b.counting) payload[index] = copied
+    }
+    checks :: try reserve(b, b.install_checks, &b.counts.install_checks, value.validate.len)
+    for value.validate |validation, index| {
+        copied :: try copy_install_check(b, validation)
+        if (!b.counting) checks[index] = copied
+    }
+    entrypoint ?[]u8 := null
+    if (value.entrypoint) |entry| {
+        if (!valid_install_path(entry, false)) return .invalid_config
+        entrypoint = try copy_text(b, entry)
     }
     copied :: Install{
-        executable = value.executable, default = value.default,
-        version = try copy_text(b, value.version), bootstrap = bootstrap,
+        name = try copy_text(b, value.name), default = value.default, version = try copy_text(b, value.version),
+        payload = payload, entrypoint = entrypoint, validate = checks,
     }
     slot :: try reserve(b, b.installations, &b.counts.installations, 1)
     if (!b.counting) slot[0] = copied
@@ -390,3 +471,5 @@ tool proc(value ExecutableRef) Tool { return .executable{value} }
 arg proc(value []u8) Arg { return .text{value} }
 path proc(value Ref) Arg { return .path{value} }
 destination proc() Arg { return .destination{} }
+mode proc() Arg { return .mode{} }
+capture_ref proc(value CaptureRef) Ref { return .artifact{value.identity} }

@@ -45,7 +45,7 @@ referenced_path proc(run @mut Invocation, reference BuildRef) [;0]u8 ! Error {
     }
 }
 
-@hide:file
+@hide
 finalize_reference proc(run @mut Invocation, reference BuildRef) void ! ExecutionError {
     name :: match reference {
         .artifact |artifact_name|: artifact_name
@@ -59,7 +59,7 @@ finalize_reference proc(run @mut Invocation, reference BuildRef) void ! Executio
     }
 }
 
-@hide:file
+@hide
 preflight_reference proc(config @mut Config, runtime io.Io, subject []u8, reference BuildRef) void ! Error {
     match reference {
         .file |value|: {
@@ -129,7 +129,7 @@ preflight_command proc(config @mut Config, runtime io.Io, subject []u8, spec Bui
     }
 }
 
-@hide:file
+@hide
 selected_nodes proc(config @mut Config, plan @Plan, roots []usize) []mut bool ! Error {
     selected :: try config_allocate(bool, config, plan.dependencies.len)
     mem.set(bool, selected, false)
@@ -153,8 +153,8 @@ failure_command proc(runtime io.Io, name []u8, spec BuildCommand, arguments [][;
     io.write_all(io.stderr(runtime), "\n") catch |_| {}
 }
 
-@hide:file
-execute_command proc(run @mut Invocation, name []u8, spec BuildCommand, destination [;0]u8, inputs []BuildRef) i32 ! ExecutionError {
+@hide
+execute_command proc(run @mut Invocation, name []u8, spec BuildCommand, destination, mode [;0]u8, inputs []BuildRef) i32 ! ExecutionError {
     match spec.tool {
         .external: {}
         .executable |reference|: try finalize_reference(run, reference)
@@ -178,6 +178,7 @@ execute_command proc(run @mut Invocation, name []u8, spec BuildCommand, destinat
             .text |literal|: literal
             .path |reference|: try referenced_path(run, reference)
             .destination: destination
+            .mode: mode
         }
         try arraylist.append(&arguments, value)
     }
@@ -302,14 +303,14 @@ publish_executable proc(config @mut Config, runtime io.Io, private, published [;
 }
 
 @hide:file
-execute_generator proc(run @mut Invocation, index usize, generator GeneratorConfig) i32 ! ExecutionError {
+execute_generator proc(run @mut Invocation, index usize, generator GeneratorConfig, mode [;0]u8) i32 ! ExecutionError {
     name :: run.config.artifacts[index].name
     candidate :: try artifact_destination(run, index)
     identity c.Stat := undefined
     if (c.stat(ptrcast!(candidate.ptr), &identity) != 0) return .install_io
     canonical_root :: try fs.canonical(run.config.allocator, candidate)
     defer mem.free(run.config.allocator, canonical_root)
-    status :: try execute_command(run, name, generator.command, candidate, generator.inputs)
+    status :: try execute_command(run, name, generator.command, candidate, mode, generator.inputs)
     if (status != 0) return status
     current c.Stat := undefined
     if (try install_kind(candidate) != .directory
@@ -355,7 +356,7 @@ validate_output_names proc(config @mut Config, runtime io.Io, selected []bool) v
     }
 }
 
-@hide:file
+@hide
 execute_selected proc(
     run @mut Invocation, plan @Plan, selected []bool, nonfatal []bool, mode [;0]u8,
     final_source ?usize,
@@ -366,6 +367,10 @@ execute_selected proc(
         if (!selected[index]) continue
         match artifact.producer {
             .executable |executable|: try preflight_source(config, runtime, executable.source, true)
+            .capture |subject|: {
+                executable :: try captured_executable(config, subject)
+                try preflight_source(config, runtime, executable.source, true)
+            }
             .command |generator|: {
                 try preflight_command(config, runtime, artifact.name, generator.command)
                 for generator.inputs |reference| try preflight_reference(config, runtime, artifact.name, reference)
@@ -395,7 +400,7 @@ execute_selected proc(
             check_index :: index - config.artifacts.len
             check :: config.checks[check_index]
             status :: match check.producer {
-                .command |check_spec|: try execute_command(run, check.name, check_spec.command, "", check_spec.inputs)
+                .command |check_spec|: try execute_command(run, check.name, check_spec.command, "", mode, check_spec.inputs)
                 .lint |settings|: {
                     try select_source(run, settings.source, false)
                     yield try native.lint_file(config.allocator, runtime, config.source, config.ffi_root,
@@ -438,7 +443,11 @@ execute_selected proc(
                 }
                 yield result
             }
-            .command |generator|: try execute_generator(run, index, generator)
+            .command |generator|: try execute_generator(run, index, generator, mode)
+            .capture |subject|: {
+                try execute_capture(run, index, subject)
+                yield i32(0)
+            }
             .translate_c |translation|: {
                 for translation.headers |reference| try finalize_reference(run, reference)
                 for translation.includes |reference| try finalize_reference(run, reference)
@@ -454,7 +463,7 @@ execute_selected proc(
     return 0
 }
 
-@hide:file
+@hide
 init_invocation proc(config @mut Config, runtime io.Io) Invocation ! Error {
     paths :: try config_allocate([;0]u8, config, config.artifacts.len)
     mem.set([;0]u8, paths, "")
@@ -620,7 +629,7 @@ pair proc(config @mut Config, option, value [;0]u8) void ! Error {
     try append_argument(config, value)
 }
 
-@hide:file
+@hide
 resolved_tool proc(run @mut Invocation, tool BuildTool) [;0]u8 ! Error {
     match tool {
         .external |name|: {
@@ -776,42 +785,22 @@ select_executable proc(config @mut Config, runtime io.Io, index usize, native_in
     try select_output(config, index)
 }
 
-#! resolved inputs borrow the prepared installation's execution owner, not its declared graph.
-ResolvedInstallationInputs :: struct {
-    source SourceConfig
-    compiler [;0]u8
+@hide
+CapturedCompiler :: union(enum) { external [;0]u8, project [;0]u8 }
+
+@hide
+CapturedInputs :: struct {
+    name [;0]u8
+    source NativeConfig
+    compiler CapturedCompiler
     sysroot [;0]u8
-    bootstrap [;0]u8
-    freeze_compiler bool
-}
-
-InstallationMode :: union(enum) { native void, self_hosted ResolvedInstallationInputs }
-
-#! owns execution allocations and private executables; release with deinit_prepared_installation.
-#! borrows the declared graph and its cached plan, which must outlive this result.
-PreparedInstallation :: struct {
-    declared @Config
-    execution Config
-    executable usize
-    version [;0]u8
-    mode InstallationMode
-}
-
-InstallationPreparation :: union(enum) { failed i32, ready PreparedInstallation }
-
-deinit_prepared_installation proc(prepared @mut PreparedInstallation) void {
-    deinit_config(&prepared.execution)
 }
 
 @hide:file
-installation_execution proc(declared @Config, plan Plan) Config {
-    return Config{
-        allocator = declared.allocator, root = declared.root, target = declared.target,
-        sources = declared.sources, artifacts = declared.artifacts, checks = declared.checks,
-        installations = declared.installations, default_artifact = declared.default_artifact,
-        default_installation = declared.default_installation, compiler_tool = declared.compiler_tool,
-        sysroot = declared.sysroot, project_declared = declared.project_declared, plan = plan,
-        arguments = arraylist.init(declared.allocator), allocations = arraylist.init(declared.allocator),
+captured_executable proc(config @Config, subject usize) ExecutableConfig ! Error {
+    return match config.artifacts[subject].producer {
+        .executable |value|: value
+        else: return .invalid_config
     }
 }
 
@@ -826,88 +815,42 @@ materialize_references proc(run @mut Invocation, references []BuildRef, director
 }
 
 @hide:file
-prepare_installation_inner proc(declared @mut Config, runtime io.Io, name []u8, mode [;0]u8, bootstrap_override []u8) InstallationPreparation ! ExecutionError {
-    selected_recipe := declared.default_installation
-    if (name.len != 0) {
-        selected_recipe = null
-        for declared.installations |recipe, index| {
-            if (mem.eql(declared.artifacts[recipe.executable].name, name)) selected_recipe = index
-        }
+capture_destination proc(config @mut Config) [;0]u8 ! InstallError {
+    allocator :: config.allocator
+    if (config.private_capture_root.len == 0) {
+        owner :: try install_temp_directory(allocator, "/tmp", "honey-captures.XXXXXX")
+        defer free_text(allocator, owner)
+        errdefer install_remove_tree(allocator, owner) catch |_| {}
+        canonical :: try fs.canonical(allocator, owner)
+        defer mem.free(allocator, canonical)
+        config.private_capture_root = try config_text(config, canonical)
     }
-    recipe_index :: selected_recipe orelse return plan_failure(runtime, name,
-        (if (name.len == 0) "no default installation configured; use --artifact NAME" else "unknown installation recipe"))
-    recipe :: declared.installations[recipe_index]
-    index :: recipe.executable
-    plan :: try make_plan(declared, runtime)
-    execution := installation_execution(declared, plan)
-    errdefer deinit_config(&execution)
-    try select_output(&execution, index)
-    if (recipe.bootstrap == null) {
-        return .ready{PreparedInstallation{
-            declared = declared, execution = execution, executable = index, version = recipe.version, mode = .native{},
-        }}
-    }
-    executable :: match declared.artifacts[index].producer {
-        .executable |value|: value
-        else: return .invalid_config
-    }
-    try preflight_source(&execution, runtime, executable.source, true)
-    roots := arraylist.init(usize, execution.allocator)
-    defer arraylist.deinit(&roots)
-    try append_dependencies(&roots, plan.dependencies[index])
-    extra_tool :: if (bootstrap_override.len == 0) recipe.bootstrap else null
-    if (extra_tool) |tool| {
-        try add_tool(&execution, runtime, &roots, tool)
-        match tool {
-            .external: {}
-            .executable |reference|: try preflight_reference(&execution, runtime, execution.name, reference)
-        }
-    }
-    selected :: try selected_nodes(&execution, &plan, roots.items)
-    run := try init_invocation(&execution, runtime)
-    status :: try execute_selected(&run, &plan, selected, &[], mode, executable.source)
-    if (status != 0) {
-        deinit_config(&execution)
-        return .failed{status}
-    }
-    tools :: try resolved_tools(&run, is_compiler_artifact(declared, index))
-    try select_source(&run, executable.source, true)
-    try select_output(&execution, index)
-    source := declared.sources[executable.source]
-    source.root = if (try fs.kind(execution.allocator, execution.source) == .directory)
-        .tree{execution.source} else .file{execution.source}
-    source.native.inputs = try materialize_references(&run, source.native.inputs, false)
-    source.native.includes = try materialize_references(&run, source.native.includes, true)
-    source.native.lib_paths = try materialize_references(&run, source.native.lib_paths, true)
-    bootstrap_name :: if (extra_tool) |tool| try resolved_tool(&run, tool) else try config_text(&execution, bootstrap_override)
-    bootstrap_path :: try install_bootstrap_path(execution.allocator, bootstrap_name)
-    defer free_text(execution.allocator, bootstrap_path)
-    canonical_bootstrap :: try fs.canonical(execution.allocator, bootstrap_path)
-    defer mem.free(execution.allocator, canonical_bootstrap)
-    bootstrap :: try config_text(&execution, canonical_bootstrap)
-    if (try fs.kind(execution.allocator, bootstrap) != .file or c.access(ptrcast!(bootstrap.ptr), 1) != 0) return .invalid_install
-    freeze_compiler :: match declared.compiler_tool {
-        .external: false
-        .executable |reference|: match reference {
-            .artifact |compiler_name|: !mem.eql(compiler_name, execution.name)
-            else: true
-        }
-    }
-    return .ready{PreparedInstallation{
-        declared = declared, execution = execution, executable = index, version = recipe.version,
-        mode = .self_hosted{ResolvedInstallationInputs{
-            source = source, compiler = tools.compiler, sysroot = tools.sysroot,
-            bootstrap = bootstrap, freeze_compiler = freeze_compiler,
-        }},
-    }}
+    directory :: try install_temp_directory(allocator, config.private_capture_root, "capture.XXXXXX")
+    defer free_text(allocator, directory)
+    return try config_text(config, directory)
 }
 
-#! resolves one recipe into a fresh execution owner without rewriting declared references.
-#! `bootstrap_override` is captured by the caller once; preparation never rereads BOOTSTRAP.
-prepare_installation proc(declared @mut Config, runtime io.Io, name []u8, mode [;0]u8, bootstrap_override []u8) InstallationPreparation {
-    return prepare_installation_inner(declared, runtime, name, mode, bootstrap_override) catch |err| {
-        if (err == .binding_failed) return .failed{1}
-        io.write_all(io.stderr(runtime), "honey install: cannot prepare installation recipe\n") catch |_| {}
-        return .failed{2}
-    }
+@hide:file
+execute_capture proc(run @mut Invocation, index, subject usize) void ! ExecutionError {
+    config :: run.config
+    executable :: try captured_executable(config, subject)
+    try select_source(run, executable.source, false)
+    settings := config.sources[executable.source].native
+    for settings.inputs |reference| try finalize_reference(run, reference)
+    for settings.includes |reference| try finalize_reference(run, reference)
+    for settings.lib_paths |reference| try finalize_reference(run, reference)
+    if (config.sysroot) |reference| try finalize_reference(run, reference)
+    compiler CapturedCompiler :: if (is_compiler_artifact(config, subject)) .external{try capture_compiler_path(config, "clang")}
+        else match config.compiler_tool {
+            .external: .external{try capture_compiler_path(config, try resolved_tool(run, config.compiler_tool))}
+            .executable: .project{try resolved_tool(run, config.compiler_tool)}
+        }
+    settings.inputs = try materialize_references(run, settings.inputs, false)
+    settings.includes = try materialize_references(run, settings.includes, true)
+    settings.lib_paths = try materialize_references(run, settings.lib_paths, true)
+    candidate :: try capture_destination(config)
+    try capture_inputs(config, run.runtime, CapturedInputs{
+        name = config.artifacts[subject].name, source = settings, compiler = compiler, sysroot = try resolved_sysroot(run),
+    }, candidate, config.private_capture_root)
+    run.paths[index] = candidate
 }

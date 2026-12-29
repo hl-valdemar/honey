@@ -105,6 +105,44 @@ executes_calls_locals_arithmetic_and_nested_argument_slices test {
     try testing.expect_equal(i64(42), outcome.value.data.integer)
 }
 
+contextual_union_payloads_convert_slices_and_signed_integers test {
+    diagnostic_store := diagnostics.init(mem.c_allocator)
+    defer diagnostics.deinit(&diagnostic_store)
+    module := try compile_owned(
+        `Choice :: union(enum) { text []u8, candidate []u8, wide int, empty void }
+        `text_ok proc(choice Choice) bool {
+        `    return match choice {
+        `        .text |data|: data.len == 7 and data[0] == 'l' and data[6] == 'l'
+        `        else: false
+        `    }
+        `}
+        `candidate_ok proc(choice Choice) bool {
+        `    return match choice {
+        `        .candidate |data|: data.len == 1 and data[0] == '.'
+        `        else: false
+        `    }
+        `}
+        `widen proc(value i8) int {
+        `    choice Choice :: .wide{value}
+        `    return match choice { .wide |wide|: wide, else: 0 }
+        `}
+        `main proc() int {
+        `    if (!text_ok(.text{"literal"}) or !candidate_ok(.candidate{"."})) return 0
+        `    return widen(-42)
+        `}
+        , &diagnostic_store,
+    )
+    defer ir.deinit(&module)
+    try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+    for [false, true] |bounded| {
+        outcome := if (bounded) try interpreter.run_evaluation(mem.c_allocator, &module, &diagnostic_store)
+            else try interpreter.run(mem.c_allocator, &module, &diagnostic_store, &[])
+        defer interpreter.deinit(&outcome)
+        try testing.expect(outcome.trap == null)
+        try testing.expect_equal(i64(-42), outcome.value.data.integer)
+    }
+}
+
 owns_decoded_strings_after_source_and_frontend_are_freed test {
     diagnostic_store := diagnostics.init(mem.c_allocator)
     defer diagnostics.deinit(&diagnostic_store)

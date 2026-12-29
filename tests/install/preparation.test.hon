@@ -1,7 +1,8 @@
 import "@tests/support"
+import "@std/mem"
 
-installation_preparations_have_independent_resolved_inputs test {
-    context := try support.init("owned installation preparations")
+captures_keep_generated_native_and_binding_inputs_alive test {
+    context := try support.init("owned executable captures")
     defer support.deinit(&context)
     root :: try support.path(&context, context.temporary, "project")
     try support.directory(&context, root)
@@ -9,6 +10,7 @@ installation_preparations_have_independent_resolved_inputs test {
         try support.symlink(&context, try support.path(&context, context.root, package), try support.path(&context, root, package))
     }
     _ = try support.put(&context, root, "seed", "first\n")
+    _ = try support.put(&context, root, "native/config.h", "#define CAPTURE_RELATIVE 42\n")
     _ = try support.put(&context, root, "compiler.template",
         `import "@std/process"
         `import "@std/mem"
@@ -27,16 +29,22 @@ installation_preparations_have_independent_resolved_inputs test {
         `}
         `
     )
-    _ = try support.put(&context, root, "generate.sh",
+    producer :: try support.put(&context, root, "generate.sh",
         `set -eu
         `test ! -f fail || exit 9
+        `test ! -f "$0.count"
+        `printf 'once\n' > "$0.count"
         `value=$(cat seed)
         `sed "s/MARKER/$value/g" compiler.template > "$1/compiler.hon"
         `printf '# %s\nimport "@ffi/generated"\nmain proc() i32 { return i32(generated.answer()) }\n' "$value" > "$1/app.hon"
-        `printf 'int answer(void) { return 0; }\n' > "$1/answer.c"
+        `printf '#if CAPTURE_RELATIVE != 42\n#error relative native header missing\n#endif\nint answer(void) { return 0; }\n' > "$1/answer.c"
         `printf 'int answer(void);\n' > "$1/answer.h"
         `
     )
+    gate :: try support.put(&context, root, "gate.sh", "set -eu\ntest ! -e \"$0.count\"\nprintf 'once\\n' > \"$0.count\"\n")
+    checker :: try support.path(&context, context.root, "tests/install/capture_consumer.py")
+    try support.symlink(&context, checker, try support.path(&context, root, "verify.py"))
+    try support.symlink(&context, context.compiler, try support.path(&context, root, "orchestrator"))
     _ = try support.put(&context, root, "build.hon",
         `import "@std/build"
         `configure proc(b @mut build.Context) void ! build.Error {
@@ -49,16 +57,53 @@ installation_preparations_have_independent_resolved_inputs test {
         `    bindings :: try build.translate_c(b, { name = "generated", headers = &[build.output(generated, "answer.h")], selection = .all{} })
         `    src :: try build.source(b, {
         `        name = "app", root = build.output(generated, "app.hon"), bindings = &[bindings],
-        `        native = { inputs = &[build.output(generated, "answer.c")], includes = &[build.artifact(generated)], lib_paths = &[build.artifact(generated)] },
+        `        native = { inputs = &[build.output(generated, "answer.c")], includes = &[build.artifact(generated), build.tree(".")], lib_paths = &[build.artifact(generated)], flags = &["-include", "native/config.h"] },
         `    })
-        `    app :: try build.executable(b, { name = "app", source = src })
-        `    try build.install(b, { executable = app, default = true, version = "fixture", bootstrap = .self_hosted{build.tool(compiler)} })
+        `    gate :: try build.check(b, { name = "gate", command = { tool = build.external("/bin/sh"), args = &[build.path(build.file("gate.sh"))] } })
+        `    app :: try build.executable(b, { name = "app", source = src, checks = &[gate] })
+        `    first :: try build.capture(b, { name = "first", executable = app })
+        `    second :: try build.capture(b, { name = "second", executable = app })
+        `    _ = try build.generate(b, {
+        `        name = "verified", default = true, outputs = &["verified"],
+        `        command = { tool = build.external("python3"), args = &[
+        `            build.path(build.file("verify.py")), build.path(build.capture_ref(first)), build.path(build.capture_ref(second)),
+        `            build.destination(), build.path(build.file("orchestrator")), build.mode(), build.path(build.tree(".")),
+        `        ] },
+        `    })
         `}
         `
     )
-    probe :: try support.path(&context, context.temporary, "preparation-probe")
-    compiled :: try support.run(&context, [context.compiler, "build", try support.path(&context, context.root, "tests/install/preparation"), "-o", probe], {})
-    try support.expect_result(&context, compiled, 0, "", "")
-    result :: try support.run(&context, [probe, root], {})
-    try support.expect(&context, result.status == 0, result.stderr)
+    built :: try support.run(&context, &[context.compiler, "build", "--debug"], { cwd = root })
+    try support.expect(&context, built.status == 0, try support.concat(&context, &[built.stdout, built.stderr]))
+    verified :: try support.path(&context, root, "build/verified/verified")
+    try support.expect(&context, mem.eql(try support.read(&context, verified), "both frozen captures replayed\n"), "both capture owners retain runnable native inputs until their consumer completes")
+    captures :: try support.path(&context, root, "build/verified/captures.json")
+    cleaned :: try support.run(&context, &["python3", checker, "--check-cleanup", captures], {})
+    try support.expect(&context, cleaned.status == 0, try support.concat(&context, &[cleaned.stdout, cleaned.stderr]))
+    try support.remove(&context, try support.concat(&context, &[producer, ".count"]))
+    try support.remove(&context, try support.concat(&context, &[gate, ".count"]))
+    failure :: try support.put(&context, root, "fail", "fail\n")
+    failed :: try support.run(&context, &[context.compiler, "build", "--release"], { cwd = root })
+    try support.expect(&context, failed.status != 0 and mem.eql(try support.read(&context, verified), "both frozen captures replayed\n"), "failed capture prerequisite preserves the previously published consumer")
+    try support.remove(&context, failure)
+    repeated :: try support.run(&context, &[context.compiler, "build", "--release"], { cwd = root })
+    try support.expect(&context, repeated.status == 0, try support.concat(&context, &[repeated.stdout, repeated.stderr]))
+    recleaned :: try support.run(&context, &["python3", checker, "--check-cleanup", captures], {})
+    try support.expect(&context, recleaned.status == 0, try support.concat(&context, &[recleaned.stdout, recleaned.stderr]))
+}
+
+external_native_wrapper_retains_sibling_and_invocation_cwd test {
+    context := try support.init("external native capture")
+    defer support.deinit(&context)
+    fixture :: try support.path(&context, context.root, "tests/install/capture_external.py")
+    result :: try support.run(&context, &["python3", fixture, context.compiler, context.root, context.temporary], { timeout_seconds = 180 })
+    try support.expect(&context, result.status == 0, try support.concat(&context, &[result.stdout, result.stderr]))
+}
+
+retained_pin_preflight_rejects_nonretained_executables test {
+    context := try support.init("retained compiler input rejection")
+    defer support.deinit(&context)
+    fixture :: try support.path(&context, context.root, "tests/install/retained_inputs.py")
+    result :: try support.run(&context, &["python3", fixture, context.temporary], {})
+    try support.expect(&context, result.status == 0, try support.concat(&context, &[result.stdout, result.stderr]))
 }

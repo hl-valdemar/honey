@@ -12,8 +12,8 @@ GraphDecode :: struct {
     owner interpreter.EvaluationPointer
     kinds []u8
     indices []usize
-    starts [3]usize
-    counts [5]usize
+    starts [4]usize
+    counts [6]usize
 }
 
 @hide
@@ -90,18 +90,19 @@ read_identity proc(module @ir.Module, outcome @interpreter.Outcome, graph @Graph
     if (
         owner.identity != graph.owner.identity or owner.byte_offset != graph.owner.byte_offset
         or index.uninitialized or index.type != .usize
-        or kind.uninitialized or kind.data.unsigned > 4
+        or kind.uninitialized or kind.data.unsigned > 5
     ) return .invalid_config
     tag :: usize(kind.data.unsigned)
     if (expected) |required| {
         if (required != u8(tag)) return .invalid_config
-    } else if (tag >= 3) return .invalid_config
-    if (rem!(index.data.unsigned, u64(5)) != u64(tag)) return .invalid_config
-    ordinal :: divtrunc!(index.data.unsigned, u64(5))
+    } else if (tag == 3 or tag == 4) return .invalid_config
+    if (rem!(index.data.unsigned, u64(6)) != u64(tag)) return .invalid_config
+    ordinal :: divtrunc!(index.data.unsigned, u64(6))
     if (ordinal >= u64(graph.counts[tag])) return .invalid_config
-    if (tag >= 3) return usize(ordinal)
-    node :: graph.indices[graph.starts[tag] + usize(ordinal)]
-    if (graph.kinds[node] != u8(tag)) return .invalid_config
+    if (tag == 3 or tag == 4) return usize(ordinal)
+    variant :: if (tag == 5) usize(3) else tag
+    node :: graph.indices[graph.starts[variant] + usize(ordinal)]
+    if (graph.kinds[node] != u8(variant)) return .invalid_config
     return node
 }
 
@@ -152,11 +153,32 @@ read_tool proc(config @mut Config, module @ir.Module, outcome @interpreter.Outco
 
 @hide:file
 read_arg proc(config @mut Config, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value) BuildArg ! Error {
-    if (!record_fields(module, value, 3) or !module.arrays.items[usize(value.array_type)].is_union) return .invalid_config
+    if (!record_fields(module, value, 4) or !module.arrays.items[usize(value.array_type)].is_union) return .invalid_config
     if (ir.union_active(module, value, 0)) return .text{try read_text(config, module, outcome, ir.aggregate_item(module, value, 0))}
     if (ir.union_active(module, value, 1)) return .path{try read_ref(config, module, outcome, graph, ir.aggregate_item(module, value, 1))}
     if (ir.union_active(module, value, 2)) return .destination{}
+    if (ir.union_active(module, value, 3)) return .mode{}
     return .invalid_config
+}
+
+@hide:file
+read_environment proc(config @mut Config, module @ir.Module, outcome @interpreter.Outcome, value ir.Value) []mut BuildEnv ! Error {
+    slice :: try config_slice(module, value)
+    environment :: try config_allocate(BuildEnv, config, slice.count)
+    for environment |@entry, index| {
+        item :: try config_element(config.allocator, module, outcome, slice, index)
+        defer mem.free(config.allocator, item.storage)
+        if (!record_fields(module, item.value, 2)) return .invalid_config
+        name :: try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 0))
+        entry^ = BuildEnv{ name = name, value = try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 1)) }
+    }
+    return environment
+}
+
+@hide:file
+read_timeout proc(value ir.Value) u32 ! Error {
+    if (value.uninitialized or value.type != .u32 or value.data.unsigned > u64(maxval!(u32))) return .invalid_config
+    return u32(value.data.unsigned)
 }
 
 @hide:file
@@ -175,18 +197,11 @@ read_command proc(config @mut Config, runtime io.Io, module @ir.Module, outcome 
         try io.write_all(io.stderr(runtime), "honey build: command.cwd must be project-relative\n")
         return .invalid_config
     }
-    environment_slice :: try config_slice(module, ir.aggregate_item(module, value, 3))
-    environment :: try config_allocate(BuildEnv, config, environment_slice.count)
-    for environment |@entry, index| {
-        item :: try config_element(config.allocator, module, outcome, environment_slice, index)
-        defer mem.free(config.allocator, item.storage)
-        if (!record_fields(module, item.value, 2)) return .invalid_config
-        name :: try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 0))
-        entry^ = BuildEnv{ name = name, value = try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 1)) }
+    return BuildCommand{
+        tool = command_tool, args = arguments, cwd = try config_path(config, cwd),
+        env = try read_environment(config, module, outcome, ir.aggregate_item(module, value, 3)),
+        timeout_seconds = try read_timeout(ir.aggregate_item(module, value, 4)),
     }
-    timeout :: ir.aggregate_item(module, value, 4)
-    if (timeout.uninitialized or timeout.data.unsigned > u64(maxval!(u32))) return .invalid_config
-    return BuildCommand{ tool = command_tool, args = arguments, cwd = try config_path(config, cwd), env = environment, timeout_seconds = u32(timeout.data.unsigned) }
 }
 
 @hide:file
@@ -339,12 +354,73 @@ read_translation proc(config @mut Config, runtime io.Io, module @ir.Module, outc
 }
 
 @hide:file
-node_kind proc(module @ir.Module, value ir.Value) u8 ! Error {
-    if (!record_fields(module, value, 3) or !module.arrays.items[usize(value.array_type)].is_union) return .invalid_config
-    for (0..3) |index| {
-        if (ir.union_active(module, value, usize(index))) return u8(index)
+node_kind proc(module @ir.Module, value ir.Value, count usize) u8 ! Error {
+    if (!record_fields(module, value, count) or !module.arrays.items[usize(value.array_type)].is_union) return .invalid_config
+    for (0..count) |index| {
+        if (ir.union_active(module, value, index)) return u8(index)
     }
     return .invalid_config
+}
+
+@hide:file
+read_staged_arg proc(config @mut Config, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value) StagedArg ! Error {
+    kind :: try node_kind(module, value, 5)
+    return match kind {
+        0: .text{try read_text(config, module, outcome, ir.aggregate_item(module, value, 0))}
+        1: .path{try read_ref(config, module, outcome, graph, ir.aggregate_item(module, value, 1))}
+        2: .candidate_path{try read_text(config, module, outcome, ir.aggregate_item(module, value, 2))}
+        3: .workspace{}
+        else: .mode{}
+    }
+}
+
+@hide:file
+read_installation proc(config @mut Config, module @ir.Module, outcome @interpreter.Outcome, graph @GraphDecode, value ir.Value) InstallationConfig ! Error {
+    if (!record_fields(module, value, 6)) return .invalid_config
+    name :: try read_text(config, module, outcome, ir.aggregate_item(module, value, 0))
+    is_default :: try read_bool(ir.aggregate_item(module, value, 1))
+    recipe_version :: try read_text(config, module, outcome, ir.aggregate_item(module, value, 2))
+    entries :: try config_slice(module, ir.aggregate_item(module, value, 3))
+    payload :: try config_allocate(InstallPayload, config, entries.count)
+    for payload |@entry, index| {
+        item :: try config_element(config.allocator, module, outcome, entries, index)
+        defer mem.free(config.allocator, item.storage)
+        if (!record_fields(module, item.value, 3)) return .invalid_config
+        source :: try read_ref(config, module, outcome, graph, ir.aggregate_item(module, item.value, 0))
+        destination :: try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 1))
+        mode :: ir.aggregate_item(module, item.value, 2)
+        if (mode.uninitialized or mode.data.unsigned > 2) return .invalid_config
+        kind InstallPayloadMode :: match mode.data.unsigned { 0: .preserve_execute, 1: .data, else: .executable }
+        entry^ = InstallPayload{ source = source, destination = destination, mode = kind }
+    }
+    optional :: ir.aggregate_item(module, value, 4)
+    if (!record_fields(module, optional, 2)) return .invalid_config
+    entrypoint ?[;0]u8 := null
+    if (try read_bool(ir.aggregate_item(module, optional, 0)))
+        entrypoint = try read_text(config, module, outcome, ir.aggregate_item(module, optional, 1))
+    checks :: try config_slice(module, ir.aggregate_item(module, value, 5))
+    validate :: try config_allocate(StagedCheck, config, checks.count)
+    for validate |@check, index| {
+        item :: try config_element(config.allocator, module, outcome, checks, index)
+        defer mem.free(config.allocator, item.storage)
+        if (!record_fields(module, item.value, 4)) return .invalid_config
+        tool :: try read_tool(config, module, outcome, graph, ir.aggregate_item(module, item.value, 0))
+        arguments :: try config_slice(module, ir.aggregate_item(module, item.value, 1))
+        args :: try config_allocate(StagedArg, config, arguments.count)
+        for args |@arg, position| {
+            argument :: try config_element(config.allocator, module, outcome, arguments, position)
+            defer mem.free(config.allocator, argument.storage)
+            arg^ = try read_staged_arg(config, module, outcome, graph, argument.value)
+        }
+        check^ = StagedCheck{
+            tool = tool, args = args,
+            env = try read_environment(config, module, outcome, ir.aggregate_item(module, item.value, 2)),
+            timeout_seconds = try read_timeout(ir.aggregate_item(module, item.value, 3)),
+        }
+    }
+    return InstallationConfig{
+        name = name, default = is_default, version = recipe_version, payload = payload, entrypoint = entrypoint, validate = validate,
+    }
 }
 
 @hide:file
@@ -358,22 +434,22 @@ read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @i
     kinds :: try mem.alloc(u8, config.allocator, nodes.count)
     defer mem.free(config.allocator, kinds)
     config.artifacts = try config_allocate(ArtifactConfig, config, nodes.count)
-    kind_counts [3]mut usize := [0, 0, 0]
+    kind_counts [4]mut usize := [0, 0, 0, 0]
     for config.artifacts |@entry, index| {
         item :: try config_element(config.allocator, module, outcome, nodes, index)
         defer mem.free(config.allocator, item.storage)
-        kind :: try node_kind(module, item.value)
+        kind :: try node_kind(module, item.value, 4)
         kinds[index] = kind
         kind_counts[usize(kind)] += 1
         definition :: ir.aggregate_item(module, item.value, usize(kind))
-        expected :: match kind { 0: usize(4), 1: usize(5), else: usize(7) }
+        expected :: match kind { 0: usize(4), 1: usize(5), 2: usize(7), else: usize(2) }
         if (!record_fields(module, definition, expected)) return .invalid_config
         name :: try read_text(config, module, outcome, ir.aggregate_item(module, definition, 0))
         if (!valid_name(name)) {
             try io.write_all(io.stderr(runtime), "honey build: artifact names must be nonempty plain names\n")
             return .invalid_config
         }
-        is_default :: try read_bool(ir.aggregate_item(module, definition, 1))
+        is_default :: if (kind == 3) false else try read_bool(ir.aggregate_item(module, definition, 1))
         entry.name = name
         entry.default = is_default
         if (is_default) {
@@ -386,15 +462,15 @@ read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @i
     }
     indices :: try mem.alloc(usize, config.allocator, nodes.count)
     defer mem.free(config.allocator, indices)
-    starts [3]usize :: [0, kind_counts[0], kind_counts[0] + kind_counts[1]]
-    positions [3]mut usize := [starts[0], starts[1], starts[2]]
+    starts [4]usize :: [0, kind_counts[0], kind_counts[0] + kind_counts[1], nodes.count - kind_counts[3]]
+    positions [4]mut usize := [starts[0], starts[1], starts[2], starts[3]]
     for kinds |kind, index| {
         indices[positions[usize(kind)]] = index
         positions[usize(kind)] += 1
     }
     graph :: GraphDecode{
         owner = owner, kinds = kinds, indices = indices, starts = starts,
-        counts = [kind_counts[0], kind_counts[1], kind_counts[2], sources.count, checks.count],
+        counts = [kind_counts[0], kind_counts[1], kind_counts[2], sources.count, checks.count, kind_counts[3]],
     }
     config.sources = try config_allocate(SourceConfig, config, sources.count)
     for config.sources |@entry, index| {
@@ -416,15 +492,17 @@ read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @i
             inputs :: try read_refs(config, module, outcome, &graph, ir.aggregate_item(module, definition, 3))
             outputs :: try read_texts(config, module, outcome, ir.aggregate_item(module, definition, 4), false, true)
             entry.producer = .command{GeneratorConfig{ command = spec, inputs = inputs, outputs = outputs }}
-        } else {
+        } else if (kinds[index] == 2) {
             entry.producer = .translate_c{try read_translation(config, runtime, module, outcome, &graph, definition, entry.name)}
+        } else {
+            entry.producer = .capture{try read_handle(module, outcome, &graph, ir.aggregate_item(module, definition, 1), 0)}
         }
     }
     config.checks = try config_allocate(CheckConfig, config, checks.count)
     for config.checks |@entry, index| {
         item :: try config_element(config.allocator, module, outcome, checks, index)
         defer mem.free(config.allocator, item.storage)
-        kind :: try node_kind(module, item.value)
+        kind :: try node_kind(module, item.value, 3)
         definition :: ir.aggregate_item(module, item.value, usize(kind))
         expected :: if (kind == 1) usize(4) else if (kind == 0) usize(3) else usize(2)
         if (!record_fields(module, definition, expected)) return .invalid_config
@@ -452,24 +530,11 @@ read_graph proc(config @mut Config, runtime io.Io, module @ir.Module, outcome @i
     for config.installations |@entry, index| {
         item :: try config_element(config.allocator, module, outcome, installations, index)
         defer mem.free(config.allocator, item.storage)
-        if (!record_fields(module, item.value, 4)) return .invalid_config
-        executable :: try read_handle(module, outcome, &graph, ir.aggregate_item(module, item.value, 0), 0)
-        is_default :: try read_bool(ir.aggregate_item(module, item.value, 1))
-        recipe_version :: try read_text(config, module, outcome, ir.aggregate_item(module, item.value, 2))
-        bootstrap :: ir.aggregate_item(module, item.value, 3)
-        if (!record_fields(module, bootstrap, 2) or !module.arrays.items[usize(bootstrap.array_type)].is_union) return .invalid_config
-        compiler ?BuildTool := null
-        if (ir.union_active(module, bootstrap, 1)) {
-            compiler = try read_tool(config, module, outcome, &graph, ir.aggregate_item(module, bootstrap, 1))
-        } else if (!ir.union_active(module, bootstrap, 0)) return .invalid_config
-        for config.installations[..index] |previous| {
-            if (previous.executable == executable) return plan_failure(runtime, config.artifacts[executable].name, "duplicate installation recipe")
-        }
-        if (is_default) {
+        entry^ = try read_installation(config, module, outcome, &graph, item.value)
+        if (entry.default) {
             if (config.default_installation != null) return plan_failure(runtime, "installations", "multiple default installations")
             config.default_installation = index
         }
-        entry^ = InstallationConfig{ executable = executable, default = is_default, version = recipe_version, bootstrap = compiler }
     }
     project :: ir.aggregate_item(module, value, 5)
     if (!record_fields(module, project, 2)) return .invalid_config

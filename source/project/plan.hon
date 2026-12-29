@@ -9,6 +9,7 @@ Plan :: struct {
     native_dependencies []mut []mut usize
     compiler_dependencies []mut usize
     tool_dependencies []mut usize
+    installation_roots []mut []mut usize
     order []mut usize
 }
 
@@ -42,7 +43,7 @@ is_compiler_artifact proc(config @Config, index usize) bool {
     }
 }
 
-@hide:file
+@hide
 safe_output proc(value []u8) bool {
     if (value.len == 0 or value[0] == '/' or value[value.len - 1] == '/') return false
     parts := mem.split_scalar(u8, value, '/')
@@ -76,7 +77,7 @@ reference_dependency proc(config @Config, runtime io.Io, reference BuildRef, exe
             if (executable) {
                 match config.artifacts[index].producer {
                     .executable: {}
-                    .command, .translate_c: return plan_failure(runtime, name, "generated artifact is a directory, not an executable tool")
+                    .command, .translate_c, .capture: return plan_failure(runtime, name, "artifact is a directory, not an executable tool")
                 }
             }
             return index
@@ -84,7 +85,7 @@ reference_dependency proc(config @Config, runtime io.Io, reference BuildRef, exe
         .output |value|: {
             index :: artifact_index(config, value.artifact) orelse return plan_failure(runtime, value.artifact, "unknown artifact in output reference")
             match config.artifacts[index].producer {
-                .executable, .translate_c: return plan_failure(runtime, value.artifact, "only command generators have declared output references")
+                .executable, .translate_c, .capture: return plan_failure(runtime, value.artifact, "only command generators have declared output references")
                 .command |generator|: {
                     for generator.outputs |declared| {
                         if (mem.eql(declared, value.path)) return index
@@ -120,22 +121,27 @@ add_tool proc(config @Config, runtime io.Io, dependencies @mut arraylist.ArrayLi
 @hide:file
 command_dependencies proc(config @Config, runtime io.Io, dependencies @mut arraylist.ArrayList(usize), spec BuildCommand, generator bool) void ! Error {
     try add_tool(config, runtime, dependencies, spec.tool)
-    if (spec.timeout_seconds == 0) return plan_failure(runtime, "command", "timeout_seconds must be positive")
+    try validate_environment(runtime, spec.env, spec.timeout_seconds)
     for spec.args |argument| {
         match argument {
-            .text: {}
+            .text, .mode: {}
             .path |reference|: try add_reference(config, runtime, dependencies, reference, false)
             .destination: {
                 if (!generator) return plan_failure(runtime, "check", "destination() is valid only for a command producer")
             }
         }
     }
-    for spec.env |entry, index| {
+}
+
+@hide:file
+validate_environment proc(runtime io.Io, env []BuildEnv, timeout_seconds u32) void ! Error {
+    if (timeout_seconds == 0) return plan_failure(runtime, "command", "timeout_seconds must be positive")
+    for env |entry, index| {
         if (entry.name.len == 0) return plan_failure(runtime, "environment", "variable name is empty")
         for entry.name |byte| {
             if (byte == '=') return plan_failure(runtime, entry.name, "environment variable names cannot contain '='")
         }
-        for spec.env[..index] |previous| {
+        for env[..index] |previous| {
             if (mem.eql(previous.name, entry.name)) return plan_failure(runtime, entry.name, "duplicate environment override")
         }
     }
@@ -163,7 +169,7 @@ typed_reference proc(config @Config, runtime io.Io, reference BuildRef, director
             index :: artifact_index(config, name) orelse return plan_failure(runtime, name, "unknown artifact reference")
             yield match config.artifacts[index].producer {
                 .executable: !directory
-                .command, .translate_c: directory
+                .command, .translate_c, .capture: directory
             }
         }
     }
@@ -174,6 +180,67 @@ typed_reference proc(config @Config, runtime io.Io, reference BuildRef, director
 node_name proc(config @Config, index usize) []u8 {
     if (index < config.artifacts.len) return config.artifacts[index].name
     return config.checks[index - config.artifacts.len].name
+}
+
+@hide:file
+append_executable_dependencies proc(
+    config @Config, runtime io.Io, values @mut arraylist.ArrayList(usize),
+    index usize, executable ExecutableConfig, native_dependencies [][]mut usize, compiler_dependencies []usize,
+) void ! Error {
+    name :: config.artifacts[index].name
+    if (executable.source >= config.sources.len) return plan_failure(runtime, name, "invalid source reference")
+    try append_dependencies(values, native_dependencies[executable.source])
+    if (!is_compiler_artifact(config, index)) try append_dependencies(values, compiler_dependencies)
+    for executable.checks |check| {
+        if (check >= config.checks.len) return plan_failure(runtime, name, "invalid check reference")
+        try add_dependency(values, config.artifacts.len + check)
+    }
+}
+
+@hide:file
+make_installation_roots proc(config @mut Config, runtime io.Io, values @mut arraylist.ArrayList(usize)) []mut []mut usize ! Error {
+    roots :: try config_allocate([]mut usize, config, config.installations.len)
+    for config.installations |recipe, index| {
+        if (!install_component(recipe.name) or !install_component(recipe.version))
+            return plan_failure(runtime, recipe.name, "invalid installation name or version")
+        for config.installations[..index] |previous| {
+            if (mem.eql(previous.name, recipe.name)) return plan_failure(runtime, recipe.name, "duplicate installation recipe")
+        }
+        if (recipe.payload.len == 0) return plan_failure(runtime, recipe.name, "installation payload must be nonempty")
+        if (recipe.entrypoint) |entry| {
+            if (!safe_output(entry)) return plan_failure(runtime, recipe.name, "invalid installation entrypoint")
+        }
+        arraylist.clear(values)
+        for recipe.payload |entry, position| {
+            if (mem.eql(entry.destination, ".")) {
+                if (recipe.payload.len != 1) return plan_failure(runtime, recipe.name, "whole-root payload must be exclusive")
+                try typed_reference(config, runtime, entry.source, true)
+            } else if (!safe_output(entry.destination)) {
+                return plan_failure(runtime, entry.destination, "invalid installation destination")
+            }
+            for recipe.payload[..position] |previous| {
+                if (output_overlap(previous.destination, entry.destination))
+                    return plan_failure(runtime, entry.destination, "duplicate or overlapping installation destination")
+            }
+            try add_reference(config, runtime, values, entry.source, false)
+        }
+        for recipe.validate |check| {
+            try add_tool(config, runtime, values, check.tool)
+            try validate_environment(runtime, check.env, check.timeout_seconds)
+            for check.args |argument| {
+                match argument {
+                    .path |ref|: try add_reference(config, runtime, values, ref, false)
+                    .candidate_path |path|: {
+                        if (!mem.eql(path, ".") and !safe_output(path))
+                            return plan_failure(runtime, path, "invalid staged candidate path")
+                    }
+                    .text, .workspace, .mode: {}
+                }
+            }
+        }
+        roots[index] = try save_dependencies(config, values.items)
+    }
+    return roots
 }
 
 @hide
@@ -231,14 +298,15 @@ make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
         }
         arraylist.clear(&values)
         match artifact.producer {
-            .executable |executable|: {
-                if (executable.source >= config.sources.len) return plan_failure(runtime, artifact.name, "invalid source reference")
-                try append_dependencies(&values, native_dependencies[executable.source])
-                if (!is_compiler_artifact(config, index)) try append_dependencies(&values, compiler_dependencies)
-                for executable.checks |check| {
-                    if (check >= config.checks.len) return plan_failure(runtime, artifact.name, "invalid check reference")
-                    try add_dependency(&values, config.artifacts.len + check)
+            .executable |executable|: try append_executable_dependencies(
+                config, runtime, &values, index, executable, native_dependencies, compiler_dependencies)
+            .capture |subject|: {
+                if (subject >= config.artifacts.len) return plan_failure(runtime, artifact.name, "invalid capture subject")
+                executable :: match config.artifacts[subject].producer {
+                    .executable |value|: value
+                    else: return plan_failure(runtime, artifact.name, "capture subject must be an executable")
                 }
+                try append_executable_dependencies(config, runtime, &values, subject, executable, native_dependencies, compiler_dependencies)
             }
             .command |generator|: {
                 if (generator.outputs.len == 0) return plan_failure(runtime, artifact.name, "command producer outputs must be nonempty")
@@ -321,7 +389,7 @@ make_plan proc(config @mut Config, runtime io.Io) Plan ! Error {
     result :: Plan{
         dependencies = dependencies, source_dependencies = source_dependencies,
         native_dependencies = native_dependencies, compiler_dependencies = compiler_dependencies,
-        tool_dependencies = tools, order = order,
+        tool_dependencies = tools, installation_roots = try make_installation_roots(config, runtime, &values), order = order,
     }
     config.plan = result
     return result

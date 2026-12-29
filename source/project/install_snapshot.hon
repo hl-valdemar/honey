@@ -11,7 +11,80 @@ import "@source/loader"
 import "@source/strpool"
 
 @hide:file
-InstallSnapshot :: struct { config @mut Config, directory []u8, project_root []u8 }
+InstallSnapshot :: struct { config @mut Config, directory []u8, project_root []u8, excluded []u8 }
+
+@hide:file
+SnapshotAncestor :: struct { path []u8, parent ?@SnapshotAncestor }
+
+@hide
+capture_compiler_path proc(config @mut Config, tool [;0]u8) [;0]u8 ! InstallError {
+    allocator :: config.allocator
+    if (tool.len == 0) return .invalid_install
+    if (tool[0] == '/') {
+        if (try fs.kind(allocator, tool) != .file or c.access(ptrcast!(tool.ptr), 1) != 0) return .invalid_install
+        return tool
+    }
+    cwd :: try fs.canonical(allocator, ".")
+    defer mem.free(allocator, cwd)
+    paths := mem.split_scalar(u8, install_environment("PATH"), ':')
+    while (mem.next(u8, &paths)) |directory| {
+        base :: try join(allocator, cwd, directory)
+        defer free_text(allocator, base)
+        path :: try join(allocator, base, tool)
+        defer free_text(allocator, path)
+        if (try fs.kind(allocator, path) != .file or c.access(ptrcast!(path.ptr), 1) != 0) continue
+        return try config_text(config, path)
+    }
+    return .invalid_install
+}
+
+@hide
+capture_inputs proc(original @Config, runtime io.Io, inputs CapturedInputs, destination, excluded []u8) void ! InstallError {
+    allocator :: original.allocator
+    arena :: try join(allocator, destination, "view")
+    defer free_text(allocator, arena)
+    try ensure_directory(allocator, arena)
+    root :: try fs.canonical(allocator, original.root)
+    defer mem.free(allocator, root)
+    resolved_source :: try fs.canonical(allocator, original.source)
+    defer mem.free(allocator, resolved_source)
+    directory :: try install_snapshot_directory(allocator, arena, root)
+    defer free_text(allocator, directory)
+    snapshot :: try join(allocator, directory, root[1..])
+    defer free_text(allocator, snapshot)
+    try ensure_directory(allocator, snapshot)
+    source :: try join(allocator, directory, resolved_source[1..])
+    defer free_text(allocator, source)
+    try install_snapshot_copy(allocator, resolved_source, source, excluded, null)
+    for ["std", "ffi"] |relative| {
+        input :: try join(allocator, root, relative)
+        defer free_text(allocator, input)
+        output :: try join(allocator, snapshot, relative)
+        defer free_text(allocator, output)
+        if (try fs.kind(allocator, input) != .missing)
+            try install_snapshot_copy(allocator, input, output, excluded, null)
+        if (mem.eql(relative, "ffi") and original.ffi_root.len != 0) {
+            try ensure_directory(allocator, output)
+            try install_snapshot_bindings(allocator, runtime, original, output)
+        }
+    }
+    frozen := try install_snapshot_config(allocator, runtime, original, inputs, directory, root, snapshot, source, excluded)
+    defer deinit_config(&frozen)
+    # materialize import aliases after native trees have filled their physical paths.
+    try install_snapshot_sources(allocator, runtime, original, directory)
+    marker :: try join(allocator, snapshot, "build.hon")
+    defer free_text(allocator, marker)
+    if (try install_kind(marker) == .missing) try write_missing(marker, "")
+    cwd :: try fs.canonical(allocator, ".")
+    defer mem.free(allocator, cwd)
+    # literal relative flags use the original cwd in the frozen view when it is project-owned.
+    frozen_cwd []mut u8 :: if (install_snapshot_contains(root, cwd)) try join(allocator, directory, cwd[1..]) else &[]
+    defer { if (frozen_cwd.len != 0) free_text(allocator, frozen_cwd) }
+    if (frozen_cwd.len != 0) try ensure_directory(allocator, frozen_cwd)
+    try install_snapshot_anchor(allocator, root, resolved_source, arena, snapshot)
+    discovery_root :: if (install_snapshot_contains(root, resolved_source)) snapshot else arena
+    try capture_write(&frozen, destination, discovery_root, (if (frozen_cwd.len != 0) frozen_cwd else cwd))
+}
 
 @hide
 install_snapshot_directory proc(allocator mem.Allocator, arena, project_root []u8) []mut u8 ! InstallError {
@@ -42,7 +115,7 @@ install_snapshot_anchor proc(allocator mem.Allocator, project_root, source, aren
     marker :: try join(allocator, arena, "build.hon")
     defer free_text(allocator, marker)
     try write_missing(marker, "")
-    directory := try fs.open_directory(allocator, project_root)
+    directory := try fs.open_directory(allocator, frozen_root)
     defer fs.close_directory(&directory) catch |_| {}
     while (try fs.next(&directory)) |entry| {
         if (mem.eql(entry.name, "build.hon") or mem.eql(entry.name, "build.bro")) continue
@@ -69,25 +142,47 @@ install_snapshot_system_path proc(path []u8) bool {
     return false
 }
 
-@hide
-install_snapshot_copy proc(allocator mem.Allocator, source, destination []u8) void ! InstallError {
-    kind :: try fs.kind(allocator, source)
+@hide:file
+install_snapshot_copy proc(
+    allocator mem.Allocator, source, destination, excluded []u8, ancestors ?@SnapshotAncestor,
+) void ! InstallError {
+    # a broad source or native tree must not traverse this invocation's capture owners.
+    if (mem.eql(source, excluded)) return
     existing :: try install_kind(destination)
-    if (existing == .missing) {
+    kind :: try fs.kind(allocator, source)
+    input_path :: try terminated(allocator, source)
+    defer free_text(allocator, input_path)
+    if (kind == .file) {
+        if (existing == .file) return
+        if (existing != .missing) return .invalid_install
         try ensure_directory(allocator, parent_path(destination))
-        try install_copy_tree(allocator, source, destination)
+        try install_copy_file(input_path, destination)
         return
     }
-    if (kind == .file and existing == .file) return
-    if (kind != .directory or existing != .directory) return .invalid_install
-    directory := try fs.open_directory(allocator, source)
+    if (kind != .directory or (existing != .missing and existing != .directory)) return .invalid_install
+    physical := source
+    owned []mut u8 := &[]
+    defer mem.free(allocator, owned)
+    if (try install_kind(input_path) == .link) {
+        owned = try fs.canonical(allocator, source)
+        physical = owned
+        if (mem.eql(physical, excluded)) return
+    }
+    ancestor := ancestors
+    while ancestor |item| {
+        if (mem.eql(item.path, physical)) return .invalid_install
+        ancestor = item.parent
+    }
+    frame :: SnapshotAncestor{ path = physical, parent = ancestors }
+    try ensure_directory(allocator, destination)
+    directory := try fs.open_directory(allocator, physical)
     defer fs.close_directory(&directory) catch |_| {}
     while (try fs.next(&directory)) |entry| {
-        input :: try join(allocator, source, entry.name)
+        input :: try join(allocator, physical, entry.name)
         defer free_text(allocator, input)
         output :: try join(allocator, destination, entry.name)
         defer free_text(allocator, output)
-        try install_snapshot_copy(allocator, input, output)
+        try install_snapshot_copy(allocator, input, output, excluded, &frame)
     }
 }
 
@@ -98,9 +193,15 @@ install_snapshot_path proc(snapshot @InstallSnapshot, path []u8) [;0]u8 ! Instal
     defer mem.free(config.allocator, canonical)
     if (install_snapshot_system_path(canonical) and !install_snapshot_contains(snapshot.project_root, canonical))
         return try config_text(config, canonical)
+    return try install_snapshot_freeze(snapshot, canonical)
+}
+
+@hide:file
+install_snapshot_freeze proc(snapshot @InstallSnapshot, canonical []u8) [;0]u8 ! InstallError {
+    config :: snapshot.config
     destination :: try join(config.allocator, snapshot.directory, canonical[1..])
     defer free_text(config.allocator, destination)
-    try install_snapshot_copy(config.allocator, path, destination)
+    try install_snapshot_copy(config.allocator, canonical, destination, snapshot.excluded, null)
     return try config_text(config, destination)
 }
 
@@ -126,12 +227,12 @@ install_snapshot_sources proc(allocator mem.Allocator, runtime io.Io, original @
     store := diagnostics.init(allocator)
     defer diagnostics.deinit(&store)
     _ = compilation.load_tests(&session, runtime, original.source, &store) catch |err| {
-        io.print("honey install: cannot load selected compiler source imports: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
-        return .install_build_failed
+        io.print("honey capture: cannot load selected source imports: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
+        return .capture_failed
     }
     if (diagnostics.count(&store) != 0) {
         try native.report_diagnostics(io.stderr(runtime), compilation.source_files(&session), &store, null, 0)
-        return .install_build_failed
+        return .capture_failed
     }
     for session.sources.items |file| {
         if (session.packages.items[usize(file.package)].path.len == 0) continue
@@ -158,35 +259,35 @@ install_snapshot_sources proc(allocator mem.Allocator, runtime io.Io, original @
     }
 }
 
-# owns copied paths and arrays; unchanged text/settings borrow from the prepared execution owner.
-# release this config before the preparation, then remove the private snapshot.
+# owns its arrays and rewritten paths. unchanged settings borrow from the invocation.
 @hide
-install_snapshot_config proc(allocator mem.Allocator, runtime io.Io, prepared @PreparedInstallation, directory, root, source []u8) Config ! InstallError {
-    original :: &prepared.execution
-    inputs :: match prepared.mode { .self_hosted |value|: value, .native: return .invalid_install }
+install_snapshot_config proc(
+    allocator mem.Allocator, runtime io.Io, original @Config, inputs CapturedInputs,
+    directory, project_root, root, source, excluded []u8,
+) Config ! InstallError {
     result := Config{ allocator = allocator, arguments = arraylist.init(allocator), allocations = arraylist.init(allocator) }
     errdefer deinit_config(&result)
     result.root = try config_text(&result, root)
-    snapshot :: InstallSnapshot{ config = &result, directory = directory, project_root = original.root }
+    snapshot :: InstallSnapshot{ config = &result, directory = directory, project_root = project_root, excluded = excluded }
     result.target = original.target
-    result.compiler_tool = .external{inputs.compiler}
-    if (inputs.freeze_compiler) {
-        copied :: try install_snapshot_path(&snapshot, inputs.compiler)
-        try install_executable_mode(copied)
-        result.compiler_tool = .external{copied}
+    compiler :: match inputs.compiler {
+        .external |path|: path
+        .project |path|: {
+            canonical :: try fs.canonical(allocator, path)
+            defer mem.free(allocator, canonical)
+            copied :: try install_snapshot_freeze(&snapshot, canonical)
+            try install_executable_mode(copied)
+            yield copied
+        }
     }
-    if (inputs.sysroot.len != 0) {
-        path :: inputs.sysroot
-        result.sysroot = .tree{if (install_snapshot_contains(original.root, path))
-            try install_snapshot_path(&snapshot, path) else path}
-    }
-    selected_source :: inputs.source
-    settings := selected_source.native
+    result.compiler_tool = .external{compiler}
+    if (inputs.sysroot.len != 0) result.sysroot = .tree{try install_snapshot_path(&snapshot, inputs.sysroot)}
+    settings := inputs.source
     settings.lib_paths = try install_snapshot_refs(&snapshot, settings.lib_paths)
     settings.includes = try install_snapshot_refs(&snapshot, settings.includes)
     settings.inputs = try install_snapshot_refs(&snapshot, settings.inputs)
-    settings.rpaths = try config_allocate([;0]u8, &result, selected_source.native.rpaths.len)
-    for selected_source.native.rpaths |path, index| {
+    settings.rpaths = try config_allocate([;0]u8, &result, inputs.source.rpaths.len)
+    for inputs.source.rpaths |path, index| {
         if (path.len != 0 and path[0] == '@') settings.rpaths[index] = path
         else {
             absolute :: try join(allocator, original.root, path)
@@ -198,13 +299,13 @@ install_snapshot_config proc(allocator mem.Allocator, runtime io.Io, prepared @P
     frozen_source :: try config_text(&result, source)
     source_kind :: try fs.kind(allocator, source)
     result.sources[0] = SourceConfig{
-        name = selected_source.name,
+        name = inputs.name,
         root = if (source_kind == .directory) .tree{frozen_source} else .file{frozen_source},
         bindings = &[], native = settings,
     }
     result.artifacts = try config_allocate(ArtifactConfig, &result, 1)
     result.artifacts[0] = ArtifactConfig{
-        name = original.name, default = true, producer = .executable{ExecutableConfig{source = 0, checks = &[]}},
+        name = inputs.name, default = true, producer = .executable{ExecutableConfig{source = 0, checks = &[]}},
     }
     result.default_artifact = 0
     try select_executable(&result, runtime, 0, true)
@@ -225,35 +326,40 @@ install_snapshot_quote proc(bytes @mut arraylist.ArrayList(u8), text []u8) void 
             try arraylist.append(bytes, byte)
         } else if (byte < 32 or byte == 127) {
             digits :: "0123456789abcdef"
-            escaped [4]u8 :: ['\\', 'x', digits[usize(byte >> 4)], digits[usize(byte & 15)]]
+            escaped [6]u8 :: ['\\', 'u', '0', '0', digits[usize(byte >> 4)], digits[usize(byte & 15)]]
             try install_snapshot_append(bytes, escaped[..])
         } else try arraylist.append(bytes, byte)
     }
     try arraylist.append(bytes, '"')
 }
 
-@hide
-install_snapshot_write proc(config @Config, path []u8) void ! InstallError {
+@hide:file
+capture_write proc(config @Config, directory, discovery_root, cwd []u8) void ! InstallError {
+    path :: try join(config.allocator, directory, "capture.json")
+    defer free_text(config.allocator, path)
     bytes := arraylist.init(u8, config.allocator)
     defer arraylist.deinit(&bytes)
-    prefix :: "arm64-apple-macosx"
-    if (config.target.len <= prefix.len or !mem.eql(config.target[..prefix.len], prefix)) return .invalid_install
-    try install_snapshot_append(&bytes, "import \"@std/build\"\nconfigure proc(b @mut build.Context) void ! build.Error {\n    try build.project(b, { target = { macos_deployment_target = ")
-    try install_snapshot_quote(&bytes, config.target[prefix.len..])
-    try install_snapshot_append(&bytes, " }, tools = { clang = build.external(")
     compiler :: match config.compiler_tool { .external |value|: value, else: return .invalid_install }
-    try install_snapshot_quote(&bytes, compiler)
-    try install_snapshot_append(&bytes, ") } })\n    src :: try build.source(b, { name = \"install-source\", root = build.")
-    try install_snapshot_append(&bytes, (if (try fs.kind(config.allocator, config.source) == .directory) "tree(" else "file("))
-    try install_snapshot_quote(&bytes, config.source)
-    try install_snapshot_append(&bytes, "), native = { flags = &[")
-    for config.arguments.items |argument| {
-        try install_snapshot_quote(&bytes, argument)
-        try install_snapshot_append(&bytes, ",")
-    }
-    try install_snapshot_append(&bytes, "] } })\n    _ = try build.executable(b, { name = ")
+    try install_snapshot_append(&bytes, "{\"version\":1,\"name\":")
     try install_snapshot_quote(&bytes, config.name)
-    try install_snapshot_append(&bytes, ", default = true, source = src })\n    _ = try build.test_suite(b, { name = \"install-source\", source = src })\n}\n")
+    try install_snapshot_append(&bytes, ",\"root\":")
+    try install_snapshot_quote(&bytes, config.root)
+    try install_snapshot_append(&bytes, ",\"source\":")
+    try install_snapshot_quote(&bytes, config.source)
+    try install_snapshot_append(&bytes, ",\"discovery_root\":")
+    try install_snapshot_quote(&bytes, discovery_root)
+    try install_snapshot_append(&bytes, ",\"cwd\":")
+    try install_snapshot_quote(&bytes, cwd)
+    try install_snapshot_append(&bytes, ",\"target\":")
+    try install_snapshot_quote(&bytes, config.target)
+    try install_snapshot_append(&bytes, ",\"compiler\":")
+    try install_snapshot_quote(&bytes, compiler)
+    try install_snapshot_append(&bytes, ",\"arguments\":[")
+    for config.arguments.items |argument, index| {
+        if (index != 0) try arraylist.append(&bytes, ',')
+        try install_snapshot_quote(&bytes, argument)
+    }
+    try install_snapshot_append(&bytes, "]}\n")
     try write_missing(path, bytes.items)
 }
 
@@ -272,7 +378,7 @@ install_snapshot_aliases proc(allocator mem.Allocator, directory, path []u8) voi
         target :: try join(allocator, directory, canonical[1..])
         defer free_text(allocator, target)
         if (try install_kind(link_path) != .missing) {
-            try install_snapshot_copy(allocator, link_path, target)
+            try install_snapshot_copy(allocator, link_path, target, "", null)
             try install_remove_tree(allocator, link_path)
         }
         try ensure_directory(allocator, parent_path(link_path))
@@ -353,7 +459,7 @@ install_snapshot_binding_imports proc(
         id :: try compilation.add_source(&parsed, package, input, &bytes, &store)
         if (diagnostics.count(&store) != 0) {
             try native.report_diagnostics(io.stderr(runtime), compilation.source_files(&parsed), &store, null, 0)
-            return .install_build_failed
+            return .capture_failed
         }
         file :: compilation.source(&parsed, id)
         tree :: ast.view(&parsed.builder, file.root)
@@ -399,55 +505,3 @@ install_snapshot_binding_imports proc(
     }
 }
 
-@hide
-InstallSnapshotMarker :: struct { path []mut u8, temporary []mut u8, renamed bool = false }
-
-@hide
-install_snapshot_stage1_markers proc(
-    allocator mem.Allocator, source, root []u8,
-) arraylist.ArrayList(InstallSnapshotMarker) ! InstallError {
-    markers := arraylist.init(InstallSnapshotMarker, allocator)
-    errdefer {
-        install_snapshot_restore_markers(&markers) catch |_| {}
-        for markers.items |marker| {
-            free_text(allocator, marker.path)
-            free_text(allocator, marker.temporary)
-        }
-        arraylist.deinit(&markers)
-    }
-    directory :: if (try fs.kind(allocator, source) == .directory) source else parent_path(source)
-    current := directory
-    while (!mem.eql(current, root)) {
-        names [2][]u8 :: ["build.hon", "build.bro"]
-        for names |name| {
-            path :: try join(allocator, current, name)
-            tracked := false
-            errdefer { if (!tracked) free_text(allocator, path) }
-            if (try install_kind(path) == .missing) {
-                free_text(allocator, path)
-                continue
-            }
-            temporary :: try join(allocator, current, ".honey-stage1-build.XXXXXX.hon")
-            errdefer { if (!tracked) free_text(allocator, temporary) }
-            descriptor :: c.mkstemps(ptrcast!(temporary.ptr), 4)
-            if (descriptor < 0) return .install_io
-            errdefer _ = c.unlink(ptrcast!(temporary.ptr))
-            if (c.close(descriptor) != 0) return .install_io
-            try arraylist.append(&markers, InstallSnapshotMarker{ path = path, temporary = temporary })
-            tracked = true
-            if (c.rename(ptrcast!(path.ptr), ptrcast!(temporary.ptr)) != 0) return .install_io
-            markers.items[markers.items.len - 1].renamed = true
-        }
-        current = parent_path(current)
-    }
-    return markers
-}
-
-@hide
-install_snapshot_restore_markers proc(markers @mut arraylist.ArrayList(InstallSnapshotMarker)) void ! InstallError {
-    for markers.items |marker, index| {
-        if (!marker.renamed) continue
-        if (c.rename(ptrcast!(marker.temporary.ptr), ptrcast!(marker.path.ptr)) != 0) return .install_io
-        markers.items[index].renamed = false
-    }
-}

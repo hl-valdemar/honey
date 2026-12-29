@@ -1406,12 +1406,14 @@ blood pkg fetch --offline
 
 Improve preflight diagnostics for an explicit local compiler/distribution pin plus matching vendored libraries. Keep commands offline by default; installation should not rewrite a project pin or auto-fetch. Add a non-mutating compatibility report showing the executable version, library provenance and stage acceptance requirements. Treat the active launcher as a convenience, not the bootstrap identity. Retain the previous bundle for rollback and keep adoption of new features gated by the two-release policy.
 
-Existing Honey, build recipe fragment with `retained_bootstrap` a local tool descriptor:
+Existing Honey, build recipe fragment with `distribution` assembled and validated by project-owned compiler tooling against a retained distribution:
 
 ```hon
 try build.install(b, {
-    executable = honey, default = true, version = "0.0.2",
-    bootstrap = .self_hosted{retained_bootstrap},
+    name = "honey", default = true, version = "0.0.2",
+    payload = &[{ source = build.artifact(distribution), destination = "." }],
+    entrypoint = "bin/honey",
+    validate = acceptance,
 })
 ```
 

@@ -1,0 +1,422 @@
+import "@ffi/c"
+import "@std/mem"
+import "@std/fs"
+
+@hide:file
+fstatat c_func(directory c_int, path ?*c_char, result ?*mut c.Stat, flags c_int) c_int
+@hide:file
+fstat c_func(descriptor c_int, result ?*mut c.Stat) c_int
+@hide:file
+mkdirat c_func(directory c_int, path ?*c_char, mode c_ushort) c_int
+@hide:file
+fchmod c_func(descriptor c_int, mode c_ushort) c_int
+@hide:file
+fdopendir c_func(descriptor c_int) ?*mut c.DIR
+@hide:file
+CC_SHA256 c_func(data ?*u8, length c_uint, digest ?*mut u8) ?*mut u8
+
+@hide:file
+file_flags :: c.O_RDONLY | c.O_NOFOLLOW | c.O_NONBLOCK | c.O_CLOEXEC
+@hide:file
+directory_flags :: file_flags | c.O_DIRECTORY
+@hide:file
+mode_mask :: c_ushort(61440)
+@hide:file
+file_mode :: c_ushort(32768)
+@hide:file
+directory_mode :: c_ushort(16384)
+@hide:file
+link_mode :: c_ushort(40960)
+
+@hide
+install_mode_at proc(parent c_int, name [;0]u8) c_ushort ! InstallError {
+    info c.Stat := undefined
+    if (fstatat(parent, ptrcast!(name.ptr), &info, c.AT_SYMLINK_NOFOLLOW) == 0) return info.st_mode
+    if (c.__error()?^ == c.ENOENT) return 0
+    return .install_io
+}
+
+@hide
+install_kind_at proc(parent c_int, name [;0]u8) fs.Kind ! InstallError {
+    kind :: (try install_mode_at(parent, name)) & mode_mask
+    if (kind == 0) return .missing
+    if (kind == file_mode) return .file
+    if (kind == directory_mode) return .directory
+    if (kind == link_mode) return .link
+    return .other
+}
+
+@hide
+install_status proc(descriptor c_int) c.Stat ! InstallError {
+    info c.Stat := undefined
+    if (fstat(descriptor, &info) != 0) return .install_io
+    return info
+}
+
+@hide
+install_mkdir_at proc(parent c_int, name [;0]u8, permissions c_ushort) void ! InstallError {
+    if (mkdirat(parent, ptrcast!(name.ptr), permissions) != 0) return .install_io
+}
+
+@hide
+install_directory_at proc(parent c_int, name [;0]u8) c_int ! InstallError {
+    descriptor :: c.openat(parent, ptrcast!(name.ptr), directory_flags)
+    if (descriptor >= 0) return descriptor
+    return .unmanaged_install
+}
+
+@hide
+install_open_directory_at proc(parent c_int) *mut c.DIR ! InstallError {
+    descriptor :: try install_directory_at(parent, ".")
+    return fdopendir(descriptor) orelse {
+        _ = c.close(descriptor)
+        return .install_io
+    }
+}
+
+@hide
+install_read_dir proc(directory *mut c.DIR) ?[;0]u8 ! InstallError {
+    while true {
+        c.__error()?^ = 0
+        entry :: c.readdir(directory) orelse {
+            if (c.__error()?^ != 0) return .install_io
+            return null
+        }
+        length :: usize(entry.d_namlen)
+        if (length >= 1024) return .install_io
+        name *u8 :: ptrcast!(entry.d_name[..].ptr)
+        text :: name[..length;0]
+        if (!mem.eql(text, ".") and !mem.eql(text, "..")) return text
+    }
+}
+
+# detect collisions using the destination filesystem, including its case and Unicode rules.
+@hide
+install_exact_name proc(parent c_int, name [;0]u8) void ! InstallError {
+    directory :: try install_open_directory_at(parent)
+    defer _ = c.closedir(directory)
+    while (try install_read_dir(directory)) |entry| {
+        if (mem.eql(entry, name)) return
+    }
+    return .unmanaged_install
+}
+
+@hide
+install_ensure_at proc(parent c_int, name [;0]u8, create, exact bool) c_int ! InstallError {
+    if (create and mkdirat(parent, ptrcast!(name.ptr), 493) == 0) return try install_directory_at(parent, name)
+    descriptor :: try install_directory_at(parent, name)
+    errdefer _ = c.close(descriptor)
+    if (exact) try install_exact_name(parent, name)
+    return descriptor
+}
+
+# macOS supplies these aliases at its root. do not follow any caller-controlled alias.
+@hide:file
+system_alias proc(parent c_int, name [;0]u8) bool {
+    if (!mem.eql(name, "tmp") and !mem.eql(name, "var") and !mem.eql(name, "etc")) return false
+    target [32]mut u8 := undefined
+    size :: c.readlinkat(parent, ptrcast!(name.ptr), ptrcast!(target[..].ptr), c_ulong(target.len))
+    return size == c_long(8 + name.len) and mem.eql(target[..8], "private/") and mem.eql(target[8..usize(size)], name)
+}
+
+@hide
+install_open_path proc(allocator mem.Allocator, path []u8, create bool) c_int ! InstallError {
+    if (path.len == 0) return .invalid_install
+    absolute := path
+    owned []mut u8 := &[]
+    defer { if (owned.len != 0) free_text(allocator, owned) }
+    if (path[0] != '/') {
+        cwd :: try fs.canonical(allocator, ".")
+        defer mem.free(allocator, cwd)
+        owned = try join(allocator, cwd, path)
+        absolute = owned
+    }
+    descriptor := try install_directory_at(c.AT_FDCWD, "/")
+    errdefer _ = c.close(descriptor)
+    root := true
+    parts := mem.split_scalar(u8, absolute, '/')
+    while (mem.next(u8, &parts)) |part| {
+        if (part.len == 0 or mem.eql(part, ".")) continue
+        label :: try terminated(allocator, part)
+        defer free_text(allocator, label)
+        name :: label.ptr[..label.len;0]
+        if (root and system_alias(descriptor, name)) {
+            shared :: try install_directory_at(descriptor, "private")
+            _ = c.close(descriptor)
+            descriptor = shared
+        }
+        next :: try install_ensure_at(descriptor, name, create and !mem.eql(name, ".."), false)
+        _ = c.close(descriptor)
+        descriptor = next
+        root = false
+    }
+    return descriptor
+}
+
+@hide:file
+transfer_file proc(input, output c_int) void ! InstallError {
+    buffer [65536]mut u8 := undefined
+    while true {
+        count :: c.read(input, buffer[..].ptr, c_ulong(buffer.len))
+        if (count < 0 and c.__error()?^ == c.EINTR) continue
+        if (count < 0) return .install_io
+        if (count == 0) break
+        try install_write_fd(output, buffer[..usize(count)])
+    }
+}
+
+@hide
+install_write_fd proc(descriptor c_int, bytes []u8) void ! InstallError {
+    offset := usize(0)
+    while (offset < bytes.len) {
+        written :: c.write(descriptor, bytes[offset..].ptr, c_ulong(bytes.len - offset))
+        if (written < 0 and c.__error()?^ == c.EINTR) continue
+        if (written <= 0) return .install_io
+        offset += usize(written)
+    }
+}
+
+@hide
+install_read_file_at proc(parent c_int, name [;0]u8, bytes []mut u8) []u8 ! InstallError {
+    if (try install_kind_at(parent, name) != .file) return .unmanaged_install
+    input :: c.openat(parent, ptrcast!(name.ptr), file_flags)
+    if (input < 0) return .unmanaged_install
+    defer _ = c.close(input)
+    info :: try install_status(input)
+    if (info.st_mode & mode_mask != file_mode or info.st_size < 0 or u64(info.st_size) >= u64(bytes.len)) return .unmanaged_install
+    count := usize(0)
+    while (count < bytes.len) {
+        length :: c.read(input, bytes[count..].ptr, c_ulong(bytes.len - count))
+        if (length < 0 and c.__error()?^ == c.EINTR) continue
+        if (length < 0) return .install_io
+        if (length == 0) return bytes[..count]
+        count += usize(length)
+    }
+    return .unmanaged_install
+}
+
+@hide
+install_write_file_at proc(parent c_int, name [;0]u8, bytes []u8) void ! InstallError {
+    output :: c.openat(parent, ptrcast!(name.ptr), c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, c_int(420))
+    if (output < 0) return .install_io
+    errdefer _ = c.unlinkat(parent, ptrcast!(name.ptr), 0)
+    try install_write_fd_and_close(output, bytes)
+}
+
+@hide:file
+install_write_fd_and_close proc(output c_int, bytes []u8) void ! InstallError {
+    install_write_fd(output, bytes) catch |err| {
+        _ = c.close(output)
+        return err
+    }
+    if (c.close(output) != 0) return .install_io
+}
+
+@hide
+install_remove_at proc(parent c_int, name [;0]u8) void ! InstallError {
+    kind :: try install_kind_at(parent, name)
+    if (kind == .missing) return
+    if (kind == .directory) {
+        descriptor :: try install_directory_at(parent, name)
+        defer _ = c.close(descriptor)
+        directory :: try install_open_directory_at(descriptor)
+        defer _ = c.closedir(directory)
+        while (try install_read_dir(directory)) |child| try install_remove_at(descriptor, child)
+        if (c.unlinkat(parent, ptrcast!(name.ptr), c.AT_REMOVEDIR) != 0) return .install_io
+    } else if (c.unlinkat(parent, ptrcast!(name.ptr), 0) != 0) return .install_io
+}
+
+@hide:file
+open_regular proc(parent c_int, name [;0]u8) c_int ! InstallError {
+    descriptor :: c.openat(parent, ptrcast!(name.ptr), file_flags)
+    if (descriptor < 0) return .invalid_install
+    errdefer _ = c.close(descriptor)
+    if ((try install_status(descriptor)).st_mode & mode_mask != file_mode) return .invalid_install
+    return descriptor
+}
+
+@hide:file
+copy_contents proc(input, output c_int, mode InstallPayloadMode, release c.Stat) void ! InstallError {
+    info :: try install_status(input)
+    if (info.st_dev == release.st_dev and info.st_ino == release.st_ino) return .invalid_install
+    directory :: try install_open_directory_at(input)
+    defer _ = c.closedir(directory)
+    while (try install_read_dir(directory)) |name| try copy_entry(input, output, name, name, mode, release)
+}
+
+@hide:file
+copy_entry proc(input, output c_int, source, destination [;0]u8, mode InstallPayloadMode, release c.Stat) void ! InstallError {
+    kind :: try install_kind_at(input, source)
+    if (kind == .directory) {
+        child_input :: try install_directory_at(input, source)
+        defer _ = c.close(child_input)
+        try install_mkdir_at(output, destination, 493)
+        child_output :: try install_directory_at(output, destination)
+        defer _ = c.close(child_output)
+        if (fchmod(child_output, 493) != 0) return .install_io
+        try copy_contents(child_input, child_output, mode, release)
+        return
+    }
+    if (kind != .file) return .invalid_install
+    file :: try open_regular(input, source)
+    defer _ = c.close(file)
+    output_file :: c.openat(output, ptrcast!(destination.ptr), c.O_WRONLY | c.O_CREAT | c.O_EXCL | c.O_NOFOLLOW | c.O_CLOEXEC, c_int(384))
+    if (output_file < 0) return .invalid_install
+    try copy_file_and_close(file, output_file, mode)
+}
+
+@hide:file
+copy_file_and_close proc(input, output c_int, mode InstallPayloadMode) void ! InstallError {
+    closed := false
+    defer { if (!closed) _ = c.close(output) }
+    bits :: match mode {
+        .preserve_execute: {
+            info :: try install_status(input)
+            yield info.st_mode & c_ushort(73)
+        }
+        .data: c_ushort(0)
+        .executable: c_ushort(73)
+    }
+    try transfer_file(input, output)
+    if (fchmod(output, c_ushort(420) | bits) != 0) return .install_io
+    closed = true
+    if (c.close(output) != 0) return .install_io
+}
+
+@hide:file
+relative_parent proc(path []u8) []u8 {
+    end := path.len
+    while (end != 0 and path[end - 1] != '/') end -= 1
+    return if (end == 0) "" else path[..end - 1]
+}
+
+# walk candidate components without following a payload or validator-created symlink.
+@hide
+install_candidate_mode proc(allocator mem.Allocator, root c_int, relative [;0]u8) c_ushort ! InstallError {
+    if (mem.eql(relative, ".")) {
+        info :: try install_status(root)
+        return info.st_mode
+    }
+    directory :: relative_parent(relative)
+    current :: try walk_candidate(allocator, root, directory, false)
+    defer _ = c.close(current)
+    start :: if (directory.len == 0) usize(0) else directory.len + 1
+    name :: relative.ptr[start..relative.len;0]
+    result :: try install_mode_at(current, name)
+    if (result & mode_mask != file_mode and result & mode_mask != directory_mode) return .invalid_install
+    try install_exact_name(current, name)
+    return result
+}
+
+@hide
+install_check_entrypoint proc(allocator mem.Allocator, root c_int, entrypoint [;0]u8) void ! InstallError {
+    mode :: try install_candidate_mode(allocator, root, entrypoint)
+    if ((mode & mode_mask != file_mode) or (mode & c_ushort(73) == 0)
+        or c.faccessat(root, ptrcast!(entrypoint.ptr), 1, c.AT_EACCESS | c.AT_SYMLINK_NOFOLLOW) != 0)
+        return .invalid_install
+}
+
+@hide:file
+walk_candidate proc(allocator mem.Allocator, root c_int, relative []u8, create bool) c_int ! InstallError {
+    descriptor := try install_directory_at(root, ".")
+    errdefer _ = c.close(descriptor)
+    if (relative.len == 0) return descriptor
+    parts := mem.split_scalar(u8, relative, '/')
+    while (mem.next(u8, &parts)) |component| {
+        text :: try terminated(allocator, component)
+        defer free_text(allocator, text)
+        next :: try install_ensure_at(descriptor, text.ptr[..text.len;0], create, true)
+        _ = c.close(descriptor)
+        descriptor = next
+    }
+    return descriptor
+}
+
+@hide
+install_copy_payload proc(allocator mem.Allocator, root c_int, source [;0]u8, payload InstallPayload) void ! InstallError {
+    end := source.len
+    while (end > 1 and source[end - 1] == '/') end -= 1
+    parent :: parent_path(source[..end])
+    input :: try install_open_path(allocator, parent, false)
+    defer _ = c.close(input)
+    start :: if (parent.len == 1 and parent[0] == '/') usize(1) else parent.len + 1
+    label :: try terminated(allocator, (if (end == start) "." else source[start..end]))
+    defer free_text(allocator, label)
+    source_name :: label.ptr[..label.len;0]
+    release :: try install_status(root)
+    if (mem.eql(payload.destination, ".")) {
+        source_root :: try install_directory_at(input, source_name)
+        defer _ = c.close(source_root)
+        try copy_contents(source_root, root, payload.mode, release)
+        return
+    }
+    destination :: payload.destination
+    directory :: relative_parent(destination)
+    output :: try walk_candidate(allocator, root, directory, true)
+    defer _ = c.close(output)
+    offset :: if (directory.len == 0) usize(0) else directory.len + 1
+    try copy_entry(input, output, source_name, destination.ptr[offset..destination.len;0], payload.mode, release)
+}
+
+@hide
+PayloadDigest :: alias [32]mut u8
+
+# include paths, file kinds, modes, and contents; the whole-tree result is independent of readdir order.
+@hide
+install_integrity proc(root c_int) PayloadDigest ! InstallError {
+    result [32]mut u8 := undefined
+    mem.set(u8, result[..], 0)
+    seed PayloadDigest :: result
+    try hash_directory(root, seed, result[..])
+    return result
+}
+
+@hide:file
+hash_entry proc(descriptor c_int, name [;0]u8, prefix PayloadDigest, result []mut u8) void ! InstallError {
+    info :: try install_status(descriptor)
+    data [1058]mut u8 := undefined
+    memcopy!(data[..32], prefix[..])
+    memcopy!(data[32..32 + name.len], name)
+    data[32 + name.len] = u8(info.st_mode & 255)
+    data[33 + name.len] = u8(info.st_mode >> 8)
+    digest [32]mut u8 := undefined
+    _ = CC_SHA256(data[..].ptr, c_uint(34 + name.len), digest[..].ptr)
+    if (info.st_mode & mode_mask == directory_mode) try hash_directory(descriptor, digest, result)
+    else try hash_file(descriptor, digest[..])
+    for result |@byte, index| { byte^ = byte^ xor digest[index] }
+}
+
+@hide:file
+hash_file proc(descriptor c_int, digest []mut u8) void ! InstallError {
+    data [65568]mut u8 := undefined
+    while true {
+        memcopy!(data[..32], digest)
+        end := usize(32)
+        while (end < data.len) {
+            count :: c.read(descriptor, data[end..].ptr, c_ulong(data.len - end))
+            if (count < 0 and c.__error()?^ == c.EINTR) continue
+            if (count < 0) return .install_io
+            if (count == 0) break
+            end += usize(count)
+        }
+        if (end == 32) break
+        _ = CC_SHA256(data[..].ptr, c_uint(end), digest.ptr)
+        if (end != data.len) break
+    }
+}
+
+@hide:file
+hash_directory proc(parent c_int, prefix PayloadDigest, result []mut u8) void ! InstallError {
+    directory :: try install_open_directory_at(parent)
+    defer _ = c.closedir(directory)
+    while (try install_read_dir(directory)) |name| {
+        kind :: try install_kind_at(parent, name)
+        descriptor :: match kind {
+            .directory: try install_directory_at(parent, name)
+            .file: try open_regular(parent, name)
+            else: return .invalid_install
+        }
+        defer _ = c.close(descriptor)
+        try hash_entry(descriptor, name, prefix, result)
+    }
+}

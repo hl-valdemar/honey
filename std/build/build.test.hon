@@ -164,16 +164,18 @@ build_and_install_defaults_are_independent test {
     sources [1]mut Source := undefined
     nodes [2]mut internal.GraphNode := undefined
     installations [1]mut Install := undefined
+    payloads [1]mut Payload := undefined
     texts [1]mut []u8 := undefined
-    bytes [64]mut u8 := undefined
+    bytes [128]mut u8 := undefined
     storage := internal.State{
-        counting = false, sources = sources, nodes = nodes, installations = installations, texts = texts, bytes = bytes,
+        counting = false, sources = sources, nodes = nodes, installations = installations,
+        payloads = payloads, texts = texts, bytes = bytes,
     }
     b := internal.context(&storage)
     src :: try source(&b, { name = "app", root = tree("source") })
     app :: try executable(&b, { name = "app", source = src })
     _ = try generate(&b, { name = "generated", default = true, outputs = &["file"], command = { tool = external("true") } })
-    try install(&b, { executable = app, default = true })
+    try install(&b, { name = "app", payload = &[{ source = artifact(app), destination = "bin/app" }], entrypoint = "bin/app", default = true })
     match nodes[0] {
         .executable |value|: try testing.expect(!value.default)
         else: return .expectation_failed
@@ -183,21 +185,27 @@ build_and_install_defaults_are_independent test {
         else: return .expectation_failed
     }
     try testing.expect(installations[0].default)
-    try testing.expect(installations[0].executable.identity.index == app.identity.index)
+    try testing.expect_equal("app", installations[0].name)
+    try testing.expect_equal("bin/app", installations[0].entrypoint?)
+    match installations[0].payload[0].source {
+        .artifact |value|: try testing.expect(value.index == app.identity.index)
+        else: return .expectation_failed
+    }
 }
 
 failed_installation_releases_reserved_storage test {
     sources [1]mut Source := undefined
     nodes [1]mut internal.GraphNode := undefined
     installations [1]mut Install := undefined
-    bytes [4]mut u8 := undefined
-    storage := internal.State{ counting = false, sources = sources, nodes = nodes, installations = installations, bytes = bytes }
+    payloads [1]mut Payload := undefined
+    bytes [8]mut u8 := undefined
+    storage := internal.State{ counting = false, sources = sources, nodes = nodes, installations = installations, payloads = payloads, bytes = bytes }
     b := internal.context(&storage)
     src :: try source(&b, { name = "s", root = tree("r") })
     app :: try executable(&b, { name = "a", source = src })
-    install(&b, { executable = app, version = "too long" }) catch |err| {
+    install(&b, { name = "i", payload = &[{ source = artifact(app), destination = "d" }], version = "too long" }) catch |err| {
         try testing.expect(err == .capacity_exceeded)
-        try install(&b, { executable = app, version = "v", default = true })
+        try install(&b, { name = "i", payload = &[{ source = artifact(app), destination = "d" }], version = "v", default = true })
         try testing.expect_equal("v", installations[0].version)
         try testing.expect(installations[0].default)
         return
@@ -242,6 +250,86 @@ checks_share_registration_order_and_copy_gates test {
         .command |value|: try testing.expect_equal("external", value.name)
         else: return .expectation_failed
     }
+}
+
+installation_copies_payload_and_validation_inputs test {
+    installations [1]mut Install := undefined
+    payloads [1]mut Payload := undefined
+    install_checks [1]mut InstallCheck := undefined
+    install_args [5]mut InstallArg := undefined
+    env [1]mut Env := undefined
+    bytes [256]mut u8 := undefined
+    storage := internal.State{
+        counting = false, installations = installations, payloads = payloads,
+        install_checks = install_checks, install_args = install_args, env = env, bytes = bytes,
+    }
+    b := internal.context(&storage)
+    name [4]mut u8 := ['g', 'a', 'm', 'e']
+    destination_text [4]mut u8 := ['d', 'a', 't', 'a']
+    text [3]mut u8 := ['o', 'n', 'e']
+    placements [1]mut Payload := [{ source = tree("assets"), destination = destination_text }]
+    arguments [5]mut InstallArg := [.text{text}, .path{file("verify.py")}, .candidate_path{"data"}, .workspace{}, .mode{}]
+    environment [1]mut Env := [{ name = "CHECK", value = text }]
+    validations [1]mut InstallCheck := [{ tool = external("python3"), args = arguments, env = environment, timeout_seconds = 19 }]
+    try install(&b, { name = name, payload = placements, validate = validations })
+    name[0] = 'x'
+    destination_text[0] = 'x'
+    text[0] = 'x'
+    placements[0].source = tree("changed")
+    arguments[0] = .text{"changed"}
+    environment[0].value = "changed"
+    validations[0].timeout_seconds = 1
+    try testing.expect_equal("game", installations[0].name)
+    try testing.expect_equal("data", installations[0].payload[0].destination)
+    match installations[0].payload[0].source {
+        .tree |value|: try testing.expect_equal("assets", value)
+        else: return .expectation_failed
+    }
+    validation :: installations[0].validate[0]
+    try testing.expect(validation.timeout_seconds == 19)
+    try testing.expect_equal("one", validation.env[0].value)
+    match validation.args[0] {
+        .text |value|: try testing.expect_equal("one", value)
+        else: return .expectation_failed
+    }
+    match validation.args[1] {
+        .path |reference|: match reference {
+            .file |value|: try testing.expect_equal("verify.py", value)
+            else: return .expectation_failed
+        }
+        else: return .expectation_failed
+    }
+    match validation.args[2] {
+        .candidate_path |value|: try testing.expect_equal("data", value)
+        else: return .expectation_failed
+    }
+}
+
+installation_rejects_foreign_payload_handles test {
+    foreign_storage := internal.State{}
+    foreign := internal.context(&foreign_storage)
+    generated :: try generate(&foreign, { name = "foreign", outputs = &["file"], command = { tool = external("true") } })
+    storage := internal.State{}
+    b := internal.context(&storage)
+    install(&b, { name = "data", payload = &[{ source = artifact(generated), destination = "." }] }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        return
+    }
+    return .expectation_failed
+}
+
+capture_rejects_foreign_executable_handles test {
+    foreign_storage := internal.State{}
+    foreign := internal.context(&foreign_storage)
+    src :: try source(&foreign, { name = "app", root = tree("source") })
+    app :: try executable(&foreign, { name = "app", source = src })
+    storage := internal.State{}
+    b := internal.context(&storage)
+    _ = capture(&b, { name = "inputs", executable = app }) catch |err| {
+        try testing.expect(err == .invalid_handle)
+        return
+    }
+    return .expectation_failed
 }
 
 failed_gate_copy_can_be_retried test {

@@ -2,37 +2,20 @@ import "@ffi/c"
 import "@std/mem"
 import "@std/io"
 import "@std/fs"
-import "@std/process"
 import "@std/arraylist"
-import "@source/native"
 
-@hide:file
-posix_spawn_file_actions_init c_func(actions ?*mut c.posix_spawn_file_actions_t) c_int
-@hide:file
-posix_spawn_file_actions_destroy c_func(actions ?*mut c.posix_spawn_file_actions_t) c_int
-@hide:file
-posix_spawn_file_actions_adddup2 c_func(actions ?*mut c.posix_spawn_file_actions_t, source, destination c_int) c_int
-@hide:file
-posix_spawn_file_actions_addclose c_func(actions ?*mut c.posix_spawn_file_actions_t, descriptor c_int) c_int
-
-#! builds and validates a private bundle before atomically replacing the managed launcher.
-#! reports failures to stderr; a failed candidate never removes an active bundle.
-install_command proc(allocator mem.Allocator, runtime io.Io, config @mut Config, name []u8, mode [;0]u8) i32 {
-    prepared := match prepare_installation(config, runtime, name, mode, install_environment("BOOTSTRAP")) {
-        .failed |status|: return status
-        .ready |value|: value
-    }
-    defer deinit_prepared_installation(&prepared)
-    install_project(allocator, runtime, &prepared, mode) catch |err| {
+#! builds the selected recipe once, then validates and publishes at the versioned path.
+install_command proc(allocator mem.Allocator, runtime io.Io, config @mut Config, name, prefix []u8, mode [;0]u8) i32 {
+    return install_project(allocator, runtime, config, name, prefix, mode) catch |err| {
+        if (err == .binding_failed) return 1
         install_report(runtime, err)
         return 2
     }
-    return 0
 }
 
-#! restores the retained previous bundle without reading a project or invoking its compiler.
-rollback_command proc(allocator mem.Allocator, runtime io.Io, name []u8) i32 {
-    install_rollback(allocator, runtime, name) catch |err| {
+#! swaps the retained current and previous releases without loading a project.
+rollback_command proc(allocator mem.Allocator, runtime io.Io, name, prefix []u8) i32 {
+    install_rollback(allocator, runtime, name, prefix) catch |err| {
         install_report(runtime, err)
         return 2
     }
@@ -40,21 +23,20 @@ rollback_command proc(allocator mem.Allocator, runtime io.Io, name []u8) i32 {
 }
 
 @hide:file
-install_report proc(runtime io.Io, error InstallError) void {
+install_report proc(runtime io.Io, error ExecutionError) void {
     message []u8 :: match error {
-        .install_locked: "installation is locked; check for another installer before removing .install-lock"
-        .unmanaged_install: "refusing unmanaged, dangling, or non-executable installation pointer"
+        .install_locked: "another installer owns the slot lock, or a legacy .install-lock is present"
+        .unmanaged_install: "refusing an unmanaged installation path, launcher, or selector"
         .no_previous_install: "no previous installation to restore"
-        .invalid_install: "invalid installation name, version, source, or bootstrap"
-        .install_build_failed: "candidate build failed; active installation unchanged"
-        .install_check_failed: "candidate validation failed; active installation unchanged"
+        .invalid_install: "invalid installation name, version, path, payload, or entrypoint"
+        .install_check_failed: "candidate validation or integrity check failed; active installation unchanged"
         .out_of_memory: "out of memory"
-        else: "filesystem operation failed; check installation paths and permissions"
+        else: "installation failed; check configuration and filesystem permissions"
     }
     io.print("honey install: {s}\n", io.stderr(runtime), {message}) catch |_| {}
 }
 
-@hide:file
+@hide
 install_environment proc(key [;0]u8) []u8 {
     pointer :: c.getenv(ptrcast!(key.ptr))
     if (pointer == null) return ""
@@ -64,10 +46,10 @@ install_environment proc(key [;0]u8) []u8 {
     return bytes[..length]
 }
 
-@hide:file
+@hide
 install_component proc(text []u8) bool {
     if (text.len == 0 or text[0] == '-' or mem.eql(text, ".") or mem.eql(text, "..")) return false
-    for (text) |byte| {
+    for text |byte| {
         if ((byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or (byte >= '0' and byte <= '9')) continue
         if (byte == '-' or byte == '_' or byte == '.' or byte == '+') continue
         return false
@@ -76,453 +58,547 @@ install_component proc(text []u8) bool {
 }
 
 @hide:file
-InstallPaths :: struct {
-    prefix []mut u8
-    versions []mut u8
-    launcher []mut u8
-    previous []mut u8
-    lock []mut u8
+InstallSlot :: struct {
+    path []mut u8
+    bin c_int
+    directory c_int
+    name [;0]u8
 }
 
 @hide:file
-install_paths proc(allocator mem.Allocator, name []u8) InstallPaths ! InstallError {
+Activation :: struct {
+    current [;0]u8 = ""
+    previous [;0]u8 = ""
+    entrypoint [;0]u8 = ""
+    legacy bool = false
+}
+
+@hide:file
+install_open_slot proc(allocator mem.Allocator, name [;0]u8, override []u8, create bool) InstallSlot ! InstallError {
     if (!install_component(name)) return .invalid_install
-    environment :: install_environment("PREFIX")
-    initial :: if (environment.len != 0) try terminated(allocator, environment) else try join(allocator, install_environment("HOME"), ".local")
-    defer free_text(allocator, initial)
-    if (environment.len == 0 and install_environment("HOME").len == 0) return .invalid_install
-    try ensure_directory(allocator, initial)
-    canonical :: try fs.canonical(allocator, initial)
+    prefix := override
+    home_prefix []mut u8 := &[]
+    defer { if (home_prefix.len != 0) free_text(allocator, home_prefix) }
+    if (prefix.len == 0) prefix = install_environment("PREFIX")
+    if (prefix.len == 0) {
+        home :: install_environment("HOME")
+        if (home.len == 0) return .invalid_install
+        home_prefix = try join(allocator, home, ".local")
+        prefix = home_prefix
+    }
+    root :: try install_open_path(allocator, prefix, create)
+    defer _ = c.close(root)
+    opt :: try install_ensure_at(root, "opt", create, true)
+    defer _ = c.close(opt)
+    if (!create and try install_kind_at(opt, name) == .missing) return .no_previous_install
+    directory :: try install_ensure_at(opt, name, create, true)
+    errdefer _ = c.close(directory)
+    info :: try install_status(directory)
+    if (info.st_uid != c.geteuid() or info.st_mode & c_ushort(18) != 0) return .unmanaged_install
+    try install_lock_slot(directory)
+    errdefer install_unlock_slot(directory)
+    bin :: try install_ensure_at(root, "bin", create, true)
+    errdefer _ = c.close(bin)
+    canonical :: try fs.canonical(allocator, prefix)
     defer mem.free(allocator, canonical)
-    prefix :: try terminated(allocator, canonical)
-    errdefer free_text(allocator, prefix)
-    bin :: try join(allocator, prefix, "bin")
-    defer free_text(allocator, bin)
-    try ensure_directory(allocator, bin)
-    opt :: try join(allocator, prefix, "opt")
-    defer free_text(allocator, opt)
-    versions :: try join(allocator, opt, name)
-    errdefer free_text(allocator, versions)
-    try ensure_directory(allocator, versions)
-    launcher :: try join(allocator, bin, name)
-    errdefer free_text(allocator, launcher)
-    previous :: try join(allocator, versions, "previous")
-    errdefer free_text(allocator, previous)
-    lock :: try join(allocator, versions, ".install-lock")
-    errdefer free_text(allocator, lock)
-    if (c.mkdir(ptrcast!(lock.ptr), 448) != 0) {
-        if (c.__error()?^ == c.EEXIST) return .install_locked
+    opt_path :: try join(allocator, canonical, "opt")
+    defer free_text(allocator, opt_path)
+    path :: try join(allocator, opt_path, name)
+    return InstallSlot{ path = path, bin = bin, directory = directory, name = name }
+}
+
+@hide:file
+install_close_slot proc(allocator mem.Allocator, slot InstallSlot) void {
+    install_unlock_slot(slot.directory)
+    _ = c.close(slot.directory)
+    _ = c.close(slot.bin)
+    free_text(allocator, slot.path)
+}
+
+@hide:file
+lock_name [;0]u8 :: ".install-lock"
+
+@hide:file
+lock_target [;0]u8 :: ".honey-install-flock-v1"
+
+@hide:file
+owned_presence_lock proc(directory c_int) bool {
+    target [64]mut u8 := undefined
+    size :: c.readlinkat(directory, ptrcast!(lock_name.ptr), ptrcast!(target[..].ptr), c_ulong(target.len))
+    return size == c_long(lock_target.len) and mem.eql(target[..lock_target.len], lock_target)
+}
+
+@hide:file
+install_lock_slot proc(directory c_int) void ! InstallError {
+    if (c.flock(directory, c.LOCK_EX | c.LOCK_NB) != 0) {
+        if (c.__error()?^ == c.EAGAIN) return .install_locked
         return .install_io
     }
-    return InstallPaths{ prefix = prefix, versions = versions, launcher = launcher, previous = previous, lock = lock }
+    # legacy installers also acquire this exact name, but with mkdir. only the
+    # descriptor lock holder can remove a recognized orphan from a new installer.
+    name *c_char :: ptrcast!(lock_name.ptr)
+    target *c_char :: ptrcast!(lock_target.ptr)
+    if (c.symlinkat(target, directory, name) == 0) return
+    if (c.__error()?^ != c.EEXIST) return .install_io
+    if (!owned_presence_lock(directory)) return .install_locked
+    install_exact_name(directory, lock_name) catch |_| return .install_locked
+    if (c.unlinkat(directory, name, 0) != 0) return .install_io
+    if (c.symlinkat(target, directory, name) == 0) return
+    if (c.__error()?^ == c.EEXIST) return .install_locked
+    return .install_io
 }
 
 @hide:file
-install_close_paths proc(allocator mem.Allocator, paths @InstallPaths) void {
-    install_remove_tree(allocator, paths.lock) catch |_| {}
-    free_text(allocator, paths.lock)
-    free_text(allocator, paths.previous)
-    free_text(allocator, paths.launcher)
-    free_text(allocator, paths.versions)
-    free_text(allocator, paths.prefix)
+install_unlock_slot proc(directory c_int) void {
+    if (owned_presence_lock(directory)) _ = c.unlinkat(directory, ptrcast!(lock_name.ptr), 0)
 }
 
-# numbering is shared across declared versions and allocated while holding the name's lock.
 @hide:file
-install_number proc(text []u8) usize {
+legacy_release proc(name []u8) bool {
+    return name.len > 8 and mem.eql(name[..8], "release.")
+}
+
+@hide:file
+release_number proc(name []u8) usize {
     marker :: "-install."
-    position := usize(0)
-    while (position + marker.len < text.len) {
-        if (mem.eql(text[position..position + marker.len], marker)) {
-            value := usize(0)
-            valid := true
-            for (text[position + marker.len..]) |byte| {
-                if (byte < '0' or byte > '9') {
-                    valid = false
-                    break
-                }
-                digit :: usize(byte - '0')
-                if (value > divtrunc!(maxval!(usize) - digit, 10)) return maxval!(usize)
-                value = value * 10 + digit
-            }
-            if (valid) return value
-        }
-        position += 1
+    position := name.len
+    value := usize(0)
+    while (position != 0 and name[position - 1] >= '0' and name[position - 1] <= '9') position -= 1
+    if (position == name.len or position <= marker.len or !mem.eql(name[position - marker.len..position], marker)) return 0
+    for name[position..] |byte| {
+        digit :: usize(byte - '0')
+        if (value > divtrunc!(maxval!(usize) - digit, 10)) return maxval!(usize)
+        value = value * 10 + digit
     }
+    return value
+}
+
+@hide:file
+release_name proc(config @mut Config, slot InstallSlot, declared_version []u8) [;0]u8 ! InstallError {
+    next := usize(1)
+    directory :: try install_open_directory_at(slot.directory)
+    defer _ = c.closedir(directory)
+    while (try install_read_dir(directory)) |entry| {
+        number :: release_number(entry)
+        if (number == maxval!(usize)) return .invalid_install
+        if (number >= next) next = number + 1
+    }
+    version_text :: try terminated(config.allocator, declared_version)
+    defer free_text(config.allocator, version_text)
+    buffer [1024]mut u8 := undefined
+    size :: c.snprintf(ptrcast!(buffer[..].ptr), c_ulong(buffer.len), "%s-install.%llu", version_text.ptr, c_ulonglong(next))
+    if (size <= 0 or usize(size) >= buffer.len) return .invalid_install
+    return try config_text(config, buffer[..usize(size)])
+}
+
+@hide:file
+managed_link proc(config @mut Config, parent c_int, name [;0]u8) [;0]u8 ! InstallError {
+    kind :: try install_kind_at(parent, name)
+    if (kind == .missing) return ""
+    if (kind != .link) return .unmanaged_install
+    try install_exact_name(parent, name)
+    buffer [4096]mut u8 := undefined
+    size :: c.readlinkat(parent, ptrcast!(name.ptr), ptrcast!(buffer[..].ptr), c_ulong(buffer.len))
+    if (size <= 0 or usize(size) >= buffer.len) return .unmanaged_install
+    return try config_text(config, buffer[..usize(size)])
+}
+
+@hide:file
+validate_release proc(allocator mem.Allocator, slot InstallSlot, name, entrypoint [;0]u8) void ! InstallError {
+    if (!install_component(name) or (!legacy_release(name) and release_number(name) == 0)) return .unmanaged_install
+    root :: try install_ensure_at(slot.directory, name, false, true)
+    defer _ = c.close(root)
+    if (entrypoint.len != 0) install_check_entrypoint(allocator, root, entrypoint) catch |_| return .unmanaged_install
+}
+
+@hide:file
+record_release proc(config @mut Config, slot InstallSlot, record c_int, pointer, entrypoint [;0]u8) [;0]u8 ! InstallError {
+    target :: try managed_link(config, record, pointer)
+    if (target.len == 0) return ""
+    if (target.len <= 3 or !mem.eql(target[..3], "../")) return .unmanaged_install
+    release :: target.ptr[3..target.len;0]
+    try validate_release(config.allocator, slot, release, entrypoint)
+    return release
+}
+
+@hide:file
+read_activation proc(config @mut Config, slot InstallSlot, name [;0]u8, check_access bool) Activation ! InstallError {
+    prefix :: ".activation."
+    if (name.len <= prefix.len or !mem.eql(name[..prefix.len], prefix) or !install_component(name)) return .unmanaged_install
+    record :: try install_ensure_at(slot.directory, name, false, true)
+    defer _ = c.close(record)
+    buffer [4096]mut u8 := undefined
+    path :: try install_read_file_at(record, "entrypoint", buffer[..])
+    if (path.len != 0 and !safe_output(path)) return .unmanaged_install
+    entrypoint :: try config_text(config, path)
+    checked_entrypoint :: if (check_access) entrypoint else ""
+    current :: try record_release(config, slot, record, "current", checked_entrypoint)
+    previous :: try record_release(config, slot, record, "previous", checked_entrypoint)
+    if (current.len == 0 or mem.eql(current, previous)) return .unmanaged_install
+    return Activation{ current = current, previous = previous, entrypoint = entrypoint }
+}
+
+@hide:file
+legacy_pointer proc(config @mut Config, slot InstallSlot, target, entrypoint [;0]u8) [;0]u8 ! InstallError {
+    if (target.len == 0) return ""
+    if (target.len <= slot.path.len + 1 or !mem.eql(target[..slot.path.len], slot.path) or target[slot.path.len] != '/')
+        return .unmanaged_install
+    relative :: target[slot.path.len + 1..]
+    cursor := usize(0)
+    while (cursor < relative.len and relative[cursor] != '/') cursor += 1
+    if (cursor == relative.len or !mem.eql(relative[cursor + 1..], entrypoint)) return .unmanaged_install
+    release :: try config_text(config, relative[..cursor])
+    try validate_release(config.allocator, slot, release, entrypoint)
+    return release
+}
+
+@hide:file
+stable_launcher proc(config @mut Config, slot InstallSlot, entrypoint [;0]u8) [;0]u8 ! Error {
+    current :: try join(config.allocator, slot.path, "active/current")
+    defer free_text(config.allocator, current)
+    path :: try join(config.allocator, current, entrypoint)
+    defer free_text(config.allocator, path)
+    return try config_text(config, path)
+}
+
+@hide:file
+ensure_owner proc(slot InstallSlot, required bool) void ! InstallError {
+    marker :: try install_kind_at(slot.directory, ".install-v1")
+    if (marker == .directory) return try install_exact_name(slot.directory, ".install-v1")
+    if (marker != .missing or required) return .unmanaged_install
+    try install_mkdir_at(slot.directory, ".install-v1", 448)
+}
+
+@hide:file
+read_legacy proc(config @mut Config, slot InstallSlot, launcher, older [;0]u8) Activation ! InstallError {
+    entrypoint :: try config_path_in_slot(config, "bin", slot.name)
+    current :: try legacy_pointer(config, slot, launcher, entrypoint)
+    previous :: try legacy_pointer(config, slot, older, entrypoint)
+    if (current.len == 0 or mem.eql(current, previous)) return .unmanaged_install
+    return Activation{ current = current, previous = previous, entrypoint = entrypoint, legacy = true }
+}
+
+@hide:file
+same_activation proc(left, right Activation) bool {
+    return (
+        mem.eql(left.current, right.current)
+        and mem.eql(left.previous, right.previous)
+        and mem.eql(left.entrypoint, right.entrypoint)
+    )
+}
+
+@hide:file
+staged_launcher_name proc(config @mut Config, slot InstallSlot) [;0]u8 ! InstallError {
+    # the leading hyphen reserves this bin entry outside the recipe name namespace.
+    info :: try install_status(slot.directory)
+    name [96]mut u8 := undefined
+    size :: c.snprintf(
+        ptrcast!(name[..].ptr), c_ulong(name.len), "-honey-launcher.%d.%llu",
+        c_int(info.st_dev), c_ulonglong(info.st_ino),
+    )
+    if (size <= 0 or usize(size) >= name.len) return .install_io
+    return try config_text(config, name[..usize(size)])
+}
+
+@hide:file
+create_launcher proc(slot InstallSlot, name, target [;0]u8) void ! InstallError {
+    if (c.symlinkat(ptrcast!(target.ptr), slot.bin, ptrcast!(name.ptr)) != 0) return .install_io
+}
+
+@hide:file
+finish_migration proc(config @mut Config, slot InstallSlot, staged [;0]u8, old Activation) void ! InstallError {
+    # the selector already exposes the legacy pair; replace only its direct launcher.
+    launcher :: try managed_link(config, slot.bin, slot.name)
+    if (!mem.eql(try legacy_pointer(config, slot, launcher, old.entrypoint), old.current)) return .unmanaged_install
+    if (c.renameat(slot.bin, ptrcast!(staged.ptr), slot.bin, ptrcast!(slot.name.ptr)) != 0) return .install_io
+}
+
+# active is authoritative. without it, undo only launchers tied to a valid pending record.
+@hide:file
+read_slot proc(config @mut Config, slot InstallSlot) Activation ! InstallError {
+    launcher := try managed_link(config, slot.bin, slot.name)
+    older :: try managed_link(config, slot.directory, "previous")
+    selector :: try managed_link(config, slot.directory, "active")
+    pending :: try managed_link(config, slot.directory, "active.next")
+    staged :: try staged_launcher_name(config, slot)
+    prepared := try managed_link(config, slot.bin, staged)
+    if (selector.len != 0 or pending.len != 0 or prepared.len != 0) try ensure_owner(slot, true)
+    if (pending.len != 0) {
+        draft :: try read_activation(config, slot, pending, false)
+        if (prepared.len != 0) {
+            if (selector.len != 0 or draft.entrypoint.len == 0) return .unmanaged_install
+            stable :: try stable_launcher(config, slot, draft.entrypoint)
+            if (!mem.eql(prepared, stable) or !same_activation(draft, try read_legacy(config, slot, launcher, older)))
+                return .unmanaged_install
+            if (c.unlinkat(slot.bin, ptrcast!(staged.ptr), 0) != 0) return .install_io
+            prepared = ""
+        } else if (selector.len == 0 and launcher.len != 0 and draft.entrypoint.len != 0) {
+            stable :: try stable_launcher(config, slot, draft.entrypoint)
+            if (mem.eql(launcher, stable)) {
+                if (older.len != 0 or draft.previous.len != 0) return .unmanaged_install
+                if (c.unlinkat(slot.bin, ptrcast!(slot.name.ptr), 0) != 0) return .install_io
+                launcher = ""
+            }
+        }
+        if (c.unlinkat(slot.directory, "active.next", 0) != 0) return .install_io
+    }
+    if (selector.len != 0) {
+        state :: try read_activation(config, slot, selector, true)
+        if (state.entrypoint.len == 0) {
+            if (launcher.len != 0 or older.len != 0 or prepared.len != 0) return .unmanaged_install
+            return state
+        }
+        stable :: try stable_launcher(config, slot, state.entrypoint)
+        if (launcher.len != 0 and !mem.eql(launcher, stable)) {
+            if (!mem.eql(prepared, stable) or !same_activation(state, try read_legacy(config, slot, launcher, older)))
+                return .unmanaged_install
+            try finish_migration(config, slot, staged, state)
+        } else {
+            if (prepared.len != 0) return .unmanaged_install
+            if (older.len != 0) {
+                previous :: try legacy_pointer(config, slot, older, state.entrypoint)
+                if (!mem.eql(previous, state.previous)) return .unmanaged_install
+            }
+            if (launcher.len == 0) try create_launcher(slot, slot.name, stable)
+        }
+        if (older.len != 0 and c.unlinkat(slot.directory, "previous", 0) != 0) return .install_io
+        return state
+    }
+    if (prepared.len != 0) return .unmanaged_install
+    if (launcher.len != 0) return try read_legacy(config, slot, launcher, older)
+    if (older.len != 0) return .unmanaged_install
+    if (try install_kind_at(slot.directory, ".install-v1") == .missing) {
+        stream :: try install_open_directory_at(slot.directory)
+        defer _ = c.closedir(stream)
+        while (try install_read_dir(stream)) |name| {
+            if (!mem.eql(name, lock_name)) return .unmanaged_install
+        }
+    } else try ensure_owner(slot, true)
+    return Activation{}
+}
+
+@hide:file
+config_path_in_slot proc(config @mut Config, parent, child []u8) [;0]u8 ! Error {
+    path :: try join(config.allocator, parent, child)
+    defer free_text(config.allocator, path)
+    return try config_text(config, path)
+}
+
+@hide:file
+create_activation_record proc(config @mut Config, slot InstallSlot, state Activation) [;0]u8 ! InstallError {
+    identity [96]mut u8 := undefined
+    serial := usize(0)
+    while true {
+        size :: c.snprintf(ptrcast!(identity[..].ptr), c_ulong(identity.len), ".activation.%d.%llu", c.getpid(), c_ulonglong(serial))
+        if (size <= 0 or usize(size) >= identity.len) return .install_io
+        name :: try config_text(config, identity[..usize(size)])
+        if (try install_kind_at(slot.directory, name) != .missing) {
+            serial += 1
+            continue
+        }
+        try install_mkdir_at(slot.directory, name, 493)
+        errdefer install_remove_at(slot.directory, name) catch |_| {}
+        record :: try install_directory_at(slot.directory, name)
+        defer _ = c.close(record)
+        try install_write_file_at(record, "entrypoint", state.entrypoint)
+        current :: try config_path_in_slot(config, "..", state.current)
+        if (c.symlinkat(ptrcast!(current.ptr), record, "current") != 0) return .install_io
+        if (state.previous.len != 0) {
+            previous :: try config_path_in_slot(config, "..", state.previous)
+            if (c.symlinkat(ptrcast!(previous.ptr), record, "previous") != 0) return .install_io
+        }
+        return name
+    }
+}
+
+@hide:file
+prepare_activation proc(config @mut Config, slot InstallSlot, state Activation) void ! InstallError {
+    name :: try create_activation_record(config, slot, state)
+    errdefer install_remove_at(slot.directory, name) catch |_| {}
+    if (c.symlinkat(ptrcast!(name.ptr), slot.directory, "active.next") != 0) return .install_io
+}
+
+@hide:file
+abort_activation proc(config @mut Config, slot InstallSlot, launcher, target [;0]u8) bool {
+    if (launcher.len != 0) {
+        current :: managed_link(config, slot.bin, launcher) catch |_| return false
+        if (current.len != 0 and (!mem.eql(current, target) or c.unlinkat(slot.bin, ptrcast!(launcher.ptr), 0) != 0))
+            return false
+    }
+    # keep the record reachable if launcher cleanup fails, so a later run can reconcile it.
+    return c.unlinkat(slot.directory, "active.next", 0) == 0
+}
+
+@hide:file
+commit_activation proc(slot InstallSlot, first bool) void ! InstallError {
+    # readers that resolve a single record see one current/previous pair.
+    status :: if (first)
+        c.renameatx_np(slot.directory, "active.next", slot.directory, "active", c_uint(c.RENAME_EXCL))
+    else c.renameat(slot.directory, "active.next", slot.directory, "active")
+    if (status != 0) return .install_io
+}
+
+@hide:file
+prepare_migration proc(config @mut Config, slot InstallSlot, old Activation, staged, stable [;0]u8) void ! InstallError {
+    try prepare_activation(config, slot, old)
+    created := false
+    errdefer _ = abort_activation(config, slot, (if (created) staged else ""), stable)
+    try create_launcher(slot, staged, stable)
+    created = true
+    try commit_activation(slot, true)
+}
+
+@hide:file
+migrate_legacy proc(config @mut Config, slot InstallSlot, old Activation) void ! InstallError {
+    if (!old.legacy) return
+    staged :: try staged_launcher_name(config, slot)
+    stable :: try stable_launcher(config, slot, old.entrypoint)
+    try prepare_migration(config, slot, old, staged, stable)
+    # a failure here leaves the same pair selected and the direct launcher usable.
+    try finish_migration(config, slot, staged, old)
+    if (old.previous.len != 0 and c.unlinkat(slot.directory, "previous", 0) != 0) return .install_io
+}
+
+@hide:file
+report_activation proc(runtime io.Io, slot InstallSlot, release, entrypoint []u8) void {
+    io.print("Active distribution: {s}/active/current ({s})\n", io.stdout(runtime), {slot.path[..], release}) catch |_| {}
+    if (entrypoint.len != 0)
+        io.print("Launcher: {s}/bin/{s}\n", io.stdout(runtime), {parent_path(parent_path(slot.path)), slot.name[..]}) catch |_| {}
+}
+
+@hide:file
+install_recipe_index proc(config @Config, runtime io.Io, name []u8) usize ! Error {
+    if (name.len == 0) return config.default_installation orelse return plan_failure(runtime, "installations", "no default installation configured; use --recipe NAME")
+    for config.installations |recipe, index| {
+        if (mem.eql(recipe.name, name)) return index
+    }
+    return plan_failure(runtime, name, "unknown installation recipe")
+}
+
+@hide:file
+validate_candidate proc(run @mut Invocation, recipe InstallationConfig, path [;0]u8, root c_int, mode [;0]u8) void ! ExecutionError {
+    config :: run.config
+    if (recipe.validate.len == 0) return
+    before :: try install_integrity(root)
+    for recipe.validate |check| {
+        workspace :: try install_temp_directory(config.allocator, "/tmp", "honey-install-check.XXXXXX")
+        defer free_text(config.allocator, workspace)
+        defer install_remove_tree(config.allocator, workspace) catch |_| {}
+        cwd :: workspace.ptr[..workspace.len;0]
+        arguments :: try config_allocate(BuildArg, config, check.args.len)
+        for check.args |argument, index| {
+            arguments[index] = match argument {
+                .text |literal|: .text{literal}
+                .path |reference|: .path{reference}
+                .candidate_path |relative|: {
+                    _ = try install_candidate_mode(config.allocator, root, relative)
+                    candidate [;0]u8 :: if (mem.eql(relative, ".")) path else try config_path_in_slot(config, path, relative)
+                    yield .text{candidate}
+                }
+                .workspace: .text{cwd}
+                .mode: .mode{}
+            }
+        }
+        tool BuildTool :: match check.tool {
+            .external: .external{try resolved_tool(run, check.tool)}
+            .executable: check.tool
+        }
+        spec :: BuildCommand{ tool = tool, args = arguments, cwd = cwd, env = check.env, timeout_seconds = check.timeout_seconds }
+        if (try execute_command(run, recipe.name, spec, "", mode, &[]) != 0) return .install_check_failed
+    }
+    after :: install_integrity(root) catch |_| return .install_check_failed
+    if (!mem.eql(before[..], after[..])) return .install_check_failed
+}
+
+@hide:file
+remove_candidate proc(slot InstallSlot, release [;0]u8, identity c.Stat) void ! InstallError {
+    root :: try install_directory_at(slot.directory, release)
+    defer _ = c.close(root)
+    current :: try install_status(root)
+    if (current.st_dev == identity.st_dev and current.st_ino == identity.st_ino)
+        try install_remove_at(slot.directory, release)
+}
+
+@hide:file
+install_project proc(
+    allocator mem.Allocator, runtime io.Io, config @mut Config, name, prefix []u8, mode [;0]u8,
+) i32 ! ExecutionError {
+    plan :: try make_plan(config, runtime)
+    index :: try install_recipe_index(config, runtime, name)
+    recipe :: config.installations[index]
+    slot :: try install_open_slot(allocator, recipe.name, prefix, true)
+    defer install_close_slot(allocator, slot)
+    old :: try read_slot(config, slot)
+    entrypoint [;0]u8 :: recipe.entrypoint orelse ""
+    if (old.current.len != 0 and !mem.eql(entrypoint, old.entrypoint))
+        return plan_failure(runtime, recipe.name, "installation entrypoint differs from the active slot")
+    try ensure_owner(slot, false)
+    for recipe.payload |payload| try preflight_reference(config, runtime, recipe.name, payload.source)
+    for recipe.validate |check| {
+        for check.args |arg| {
+            match arg { .path |reference|: try preflight_reference(config, runtime, recipe.name, reference), else: {} }
+        }
+    }
+    selected :: try selected_nodes(config, &plan, plan.installation_roots[index])
+    run := try init_invocation(config, runtime)
+    status :: try execute_selected(&run, &plan, selected, &[], mode, null)
+    if (status != 0) return status
+    release :: try release_name(config, slot, recipe.version)
+    try install_mkdir_at(slot.directory, release, 493)
+    root :: try install_directory_at(slot.directory, release)
+    defer _ = c.close(root)
+    original :: try install_status(root)
+    retained := false
+    defer { if (!retained) remove_candidate(slot, release, original) catch |_| {} }
+    for recipe.payload |payload| {
+        source :: try referenced_path(&run, payload.source)
+        try install_copy_payload(allocator, root, source, payload)
+    }
+    if (entrypoint.len != 0) try install_check_entrypoint(allocator, root, entrypoint)
+    path :: try config_path_in_slot(config, slot.path, release)
+    try validate_candidate(&run, recipe, path, root, mode)
+    live :: install_open_path(allocator, path, false) catch |_| return .install_check_failed
+    defer _ = c.close(live)
+    current :: try install_status(live)
+    if (current.st_dev != original.st_dev or current.st_ino != original.st_ino or current.st_mode != original.st_mode)
+        return .install_check_failed
+    state :: try read_slot(config, slot)
+    if (state.legacy != old.legacy or !same_activation(state, old)) return .unmanaged_install
+    if (old.legacy) {
+        install_check_entrypoint(allocator, live, entrypoint) catch |_| return .install_check_failed
+        try migrate_legacy(config, slot, old)
+    }
+    first :: old.current.len == 0
+    stable [;0]u8 :: if (first and entrypoint.len != 0) try stable_launcher(config, slot, entrypoint) else ""
+    try prepare_activation(config, slot, Activation{ current = release, previous = old.current, entrypoint = entrypoint })
+    retained = true
+    created := false
+    errdefer {
+        if (abort_activation(config, slot, (if (created) slot.name else ""), stable)) retained = false
+    }
+    if (stable.len != 0) {
+        try create_launcher(slot, slot.name, stable)
+        created = true
+    }
+    if (entrypoint.len != 0) install_check_entrypoint(allocator, live, entrypoint) catch |_| return .install_check_failed
+    try commit_activation(slot, first)
+    report_activation(runtime, slot, release, entrypoint)
     return 0
 }
 
 @hide:file
-install_release proc(allocator mem.Allocator, versions, declared_version []u8) []mut u8 ! InstallError {
-    if (!install_component(declared_version)) return .invalid_install
-    next := usize(1)
-    directory := try fs.open_directory(allocator, versions)
-    defer fs.close_directory(&directory) catch |_| {}
-    while (try fs.next(&directory)) |entry| {
-        number :: install_number(entry.name)
-        if (number == 0) continue
-        path :: try join(allocator, versions, entry.name)
-        defer free_text(allocator, path)
-        if (try install_kind(path) != .directory) continue
-        if (number == maxval!(usize)) return .invalid_install
-        if (number >= next) next = number + 1
-    }
-    buffer [32]mut u8 := undefined
-    length :: c.snprintf(ptrcast!(buffer[..].ptr), c_ulong(buffer.len), "%llu", c_ulonglong(next))
-    if (length <= 0 or usize(length) >= buffer.len) return .invalid_install
-    base :: try join(allocator, versions, declared_version)
-    defer free_text(allocator, base)
-    suffix :: "-install."
-    path :: try mem.alloc(u8, allocator, base.len + suffix.len + usize(length) + 1)
-    errdefer mem.free(allocator, path)
-    memcopy!(path[..base.len], base)
-    memcopy!(path[base.len..base.len + suffix.len], suffix)
-    memcopy!(path[base.len + suffix.len..path.len - 1], buffer[..usize(length)])
-    path[path.len - 1] = 0
-    if (c.mkdir(ptrcast!(path.ptr), 493) != 0) return .install_io
-    return path[..path.len - 1]
-}
-
-@hide:file
-install_managed_target proc(allocator mem.Allocator, versions, name, target []u8) void ! InstallError {
-    if (target.len <= versions.len + 1 or !mem.eql(target[..versions.len], versions) or target[versions.len] != '/') return .unmanaged_install
-    relative :: target[versions.len + 1..]
-    end := usize(0)
-    while (end < relative.len and relative[end] != '/') end += 1
-    if (end == relative.len) return .unmanaged_install
-    release :: relative[..end]
-    if (!install_component(release)) return .unmanaged_install
-    legacy :: release.len > 8 and mem.eql(release[..8], "release.")
-    if (!legacy and install_number(release) == 0) return .unmanaged_install
-    rest :: relative[end + 1..]
-    if (rest.len != 4 + name.len or !mem.eql(rest[..4], "bin/") or !mem.eql(rest[4..], name)) return .unmanaged_install
-    root :: try join(allocator, versions, release)
-    defer free_text(allocator, root)
-    bin :: try join(allocator, root, "bin")
-    defer free_text(allocator, bin)
-    if (try install_kind(root) != .directory or try install_kind(bin) != .directory) return .unmanaged_install
-    if (try install_kind(target) != .file or c.access(ptrcast!(target.ptr), 1) != 0) return .unmanaged_install
-}
-
-# returns owned terminated text; an absent pointer is represented by an empty string.
-@hide:file
-install_pointer proc(allocator mem.Allocator, versions, name, path []u8) []mut u8 ! InstallError {
-    kind :: try install_kind(path)
-    if (kind == .missing) return try terminated(allocator, "")
-    if (kind != .link) return .unmanaged_install
-    buffer [4096]mut u8 := undefined
-    length :: c.readlink(ptrcast!(path.ptr), ptrcast!(buffer[..].ptr), c_ulong(buffer.len))
-    if (length <= 0 or usize(length) == buffer.len) return .unmanaged_install
-    target :: try terminated(allocator, buffer[..usize(length)])
-    errdefer free_text(allocator, target)
-    try install_managed_target(allocator, versions, name, target)
-    return target
-}
-
-@hide:file
-install_activate proc(allocator mem.Allocator, runtime io.Io, paths @InstallPaths, current, target []u8) void ! InstallError {
-    bin :: parent_path(paths.launcher)
-    staging :: try install_temp_directory(allocator, bin, ".honey-activate.XXXXXX")
-    defer free_text(allocator, staging)
-    defer install_remove_tree(allocator, staging) catch |_| {}
-    launcher :: try join(allocator, staging, "launcher")
-    defer free_text(allocator, launcher)
-    if (c.symlink(ptrcast!(target.ptr), ptrcast!(launcher.ptr)) != 0) return .install_io
-    if (current.len != 0) {
-        previous :: try join(allocator, paths.lock, "previous")
-        defer free_text(allocator, previous)
-        if (c.symlink(ptrcast!(current.ptr), ptrcast!(previous.ptr)) != 0) return .install_io
-        if (c.rename(ptrcast!(previous.ptr), ptrcast!(paths.previous.ptr)) != 0) return .install_io
-    }
-    if (c.rename(ptrcast!(launcher.ptr), ptrcast!(paths.launcher.ptr)) != 0) return .install_io
-    io.print("Active executable: {s}\nLauncher: {s}\n", io.stdout(runtime), {target, paths.launcher}) catch |_| {}
-}
-
-@hide:file
-install_build_stage1 proc(allocator mem.Allocator, runtime io.Io, compiler []u8, frozen @Config, discovery_root, output []u8) void ! InstallError {
-    llvm :: try join(allocator, parent_path(output), "stage1.ll")
-    defer free_text(allocator, llvm)
-    descriptor :: c.open(ptrcast!(llvm.ptr), c.O_WRONLY | c.O_CREAT | c.O_EXCL, c_int(420))
-    if (descriptor < 0) return .install_io
-    closed := false
-    defer { if (!closed) _ = c.close(descriptor) }
-    markers := try install_snapshot_stage1_markers(allocator, frozen.source, discovery_root)
-    restored := false
-    defer {
-        if (!restored) install_snapshot_restore_markers(&markers) catch |_| {}
-        for markers.items |marker| {
-            free_text(allocator, marker.path)
-            free_text(allocator, marker.temporary)
-        }
-        arraylist.deinit(&markers)
-    }
-    entry []u8 := frozen.source
-    for markers.items |marker| {
-        if (mem.eql(entry, marker.path)) entry = marker.temporary
-    }
-    emission [3][;0]u8 :: [compiler.ptr[..compiler.len;0], "emit-llvm", entry.ptr[..entry.len;0]]
-    emitted :: process.run_with_options(allocator, emission[..], { stdout = descriptor }) catch |err| {
-        io.print("honey install: retained compiler LLVM emission failed: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
-        return .install_build_failed
-    }
-    closed = true
-    if (c.close(descriptor) != 0) return .install_io
-    if (emitted != 0) {
-        io.print("honey install: retained compiler LLVM emission exited with status {}\n", io.stderr(runtime), {emitted}) catch |_| {}
-        return .install_build_failed
-    }
-    try install_snapshot_restore_markers(&markers)
-    restored = true
-    arguments := arraylist.init([;0]u8, allocator)
-    defer arraylist.deinit(&arguments)
-    clang :: match frozen.compiler_tool { .external |value|: value, else: return .invalid_install }
-    leading [5][;0]u8 :: [clang, "-target", frozen.target, "-O0", llvm.ptr[..llvm.len;0]]
-    for leading |argument| try arraylist.append(&arguments, argument)
-    for frozen.arguments.items |argument| try arraylist.append(&arguments, argument)
-    try arraylist.append(&arguments, "-o")
-    try arraylist.append(&arguments, output.ptr[..output.len;0])
-    status :: process.run(allocator, arguments.items) catch |err| {
-        io.print("honey install: cannot run stage-1 native compiler: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
-        return .install_build_failed
-    }
-    if (status != 0) {
-        io.print("honey install: stage-1 native compilation exited with status {}\n", io.stderr(runtime), {status}) catch |_| {}
-        return .install_build_failed
-    }
-    if (try install_kind(output) != .file) return .install_build_failed
-    try install_executable_mode(output)
-}
-
-@hide:file
-install_project proc(allocator mem.Allocator, runtime io.Io, prepared @mut PreparedInstallation, mode [;0]u8) void ! InstallError {
-    config :: &prepared.execution
-    self_hosted :: match prepared.mode { .native: false, .self_hosted: true }
-    if (mem.eql(config.name, "honey") and !self_hosted) return .invalid_install
-    paths :: try install_paths(allocator, config.name)
-    defer install_close_paths(allocator, &paths)
-    current :: try install_pointer(allocator, paths.versions, config.name, paths.launcher)
-    defer free_text(allocator, current)
-    previous :: try install_pointer(allocator, paths.versions, config.name, paths.previous)
-    defer free_text(allocator, previous)
-    release :: try install_release(allocator, paths.versions, prepared.version)
-    defer free_text(allocator, release)
-    activated := false
-    defer { if (!activated) install_remove_tree(allocator, release) catch |_| {} }
-    bin :: try join(allocator, release, "bin")
-    defer free_text(allocator, bin)
-    try ensure_directory(allocator, bin)
-    target :: try join(allocator, bin, config.name)
-    defer free_text(allocator, target)
-    if (self_hosted) try install_self_host(allocator, runtime, prepared, release, target, mode)
-    else {
-        if (execute_build(config, runtime, config.name, mode, target.ptr[..target.len;0]) != 0) return .install_build_failed
-        if (try install_kind(target) != .file) return .install_build_failed
-        try install_executable_mode(target)
-    }
-    try install_activate(allocator, runtime, &paths, current, target)
-    activated = true
-}
-
-@hide:file
-install_rollback proc(allocator mem.Allocator, runtime io.Io, name []u8) void ! InstallError {
-    paths :: try install_paths(allocator, name)
-    defer install_close_paths(allocator, &paths)
-    current :: try install_pointer(allocator, paths.versions, name, paths.launcher)
-    defer free_text(allocator, current)
-    previous :: try install_pointer(allocator, paths.versions, name, paths.previous)
-    defer free_text(allocator, previous)
-    if (current.len == 0 or previous.len == 0) return .no_previous_install
-    try install_activate(allocator, runtime, &paths, current, previous)
-}
-
-@hide:file
-install_self_host proc(allocator mem.Allocator, runtime io.Io, prepared @PreparedInstallation, release, target []u8, mode [;0]u8) void ! InstallError {
-    config :: &prepared.execution
-    resolved :: match prepared.mode { .self_hosted |value|: value, .native: return .invalid_install }
-    bootstrap_input :: resolved.bootstrap
-    bootstrap_dir :: try join(allocator, release, "bootstrap")
-    defer free_text(allocator, bootstrap_dir)
-    try ensure_directory(allocator, bootstrap_dir)
-    bootstrap :: try join(allocator, bootstrap_dir, config.name)
-    defer free_text(allocator, bootstrap)
-    try install_copy_file(bootstrap_input, bootstrap)
-    try install_executable_mode(bootstrap)
-    original :: try fs.canonical(allocator, config.source)
-    defer mem.free(allocator, original)
-    root :: try fs.canonical(allocator, config.root)
-    defer mem.free(allocator, root)
-    directory :: try install_temp_directory(allocator, "/tmp", "honey-install-bootstrap.XXXXXX")
-    defer free_text(allocator, directory)
-    defer install_remove_tree(allocator, directory) catch |_| {}
-    inputs :: try install_snapshot_directory(allocator, directory, root)
-    defer free_text(allocator, inputs)
-    snapshot :: try join(allocator, inputs, root[1..])
-    defer free_text(allocator, snapshot)
-    try ensure_directory(allocator, snapshot)
-    marker :: try join(allocator, snapshot, "build.hon")
-    defer free_text(allocator, marker)
-    try write_missing(marker, "")
-    source :: try join(allocator, inputs, original[1..])
-    defer free_text(allocator, source)
-    try install_snapshot_copy(allocator, config.source, source)
-    payload [2][]u8 :: ["std", "ffi"]
-    for (payload) |relative| {
-        input :: try join(allocator, config.root, relative)
-        defer free_text(allocator, input)
-        installed :: try join(allocator, release, relative)
-        defer free_text(allocator, installed)
-        try install_copy_tree(allocator, input, installed)
-        if (mem.eql(relative, "ffi") and config.ffi_root.len != 0)
-            try install_snapshot_bindings(allocator, runtime, config, installed)
-        isolated :: try join(allocator, snapshot, relative)
-        defer free_text(allocator, isolated)
-        try install_snapshot_copy(allocator, installed, isolated)
-    }
-    install_snapshot_sources(allocator, runtime, config, inputs) catch |err| {
-        io.write_all(io.stderr(runtime), "honey install: cannot freeze selected source imports\n") catch |_| {}
-        return err
-    }
-    frozen := install_snapshot_config(allocator, runtime, prepared, inputs, snapshot, source) catch |err| {
-        io.write_all(io.stderr(runtime), "honey install: cannot freeze selected native inputs\n") catch |_| {}
-        return err
-    }
-    defer deinit_config(&frozen)
-    install_snapshot_anchor(allocator, root, original, directory, snapshot) catch |err| {
-        io.write_all(io.stderr(runtime), "honey install: cannot anchor external compiler source\n") catch |_| {}
-        return err
-    }
-    stage1_directory :: try install_temp_directory(allocator, "/tmp", "honey-install-stage1.XXXXXX")
-    defer free_text(allocator, stage1_directory)
-    defer install_remove_tree(allocator, stage1_directory) catch |_| {}
-    stage1 :: try join(allocator, stage1_directory, "honey-stage1")
-    defer free_text(allocator, stage1)
-    io.print("Building two compiler generations in {s}\n", io.stdout(runtime), {release}) catch |_| {}
-    discovery_root :: if (install_snapshot_contains(root, original)) snapshot else directory
-    try install_build_stage1(allocator, runtime, bootstrap, &frozen, discovery_root, stage1)
-    if (c.unlink(ptrcast!(marker.ptr)) != 0) return .install_io
-    try install_snapshot_write(&frozen, marker)
-    build_arguments [9][;0]u8 :: [
-        stage1.ptr[..stage1.len;0], "build", "--project", frozen.root,
-        "--artifact", frozen.name, "-o", target.ptr[..target.len;0], mode,
-    ]
-    build_status :: process.run(allocator, build_arguments[..]) catch |err| {
-        io.print("honey install: cannot start stage-2 build: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
-        return .install_build_failed
-    }
-    if (build_status != 0) {
-        io.print("honey install: stage-2 build exited with status {}\n", io.stderr(runtime), {build_status}) catch |_| {}
-        return .install_build_failed
-    }
-    if (try install_kind(target) != .file) {
-        io.write_all(io.stderr(runtime), "honey install: stage-2 build did not produce the candidate executable\n") catch |_| {}
-        return .install_build_failed
-    }
-    try install_executable_mode(target)
-    tests [7][;0]u8 :: [target.ptr[..target.len;0], "test", "--project", frozen.root, "--check", "install-source", mode]
-    test_status :: process.run(allocator, tests[..]) catch |err| {
-        io.print("honey install: cannot start candidate source tests: {s}\n", io.stderr(runtime), {native.infrastructure_message(err)}) catch |_| {}
-        return .install_check_failed
-    }
-    if (test_status != 0) {
-        io.print("honey install: candidate tests exited with status {}\n", io.stderr(runtime), {test_status}) catch |_| {}
-        return .install_check_failed
-    }
-    try install_remove_tree(allocator, stage1)
-    try install_smoke(allocator, runtime, target, mode)
-}
-
-@hide
-install_bootstrap_path proc(allocator mem.Allocator, input []u8) []mut u8 ! InstallError {
-    if (input.len == 0) return .invalid_install
-    for input |byte| {
-        if (byte == '/') return try terminated(allocator, input)
-    }
-    paths := mem.split_scalar(u8, install_environment("PATH"), ':')
-    while (mem.next(u8, &paths)) |directory| {
-        path :: try join(allocator, (if (directory.len == 0) "." else directory), input)
-        if (try fs.kind(allocator, path) == .file and c.access(ptrcast!(path.ptr), 1) == 0) return path
-        free_text(allocator, path)
-    }
-    return .invalid_install
-}
-
-@hide:file
-install_smoke proc(allocator mem.Allocator, runtime io.Io, compiler []u8, mode [;0]u8) void ! InstallError {
-    temporary :: try install_temp_directory(allocator, "/tmp", "honey-install-smoke.XXXXXX")
-    defer free_text(allocator, temporary)
-    defer install_remove_tree(allocator, temporary) catch |_| {}
-    smoke :: try join(allocator, temporary, "smoke")
-    defer free_text(allocator, smoke)
-    new_arguments [3][;0]u8 :: [compiler.ptr[..compiler.len;0], "new", smoke.ptr[..smoke.len;0]]
-    new_status :: process.run(allocator, new_arguments[..]) catch |_| {
-        io.write_all(io.stderr(runtime), "honey install: cannot start standalone project creation\n") catch |_| {}
-        return .install_check_failed
-    }
-    if (new_status != 0) {
-        io.print("honey install: standalone project creation exited with status {}\n", io.stderr(runtime), {new_status}) catch |_| {}
-        return .install_check_failed
-    }
-    build_arguments [4][;0]u8 :: [compiler.ptr[..compiler.len;0], "build", smoke.ptr[..smoke.len;0], mode]
-    build_status :: process.run(allocator, build_arguments[..]) catch |_| {
-        io.write_all(io.stderr(runtime), "honey install: cannot start standalone project build\n") catch |_| {}
-        return .install_check_failed
-    }
-    if (build_status != 0) {
-        io.print("honey install: standalone project build exited with status {}\n", io.stderr(runtime), {build_status}) catch |_| {}
-        return .install_check_failed
-    }
-    executable :: try join(allocator, smoke, "build/app")
-    defer free_text(allocator, executable)
-    native_arguments [1][;0]u8 :: [executable.ptr[..executable.len;0]]
-    try install_check_output(allocator, runtime, native_arguments[..])
-    source :: try join(allocator, smoke, "source")
-    defer free_text(allocator, source)
-    run_arguments [3][;0]u8 :: [compiler.ptr[..compiler.len;0], "run", source.ptr[..source.len;0]]
-    try install_check_output(allocator, runtime, run_arguments[..])
-}
-
-# capture stdout without a shell or mutating the parent's descriptors or working directory.
-@hide:file
-install_check_output proc(allocator mem.Allocator, runtime io.Io, arguments [][;0]u8) void ! InstallError {
-    descriptors :: try mem.alloc(?*mut c_char, allocator, arguments.len + 1)
-    defer mem.free(allocator, descriptors)
-    for arguments |argument, index| descriptors[index] = ptrcast!(constcast!(argument).ptr)
-    descriptors[arguments.len] = null
-    pipes [2]mut c_int := undefined
-    if (c.pipe(pipes[..].ptr) != 0) return .install_io
-    defer _ = c.close(pipes[0])
-    write_closed := false
-    defer { if (!write_closed) _ = c.close(pipes[1]) }
-    actions [1]mut c.posix_spawn_file_actions_t := [null]
-    if (posix_spawn_file_actions_init(actions[..].ptr) != 0) return .install_io
-    defer _ = posix_spawn_file_actions_destroy(actions[..].ptr)
-    if (posix_spawn_file_actions_adddup2(actions[..].ptr, pipes[1], 1) != 0) return .install_io
-    if (posix_spawn_file_actions_addclose(actions[..].ptr, pipes[1]) != 0) return .install_io
-    if (posix_spawn_file_actions_addclose(actions[..].ptr, pipes[0]) != 0) return .install_io
-    pid [1]mut c_int := [0]
-    if (c.posix_spawnp(pid[..].ptr, ptrcast!(arguments[0].ptr), actions[..].ptr, null, descriptors.ptr, c._NSGetEnviron()?^) != 0) return .install_check_failed
-    _ = c.close(pipes[1])
-    write_closed = true
-    valid := true
-    buffer [256]mut u8 := undefined
-    while true {
-        count :: c.read(pipes[0], buffer[..].ptr, c_ulong(buffer.len))
-        if (count < 0 and c.__error()?^ == c.EINTR) continue
-        if (count < 0) {
-            valid = false
-            break
-        }
-        if (count == 0) break
-        if (valid) io.print("honey install: expected silent output from {s}; received:\n", io.stderr(runtime), {arguments[0][..]}) catch |_| {}
-        io.write_all(io.stderr(runtime), buffer[..usize(count)]) catch |_| {}
-        valid = false
-    }
-    status [1]mut c_int := undefined
-    while (c.waitpid(pid[0], status[..].ptr, 0) < 0) {
-        if (c.__error()?^ != c.EINTR) return .install_check_failed
-    }
-    if (!valid or status[0] != 0) {
-        io.print("honey install: standalone validation of {s} failed (wait status {})\n", io.stderr(runtime), {arguments[0][..], status[0]}) catch |_| {}
-        return .install_check_failed
-    }
+install_rollback proc(allocator mem.Allocator, runtime io.Io, name, prefix []u8) void ! InstallError {
+    config := Config{ allocator = allocator, arguments = arraylist.init(allocator), allocations = arraylist.init(allocator) }
+    defer deinit_config(&config)
+    label :: try config_text(&config, name)
+    slot :: try install_open_slot(allocator, label, prefix, false)
+    defer install_close_slot(allocator, slot)
+    old :: try read_slot(&config, slot)
+    if (old.previous.len == 0) return .no_previous_install
+    try ensure_owner(slot, false)
+    try migrate_legacy(&config, slot, old)
+    try prepare_activation(&config, slot, Activation{ current = old.previous, previous = old.current, entrypoint = old.entrypoint })
+    errdefer _ = c.unlinkat(slot.directory, "active.next", 0)
+    try commit_activation(slot, false)
+    report_activation(runtime, slot, old.previous, old.entrypoint)
 }
