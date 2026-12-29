@@ -260,6 +260,13 @@ Builder :: struct {
     source_id diagnostics.SourceId = diagnostics.SourceId(0)
 }
 
+#! marks an append-only suffix; source registration and earlier node payloads are not rolled back.
+Checkpoint :: struct {
+    nodes usize
+    extra usize
+    generated usize
+}
+
 #! owns storage after finish, or borrows it after view; source paths and non-generated text remain borrowed.
 Tree :: struct {
     storage Storage
@@ -518,6 +525,31 @@ deinit_builder proc(builder @mut Builder) void {
     arraylist.deinit(&builder.storage.extra)
     arraylist.deinit(&builder.storage.spans)
     arraylist.deinit(&builder.storage.sources)
+}
+
+#! capture after persistent roots are built and before appending temporary generated nodes.
+checkpoint proc(builder @Builder) Checkpoint {
+    debug.assert(builder.storage.nodes.items.len == builder.storage.spans.items.len)
+    return Checkpoint{
+        nodes = builder.storage.nodes.items.len,
+        extra = builder.storage.extra.items.len,
+        generated = builder.storage.generated.items.len,
+    }
+}
+
+#! restore earlier node rewrites and release all suffix borrows before calling.
+#! frees suffix text and retains array capacity for reuse; source IDs and registered text are unchanged.
+rewind proc(builder @mut Builder, mark Checkpoint) void {
+    debug.assert(mark.nodes <= builder.storage.nodes.items.len)
+    debug.assert(mark.nodes <= builder.storage.spans.items.len)
+    debug.assert(mark.extra <= builder.storage.extra.items.len)
+    debug.assert(mark.generated <= builder.storage.generated.items.len)
+    for (builder.storage.generated.items[mark.generated..]) |text|
+        mem.free(builder.storage.generated.allocator, text)
+    builder.storage.generated.items = builder.storage.generated.items[..mark.generated]
+    builder.storage.nodes.items = builder.storage.nodes.items[..mark.nodes]
+    builder.storage.spans.items = builder.storage.spans.items[..mark.nodes]
+    builder.storage.extra.items = builder.storage.extra.items[..mark.extra]
 }
 
 #! transfers storage and source borrows to a caller-owned Tree; release with deinit.
@@ -2441,7 +2473,7 @@ set_package_declarations proc(
     builder.storage.nodes.items[usize(root)].data1 = NodeData{ extra = u32(builder.storage.extra.items.len) }
 }
 
-#! retains generated decimal text until deinit_builder or ownership transfer through finish.
+#! retains generated decimal text until rewind, deinit_builder or ownership transfer through finish.
 #! generated literals retain `at` for diagnostics; read their spelling through literal_text.
 add_integer proc(builder @mut Builder, at Span, magnitude u64) NodeId ! mem.AllocError {
     digits [20]mut u8 := undefined

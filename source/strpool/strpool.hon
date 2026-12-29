@@ -10,10 +10,13 @@ StringId :: alias u32
 no_str :: maxval!(StringId)
 
 #! retains its allocator and owns interned copies; release all storage with deinit.
+#! an overlay borrows its immutable base, sharing its IDs without copying its index.
 StringPool :: struct {
     ids hashmap.StringHashMap(StringId) # string → id
-    strings arraylist.ArrayList([]u8)   # id → owned string
+    strings arraylist.ArrayList([]u8)   # local id → owned string
     allocator mem.Allocator
+    base ?@StringPool = null
+    first_id usize = 0
 }
 
 #! retains `allocator` for interned copies and indexes; the caller owns the pool.
@@ -25,6 +28,15 @@ init proc(allocator mem.Allocator) StringPool {
     }
 }
 
+#! borrows `base`, which must not change until the overlay is deinitialized.
+#! new IDs and text belong only to the overlay; existing base IDs remain unchanged.
+init_overlay proc(allocator mem.Allocator, base @StringPool) StringPool {
+    pool := init(allocator)
+    pool.base = base
+    pool.first_id = base.first_id + base.strings.items.len
+    return pool
+}
+
 #! releases interned strings and indexes with the retained allocator.
 deinit proc(pool @mut StringPool) void {
     hashmap.deinit(&pool.ids)
@@ -34,10 +46,10 @@ deinit proc(pool @mut StringPool) void {
 
 #! copies new strings into pool-owned storage; IDs and borrowed strings last until deinit.
 intern proc(pool @mut StringPool, str []u8) StringId ! (mem.AllocError | InternError) {
-    if hashmap.get(&pool.ids, str) |id| return id
+    if get_id(pool, str) |id| return id
 
-    if (pool.strings.items.len >= usize(no_str)) return .out_of_space
-    id :: StringId(pool.strings.items.len)
+    if (pool.strings.items.len >= usize(no_str) - pool.first_id) return .out_of_space
+    id :: StringId(pool.first_id + pool.strings.items.len)
 
     owned_str []mut u8 :: try mem.alloc(u8, pool.allocator, str.len)
     errdefer mem.free(pool.allocator, owned_str)
@@ -58,10 +70,18 @@ intern proc(pool @mut StringPool, str []u8) StringId ! (mem.AllocError | InternE
 
 #! returns pool-owned text borrowed until deinit; the caller must not free it.
 get_str proc(pool @StringPool, id StringId) ?[]u8 {
-    if (usize(id) >= pool.strings.items.len) return null
-    return pool.strings.items[usize(id)]
+    if (usize(id) < pool.first_id) {
+        if (pool.base) |base| return get_str(base, id)
+        return null
+    }
+    index :: usize(id) - pool.first_id
+    if (index >= pool.strings.items.len) return null
+    return pool.strings.items[index]
 }
 
 get_id proc(pool @StringPool, str []u8) ?StringId {
+    if (pool.base) |base| {
+        if get_id(base, str) |id| return id
+    }
     return hashmap.get(&pool.ids, str)
 }
