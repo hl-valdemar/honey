@@ -1,0 +1,102 @@
+import "@tests/support"
+import "@std/fs"
+import "@std/mem"
+
+@hide:file
+identity_fixture proc(context @mut support.Context) [;0]u8 ! support.Error {
+    root :: try support.path(context, context.temporary, "project")
+    try support.directory(context, root)
+    for ["std", "ffi"] |package| {
+        try support.symlink(context, try support.path(context, context.root, package), try support.path(context, root, package))
+    }
+    return root
+}
+
+@hide:file
+expect_private_cleanup proc(context @mut support.Context, root [;0]u8) void ! support.Error {
+    directory := try fs.open_directory(context.allocator, root)
+    defer fs.close_directory(&directory) catch |_| {}
+    while (try fs.next(&directory)) |entry| {
+        try support.expect(context, !support.contains(entry.name, ".honey-executable."), "private executable names are removed after the final consumer")
+    }
+}
+
+interleaved_builds_execute_their_own_tool test {
+    context := try support.init("private executable race")
+    defer support.deinit(&context)
+    root :: try identity_fixture(&context)
+    _ = try support.put(&context, root, "tool/main.hon", "import \"@ffi/c\"\nmain proc() i32 { _ = c.puts(\"first\")\n return 0 }\n")
+    _ = try support.put(&context, root, "second.hon", "import \"@ffi/c\"\nmain proc() i32 { _ = c.puts(\"second\")\n return 0 }\n")
+    try support.fifo(&context, try support.path(&context, root, "ready"))
+    try support.fifo(&context, try support.path(&context, root, "release"))
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    tool :: try build.executable(b, { name = "tool", source = try build.source(b, { name = "tool", root = build.tree("tool") }) })
+        `    gate :: try build.generate(b, {
+        `        name = "gate", inputs = &[build.artifact(tool)], outputs = &["done"],
+        `        command = { tool = build.external("/bin/sh"), args = &[build.arg("-c"), build.arg("printf 'ready\\n' > ready; read token < release; touch \"$1/done\""), build.arg("sh"), build.destination()] },
+        `    })
+        `    _ = try build.check(b, { name = "identity", command = { tool = build.tool(tool) }, inputs = &[build.artifact(gate)] })
+        `}
+        `
+    )
+    script :: try support.put(&context, root, "race.sh",
+        `set -eu
+        `"$1" check --check identity >first.out 2>first.err &
+        `pid=$!
+        `trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+        `read token < ready || { cat first.err >&2; exit 1; }
+        `cp second.hon tool/main.hon
+        `"$1" build --artifact tool
+        `printf 'continue\n' > release
+        `wait "$pid" || { cat first.err >&2; exit 1; }
+        `cat first.out
+        `build/tool
+        `trap - EXIT
+        `
+    )
+    result :: try support.run(&context, ["/bin/sh", script, context.compiler], { cwd = root })
+    try support.expect_result(&context, result, 0, "first\nsecond\n", "")
+    try expect_private_cleanup(&context, try support.path(&context, root, "build"))
+}
+
+private_tools_preserve_sibling_dylibs_and_explicit_outputs test {
+    context := try support.init("private executable sibling lookup")
+    defer support.deinit(&context)
+    root :: try identity_fixture(&context)
+    library :: try support.put(&context, root, "answer.c", "int answer(void) { return 73; }\n")
+    build :: try support.path(&context, root, "build")
+    try support.directory(&context, build)
+    dylib :: try support.path(&context, build, "libanswer.dylib")
+    linked :: try support.run(&context, ["/usr/bin/clang", "-target", "arm64-apple-macosx11.0.0", "-dynamiclib", library, "-install_name", "@rpath/libanswer.dylib", "-o", dylib], {})
+    try support.expect_result(&context, linked, 0, "", "")
+    _ = try support.put(&context, root, "tool/main.hon", "answer c_func() c_int\nmain proc() i32 { return if (answer() == 73) 0 else 1 }\n")
+    _ = try support.put(&context, root, "build.hon",
+        `import "@std/build"
+        `configure proc(b @mut build.Context) void ! build.Error {
+        `    tool :: try build.executable(b, { name = "tool", default = true, source = try build.source(b, {
+        `        name = "tool", root = build.tree("tool"),
+        `        native = { inputs = &[build.file("build/libanswer.dylib")], rpaths = &["@executable_path"] },
+        `    }) })
+        `    _ = try build.check(b, { name = "sibling", command = { tool = build.tool(tool) } })
+        `}
+        `
+    )
+    checked :: try support.run(&context, [context.compiler, "check", "--check", "sibling"], { cwd = root })
+    try support.expect_result(&context, checked, 0, "", "")
+    explicit :: try support.path(&context, build, "explicit")
+    built :: try support.run(&context, [context.compiler, "build", "-o", explicit], { cwd = root })
+    try support.expect_result(&context, built, 0, "", "")
+    ran :: try support.run(&context, [explicit], {})
+    try support.expect_result(&context, ran, 0, "", "")
+    try expect_private_cleanup(&context, build)
+    collision :: try support.path(&context, build, "collision")
+    try support.directory(&context, collision)
+    rejected :: try support.run(&context, [context.compiler, "build", "-o", collision], { cwd = root })
+    try support.expect(&context, rejected.status == 2 and support.contains(rejected.stderr, "non-file"), "an executable cannot replace a directory")
+    link :: try support.path(&context, build, "managed")
+    try support.symlink(&context, collision, link)
+    rejected_link :: try support.run(&context, [context.compiler, "build", "-o", link], { cwd = root })
+    try support.expect(&context, rejected_link.status == 2 and support.contains(rejected_link.stderr, "non-file"), "an executable cannot replace a generator's published link")
+}

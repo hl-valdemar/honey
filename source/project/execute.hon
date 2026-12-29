@@ -265,6 +265,42 @@ artifact_destination proc(run @mut Invocation, index usize) [;0]u8 ! ExecutionEr
     return candidate
 }
 
+# keep executable-relative lookups in the published directory, but never execute its shared name.
+@hide:file
+executable_destination proc(config @mut Config, published [;0]u8) [;0]u8 ! ExecutionError {
+    bytes :: try join(config.allocator, parent_path(published), ".honey-executable.XXXXXX")
+    defer free_text(config.allocator, bytes)
+    descriptor :: c.mkstemp(ptrcast!(bytes.ptr))
+    if (descriptor < 0) return .install_io
+    acquired := false
+    defer {
+        _ = c.close(descriptor)
+        if (!acquired) _ = c.unlink(ptrcast!(bytes.ptr))
+    }
+    path :: try config_text(config, bytes)
+    owned :: try config_allocate(OwnedExecutable, config, 1)
+    owned[0] = OwnedExecutable{ path = path, next = config.private_executables }
+    config.private_executables = &owned[0]
+    acquired = true
+    return path
+}
+
+@hide:file
+publish_executable proc(config @mut Config, runtime io.Io, private, published [;0]u8) void ! ExecutionError {
+    output c.Stat := undefined
+    if (try install_kind(private) != .file
+        or c.stat(ptrcast!(private.ptr), &output) != 0
+        or output.st_size <= 0 or output.st_mode & c_ushort(73) == 0)
+        return plan_failure(runtime, private, "native compiler did not produce a nonempty executable file")
+    kind :: try install_kind(published)
+    if (kind != .missing and kind != .file)
+        return plan_failure(runtime, published, "refusing to replace a non-file executable output")
+    staging :: try executable_destination(config, published)
+    if (c.unlink(ptrcast!(staging.ptr)) != 0) return .install_io
+    if (c.link(ptrcast!(private.ptr), ptrcast!(staging.ptr)) != 0) return .install_io
+    if (c.rename(ptrcast!(staging.ptr), ptrcast!(published.ptr)) != 0) return .install_io
+}
+
 @hide:file
 execute_generator proc(run @mut Invocation, index usize, generator GeneratorConfig) i32 ! ExecutionError {
     name :: run.config.artifacts[index].name
@@ -383,15 +419,23 @@ execute_selected proc(
                     if (index == overridden) config.output = run.output
                 }
                 try prepare_output(config)
+                published :: config.output
+                kind :: try install_kind(published)
+                if (kind != .missing and kind != .file)
+                    return plan_failure(runtime, published, "refusing to replace a non-file executable output")
+                private :: try executable_destination(config, published)
                 tools :: try resolved_tools(run, is_compiler_artifact(config, index))
-                result :: native.build_file(config.allocator, runtime, config.source, config.output, mode,
+                result :: native.build_file(config.allocator, runtime, config.source, private, mode,
                     config.arguments.items, config.target, config.ffi_root, tools.compiler, config.root) catch |err| {
                     io.print("honey build: {s}: infrastructure error: {s}\n", io.stderr(runtime),
                         {config.name[..], native.infrastructure_message(err)}) catch |_| {}
                     return err
                 }
                 if (result != 0) io.print("honey build: {s}: executable build failed\n", io.stderr(runtime), {config.name[..]}) catch |_| {}
-                run.paths[index] = config.output
+                if (result == 0) {
+                    try publish_executable(config, runtime, private, published)
+                    run.paths[index] = private
+                }
                 yield result
             }
             .command |generator|: try execute_generator(run, index, generator)
