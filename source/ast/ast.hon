@@ -852,6 +852,25 @@ add_function_type proc(
     }, span)
 }
 
+#! shares the callable's parameter/result nodes and preserves its effective calling convention.
+add_callable_type proc(builder @mut Builder, span Span, callable NodeId) NodeId ! mem.AllocError {
+    node :: get_node(&builder.storage, callable)
+    debug.assert(node.kind == .func_decl or node.kind == .expr_function_type)
+    tree :: view(builder, callable)
+    flags := node.flags & (foreign_type_flag | variadic_flag)
+    if callable_foreign(&tree, callable) flags = flags | foreign_type_flag
+    start :: if (node.kind == .func_decl) node.main.extra + 4 else node.data0.extra
+    end :: if (node.kind == .func_decl) node.data1.extra - 1 else node.data1.extra
+    result :: callable_result(&tree, callable)
+    return try add_node(builder, Node{
+        kind = .expr_function_type,
+        flags = flags,
+        main = NodeData{ node_id = result },
+        data0 = NodeData{ extra = start },
+        data1 = NodeData{ extra = end },
+    }, span)
+}
+
 add_array_literal proc(builder @mut Builder, span Span, elements []NodeId) NodeId ! mem.AllocError {
     start :: builder.storage.extra.items.len
     for elements |element| _ = try add_extra(builder, u32(element))
@@ -1257,6 +1276,18 @@ add_function_decl proc(
         data0 = NodeData{ node_id = body },
         data1 = NodeData{ extra = u32(builder.storage.extra.items.len) },
     }, span)
+}
+
+#! replaces parameters without changing declaration flags, linkage, body or diagnostic provenance.
+set_function_params proc(builder @mut Builder, id NodeId, params []NodeId) void ! mem.AllocError {
+    node :: get_node(&builder.storage, id)
+    debug.assert(node.kind == .func_decl)
+    start :: builder.storage.extra.items.len
+    for 0..usize(4) |i| _ = try add_extra(builder, builder.storage.extra.items[usize(node.main.extra) + i])
+    for params |parameter| _ = try add_extra(builder, u32(parameter))
+    _ = try add_extra(builder, builder.storage.extra.items[usize(node.data1.extra) - 1])
+    builder.storage.nodes.items[usize(id)].main = NodeData{ extra = u32(start) }
+    builder.storage.nodes.items[usize(id)].data1 = NodeData{ extra = u32(builder.storage.extra.items.len) }
 }
 
 set_function_external proc(builder @mut Builder, id NodeId) void {

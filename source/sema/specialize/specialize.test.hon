@@ -635,6 +635,78 @@ substitutes_generic_annotations_before_evaluating_comptime_values test {
     )
 }
 
+rejects_variadic_callback_inference_in_both_directions test {
+    try expect_specialization(
+        `callback c_func(value c_int, ...) c_int
+        `accept proc($T type, function proc(value T) T) i32 { _ = function
+        `    return 0 }
+        `main proc() i32 { return accept(callback) }
+        , .cannot_infer_generic, maxval!(usize),
+    )
+    try expect_specialization(
+        `callback proc(value c_int) c_int { return value }
+        `accept proc($T type, function proc(value T, ...) T) i32 { _ = function
+        `    return 0 }
+        `main proc() i32 { return accept(callback) }
+        , .cannot_infer_generic, maxval!(usize),
+    )
+}
+
+folded_callable_comparisons_retain_c_abi_validation test {
+    try expect_specialization(
+        `main proc() bool {
+        `    return $(proc(value string) string == c_func(value string) string)
+        `}
+        , .unsupported_c_abi_type, maxval!(usize),
+    )
+    try expect_specialization(
+        `Record :: struct { value c_int }
+        `main proc() bool {
+        `    return $(c_func(value Record) Record != proc(value Record) Record)
+        `}
+        , .unsupported_c_abi_type, maxval!(usize),
+    )
+}
+
+specialized_runtime_declarations_preserve_variadic_metadata test {
+    source ::
+        `@hide:file
+        `identity proc($T type, value T, ...) T { return value }
+        `main proc() c_int { return identity(c_int, 42) }
+    strings := strpool.init(mem.c_allocator)
+    defer strpool.deinit(&strings)
+    diagnostic_store := diagnostics.init(mem.c_allocator)
+    defer diagnostics.deinit(&diagnostic_store)
+    scan_state := lexer.init(mem.c_allocator)
+    defer lexer.deinit(&scan_state)
+    try lexer.scan(&scan_state, source, &strings, &diagnostic_store)
+    builder := ast.init_builder(mem.c_allocator, source)
+    defer ast.deinit_builder(&builder)
+    root :: try parser.parse_source(&builder, scan_state.tokens.items, &diagnostic_store)
+    tree := ast.view(&builder, root)
+    resolution := try sema.resolve(mem.c_allocator, &tree, &strings, &diagnostic_store)
+    defer sema.deinit(&resolution)
+    elaborated := try elaborate(mem.c_allocator, &builder, root, &resolution, &strings, &diagnostic_store)
+    defer deinit(&elaborated)
+    tree = ast.view(&builder, root)
+    checked := try typecheck.check_elaborated(mem.c_allocator, &tree, &resolution,
+        elaborated.constraints.items, &diagnostic_store)
+    defer typecheck.deinit(&checked)
+    try testing.expect_equal(0, diagnostics.count(&diagnostic_store))
+    found := false
+    for 0..ast.package_decl_count(&tree) |i| {
+        node :: ast.package_decl(&tree, i)
+        if (ast.node_class(&tree, node) != .function
+            or !mem.eql(strpool.get_str(&strings, ast.name_id(&tree, node))?, "identity")) continue
+        found = true
+        try testing.expect(ast.callable_variadic(&tree, node))
+        try testing.expect(ast.file_local(&tree, node))
+        try testing.expect(!ast.function_generic(&tree, node))
+        try testing.expect_equal(1, ast.function_param_count(&tree, node))
+    }
+    try testing.expect(found)
+}
+
 infers_dependent_callbacks_from_nominal_inputs_and_results test {
     try expect_specialization(
         `Map proc($K, $V type, $hash ?proc(key K) usize, $equal ?proc(left, right K) bool) type {

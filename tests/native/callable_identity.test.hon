@@ -1,0 +1,96 @@
+import "@tests/support"
+
+folded_callable_equality_distinguishes_variadicness test {
+    context := try support.init("callable_equality")
+    defer support.deinit(&context)
+    try support.check_text(&context, "equality",
+        `Fixed :: c_func(value c_int) c_int
+        `Variadic :: c_func(value c_int, ...) c_int
+        `main proc() i32 {
+        `    if $(Fixed == Variadic) return 1
+        `    if $(Variadic == Fixed) return 2
+        `    if $(!(Fixed != Variadic)) return 3
+        `    if $(!(Variadic != Fixed)) return 4
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+callable_specialization_keys_remain_distinct_in_both_orders test {
+    context := try support.init("callable_specializations")
+    defer support.deinit(&context)
+    try support.check_text(&context, "specializations",
+        `Fixed :: c_func(value c_int) c_int
+        `Variadic :: c_func(value c_int, ...) c_int
+        `Forward proc($T type) type { return struct { callback T } }
+        `Reverse proc($T type) type { return struct { callback T } }
+        `FixedFirst :: Forward(Fixed)
+        `VariadicSecond :: Forward(Variadic)
+        `VariadicFirst :: Reverse(Variadic)
+        `FixedSecond :: Reverse(Fixed)
+        `main proc() i32 {
+        `    if $(FixedFirst == VariadicSecond) return 1
+        `    if $(VariadicFirst == FixedSecond) return 2
+        `    if $(FixedFirst != Forward(Fixed)) return 3
+        `    if $(VariadicSecond != Forward(Variadic)) return 4
+        `    if $(VariadicFirst != Reverse(Variadic)) return 5
+        `    if $(FixedSecond != Reverse(Fixed)) return 6
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+compatible_c_callbacks_share_identity_without_losing_inference test {
+    context := try support.init("compatible_callables")
+    defer support.deinit(&context)
+    try support.check_text(&context, "compatible",
+        `Ordinary :: proc(value c_int) c_int
+        `Foreign :: c_func(value c_int) c_int
+        `Forward proc($T type) type { return struct { callback T } }
+        `Reverse proc($T type) type { return struct { callback T } }
+        `OrdinaryFirst :: Forward(Ordinary)
+        `ForeignSecond :: Forward(Foreign)
+        `ForeignFirst :: Reverse(Foreign)
+        `OrdinarySecond :: Reverse(Ordinary)
+        `abs c_func(value c_int) c_int
+        `identity proc(value c_int) c_int { return value }
+        `accept proc($T type, callback proc(value T) T, value T) T {
+        `    _ = callback
+        `    return value
+        `}
+        `accept_c proc($T type, callback c_func(value T) T, value T) T {
+        `    _ = callback
+        `    return value
+        `}
+        `main proc() i32 {
+        `    if $(!(Ordinary == Foreign)) return 1
+        `    if $(Foreign != Ordinary) return 2
+        `    if $(OrdinaryFirst != ForeignSecond) return 3
+        `    if $(ForeignFirst != OrdinarySecond) return 4
+        `    if (accept(abs, 21) != 21 or accept_c(identity, 21) != 21) return 5
+        `    if (accept(identity, 42) != 42 or accept_c(abs, 42) != 42) return 6
+        `    return 0
+        `}
+        , support.Expected{ stdout = "" })
+}
+
+computed_callbacks_preserve_variadic_declaration_types test {
+    context := try support.init("serialized_callables")
+    defer support.deinit(&context)
+    try support.check_text(&context, "serialized",
+        `callback proc(value c_int, ...) c_int { return value + 1 }
+        `make proc() []proc(value c_int, ...) c_int {
+        `    callbacks [1]proc(value c_int, ...) c_int :: [callback]
+        `    return callbacks[..]
+        `}
+        `invoke proc($T type, callbacks []proc(value T, ...) T, value T) T {
+        `    return callbacks[0](value)
+        `}
+        `main proc() i32 {
+        `    callbacks :: $([callback])
+        `    serialized :: $(make())
+        `    if (invoke(callbacks[..], 41) != 42) return 1
+        `    return i32(invoke(serialized, 41)) - 42
+        `}
+        , support.Expected{ stdout = "" })
+}

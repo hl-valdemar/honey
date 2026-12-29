@@ -3694,9 +3694,7 @@ instantiate proc(state @mut State, index usize, call ast.NodeId) void ! Error {
             parameter :: ast.function_param(&state.tree, clone, i)
             if (!ast.param(&state.tree, parameter).comptime) try arraylist.append(&runtime, parameter)
         }
-        concrete :: try ast.add_function_decl(state.builder, view.span, view.name,
-            ast.name_id(&state.tree, function), view.return_type, runtime.items, view.body)
-        ast.replace_node(state.builder, clone, concrete)
+        try ast.set_function_params(state.builder, clone, runtime.items)
         try refresh(state)
         state.instances.items[index].declaration = clone
         state.bindings.items[usize(clone)] = sema.Binding{ kind = .declaration, data = sema.BindingData{ declaration = clone } }
@@ -4280,12 +4278,7 @@ serialized_type proc(
     if (source == no_node and type.kind == .function) source = type.function
     if (source != no_node) {
         if (ast.node_class(&state.tree, source) == .function) {
-            params := arraylist.init(ast.NodeId, state.allocator)
-            defer arraylist.deinit(&params)
-            for (0..ast.function_param_count(&state.tree, source)) |i|
-                try arraylist.append(&params, ast.function_param(&state.tree, source, i))
-            source = try ast.add_function_type(state.builder, span,
-                ast.callable_result(&state.tree, source), params.items)
+            source = try ast.add_callable_type(state.builder, span, source)
             try refresh(state)
         }
         return (try materialize(state, Value{ kind = .type, node = source })).node
@@ -9758,6 +9751,7 @@ same_type_context proc(state @mut State, left, right ast.NodeId, metadata bool) 
             return try same_type_context(state, p.left, q.left, metadata) and try same_type_context(state, p.right, q.right, metadata)
         }
         .function_type: {
+            if (ast.callable_variadic(&state.tree, a) != ast.callable_variadic(&state.tree, b)) return false
             count :: ast.function_param_count(&state.tree, a)
             if (count != ast.function_param_count(&state.tree, b)) return false
             if (!try same_type_context(state, ast.callable_result(&state.tree, a), ast.callable_result(&state.tree, b), metadata)) return false
@@ -9895,6 +9889,8 @@ type_hash_context proc(state @mut State, id ast.NodeId, metadata bool) usize ! E
             return mix(mix(hash, try type_hash_context(state, view.left, metadata)), try type_hash_context(state, view.right, metadata))
         }
         .function_type: {
+            variadic :: if (ast.callable_variadic(&state.tree, node)) usize(1) else usize(0)
+            hash = mix(hash, variadic)
             hash = mix(hash, try type_hash_context(state, ast.callable_result(&state.tree, node), metadata))
             for (0..ast.function_param_count(&state.tree, node)) |i| {
                 parameter :: ast.function_param(&state.tree, node, i)
@@ -10005,12 +10001,7 @@ expression_type proc(state @mut State, id ast.NodeId, depth usize) ast.NodeId ! 
             return try expression_type(state, declaration.initializer, depth + 1)
         }
         if (class == .function) {
-            params := arraylist.init(ast.NodeId, state.allocator)
-            defer arraylist.deinit(&params)
-            for (0..ast.function_param_count(&state.tree, target)) |i|
-                try arraylist.append(&params, ast.function_param(&state.tree, target, i))
-            result :: try ast.add_function_type(state.builder, ast.node_span(&state.tree, id),
-                ast.function_decl(&state.tree, target).return_type, params.items)
+            result :: try ast.add_callable_type(state.builder, ast.node_span(&state.tree, id), target)
             try refresh(state)
             return result
         }
@@ -10354,6 +10345,7 @@ infer proc(state @mut State, function, pattern, actual ast.NodeId, arguments []m
         }
         .function_type: {
             if (actual_kind != .function_type) return false
+            if (ast.callable_variadic(&state.tree, pattern) != ast.callable_variadic(&state.tree, concrete)) return false
             count :: ast.function_param_count(&state.tree, pattern)
             if (count != ast.function_param_count(&state.tree, concrete)) return false
             for (0..count) |i| {
