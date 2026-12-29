@@ -16,8 +16,11 @@ def main():
     parser.add_argument("--bootstrap", type=Path, required=True)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--stage2", action="store_true")
+    parser.add_argument("--timeout", type=int, default=300, help="seconds per command (default: 300)")
     parser.add_argument("tests", nargs="+")
     args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
     root = args.root.resolve()
     bootstrap = args.bootstrap.resolve(strict=True)
     for relative in ("std/mem/mem.hon", "ffi/c/stdio.hon"):
@@ -47,13 +50,13 @@ def main():
     def run(label, command):
         command = [str(part) for part in command]
         print(f"{label}: {' '.join(command)}", flush=True)
-        record = {"label": label, "argv": command, "cwd": str(snapshot)}
+        record = {"label": label, "argv": command, "cwd": str(snapshot), "timeout_seconds": args.timeout}
         records.append(record)
         try:
             with (evidence / f"{label}.stdout").open("wb") as stdout, (evidence / f"{label}.stderr").open("wb") as stderr:
                 process = subprocess.Popen(command, cwd=snapshot, stdout=stdout, stderr=stderr, start_new_session=True)
                 try:
-                    status = process.wait(timeout=300)
+                    status = process.wait(timeout=args.timeout)
                 except BaseException:
                     try:
                         os.killpg(process.pid, signal.SIGKILL)

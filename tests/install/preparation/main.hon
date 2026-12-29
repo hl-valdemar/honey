@@ -1,0 +1,99 @@
+import "@std/process"
+import "@std/mem"
+import "@source/project"
+import "@source/compilation"
+import "@source/diagnostics"
+import "@source/ir"
+import "@tests/support"
+
+@hide:file
+Error :: alias project.Error | support.Error
+
+@hide:file
+resolved proc(prepared @project.PreparedInstallation) project.ResolvedInstallationInputs {
+    return match prepared.mode { .self_hosted |inputs|: inputs, .native: unreachable }
+}
+
+@hide:file
+source_path proc(inputs project.ResolvedInstallationInputs) [;0]u8 {
+    return match inputs.source.root { .file |path|: path, else: unreachable }
+}
+
+@hide:file
+expect_source_imports proc(context @mut support.Context, runtime process.Init, prepared @project.PreparedInstallation) void ! Error {
+    session := compilation.init(context.allocator)
+    defer compilation.deinit(&session)
+    session.project_root = prepared.execution.root
+    session.ffi_root = prepared.execution.ffi_root
+    store := diagnostics.init(context.allocator)
+    defer diagnostics.deinit(&store)
+    package :: try compilation.load(&session, runtime.io, prepared.execution.source, &store)
+    module := try compilation.compile(&session, package, &store)
+    defer ir.deinit(&module)
+    try support.expect(context, diagnostics.count(&store) == 0, "a live preparation still resolves and checks its generated FFI imports")
+}
+
+main proc(init process.Init) i32 ! Error {
+    if (init.args.len != 2) return 2
+    context := try support.init("installation preparation API")
+    defer support.deinit(&context)
+    root :: init.args[1]
+    declared := try project.load_config(mem.c_allocator, init.io, root, true)
+    defer project.deinit_config(&declared)
+    first := match project.prepare_installation(&declared, init.io, "app", "--debug", "") {
+        .ready |prepared|: prepared
+        .failed: return 10
+    }
+    first_live := true
+    defer { if (first_live) project.deinit_prepared_installation(&first) }
+    first_inputs :: resolved(&first)
+    first_source :: source_path(first_inputs)
+    try support.expect(&context, support.contains(try support.read(&context, first_source), "first"), "first preparation resolves the first generated source")
+    try support.expect(&context, first_inputs.freeze_compiler and first.execution.ffi_root.len != 0, "preparation retains the distinct compiler relationship and generated FFI root")
+    seed :: try support.path(&context, root, "seed")
+    try support.write(&context, seed, "second\n")
+    second := match project.prepare_installation(&declared, init.io, "app", "--debug", "") {
+        .ready |prepared|: prepared
+        .failed: return 11
+    }
+    defer project.deinit_prepared_installation(&second)
+    second_inputs :: resolved(&second)
+    second_source :: source_path(second_inputs)
+    try support.expect(&context, !mem.eql(first_source, second_source) and support.contains(try support.read(&context, second_source), "second"), "a second preparation resolves fresh generator output")
+    try support.expect(&context, support.contains(try support.read(&context, first_source), "first"), "the first prepared source remains valid while the second is live")
+    try expect_source_imports(&context, init, &first)
+    try expect_source_imports(&context, init, &second)
+    try support.expect(&context, !mem.eql(first_inputs.compiler, second_inputs.compiler) and !mem.eql(first.execution.ffi_root, second.execution.ffi_root), "compiler and binding inputs have separate lifetimes")
+    first_run :: try support.run(&context, [first_inputs.compiler], {})
+    try support.expect_result(&context, first_run, 0, "first\n", "")
+    second_run :: try support.run(&context, [second_inputs.bootstrap], {})
+    try support.expect_result(&context, second_run, 0, "second\n", "")
+    for [first_inputs, second_inputs] |inputs| {
+        try support.expect(&context, inputs.source.native.inputs.len == 1 and inputs.source.native.includes.len == 1 and inputs.source.native.lib_paths.len == 1, "resolved native inputs preserve the configured lists")
+        native_input :: match inputs.source.native.inputs[0] { .file |path|: path, else: unreachable }
+        try support.expect(&context, support.contains(try support.read(&context, native_input), "answer"), "resolved native input remains readable")
+    }
+    failure :: try support.put(&context, root, "fail", "fail\n")
+    failed := project.prepare_installation(&declared, init.io, "app", "--debug", "")
+    match failed {
+        .failed |status|: try support.expect(&context, status == 1, "generator failure is returned without a ready owner")
+        .ready |prepared|: {
+            unexpected := prepared
+            project.deinit_prepared_installation(&unexpected)
+            return 12
+        }
+    }
+    try support.remove(&context, failure)
+    after_failure :: try support.run(&context, [first_inputs.bootstrap], {})
+    try support.expect_result(&context, after_failure, 0, "first\n", "")
+    try support.expect(&context, support.contains(try support.read(&context, second_source), "second"), "a failed third preparation cannot invalidate earlier ready inputs")
+    try expect_source_imports(&context, init, &first)
+    try support.expect(&context, project.execute_build(&declared, init.io, "compiler", "--debug", "") == 0, "the declared graph and its cached plan remain usable after preparation")
+    released_compiler :: try support.concat(&context, [first_inputs.compiler])
+    project.deinit_prepared_installation(&first)
+    first_live = false
+    try support.expect(&context, !try support.exists(&context, released_compiler), "releasing one preparation removes its private executable")
+    surviving :: try support.run(&context, [second_inputs.compiler], {})
+    try support.expect_result(&context, surviving, 0, "second\n", "")
+    return 0
+}

@@ -158,33 +158,29 @@ install_snapshot_sources proc(allocator mem.Allocator, runtime io.Io, original @
     }
 }
 
-# owns copied paths and arrays; unchanged text/settings borrow from the original config.
-# the caller releases this config before the original, then removes the private snapshot.
+# owns copied paths and arrays; unchanged text/settings borrow from the prepared execution owner.
+# release this config before the preparation, then remove the private snapshot.
 @hide
-install_snapshot_config proc(allocator mem.Allocator, runtime io.Io, original @Config, directory, root, source []u8, freeze_compiler bool) Config ! InstallError {
+install_snapshot_config proc(allocator mem.Allocator, runtime io.Io, prepared @PreparedInstallation, directory, root, source []u8) Config ! InstallError {
+    original :: &prepared.execution
+    inputs :: match prepared.mode { .self_hosted |value|: value, .native: return .invalid_install }
     result := Config{ allocator = allocator, arguments = arraylist.init(allocator), allocations = arraylist.init(allocator) }
     errdefer deinit_config(&result)
     result.root = try config_text(&result, root)
     snapshot :: InstallSnapshot{ config = &result, directory = directory, project_root = original.root }
     result.target = original.target
-    result.compiler_tool = original.compiler_tool
-    if (freeze_compiler) {
-        compiler :: match original.compiler_tool { .external |value|: value, else: return .invalid_install }
-        copied :: try install_snapshot_path(&snapshot, compiler)
+    result.compiler_tool = .external{inputs.compiler}
+    if (inputs.freeze_compiler) {
+        copied :: try install_snapshot_path(&snapshot, inputs.compiler)
         try install_executable_mode(copied)
         result.compiler_tool = .external{copied}
     }
-    if (original.sysroot) |reference| {
-        path :: match reference { .tree |value|: value, else: return .invalid_install }
+    if (inputs.sysroot.len != 0) {
+        path :: inputs.sysroot
         result.sysroot = .tree{if (install_snapshot_contains(original.root, path))
             try install_snapshot_path(&snapshot, path) else path}
     }
-    selected ?usize := null
-    for original.artifacts |artifact| {
-        if (!mem.eql(artifact.name, original.name)) continue
-        selected = match artifact.producer { .executable |value|: value.source, else: return .invalid_install }
-    }
-    selected_source :: original.sources[selected orelse return .invalid_install]
+    selected_source :: inputs.source
     settings := selected_source.native
     settings.lib_paths = try install_snapshot_refs(&snapshot, settings.lib_paths)
     settings.includes = try install_snapshot_refs(&snapshot, settings.includes)

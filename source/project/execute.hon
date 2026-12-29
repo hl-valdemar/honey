@@ -776,80 +776,138 @@ select_executable proc(config @mut Config, runtime io.Io, index usize, native_in
     try select_output(config, index)
 }
 
-@hide:file
-materialize_reference proc(run @mut Invocation, reference BuildRef, directory bool) BuildRef ! Error {
-    path :: try referenced_path(run, reference)
-    return if (directory) .tree{path} else .file{path}
+#! resolved inputs borrow the prepared installation's execution owner, not its declared graph.
+ResolvedInstallationInputs :: struct {
+    source SourceConfig
+    compiler [;0]u8
+    sysroot [;0]u8
+    bootstrap [;0]u8
+    freeze_compiler bool
 }
 
-@hide
-prepare_executable_dependencies proc(
-    config @mut Config, runtime io.Io, index usize, mode [;0]u8, extra_tool ?BuildTool,
-) Preparation ! ExecutionError {
-    plan :: try make_plan(config, runtime)
-    executable :: match config.artifacts[index].producer {
-        .executable |value|: value
-        else: return plan_failure(runtime, config.artifacts[index].name, "expected an executable artifact")
+InstallationMode :: union(enum) { native void, self_hosted ResolvedInstallationInputs }
+
+#! owns execution allocations and private executables; release with deinit_prepared_installation.
+#! borrows the declared graph and its cached plan, which must outlive this result.
+PreparedInstallation :: struct {
+    declared @Config
+    execution Config
+    executable usize
+    version [;0]u8
+    mode InstallationMode
+}
+
+InstallationPreparation :: union(enum) { failed i32, ready PreparedInstallation }
+
+deinit_prepared_installation proc(prepared @mut PreparedInstallation) void {
+    deinit_config(&prepared.execution)
+}
+
+@hide:file
+installation_execution proc(declared @Config, plan Plan) Config {
+    return Config{
+        allocator = declared.allocator, root = declared.root, target = declared.target,
+        sources = declared.sources, artifacts = declared.artifacts, checks = declared.checks,
+        installations = declared.installations, default_artifact = declared.default_artifact,
+        default_installation = declared.default_installation, compiler_tool = declared.compiler_tool,
+        sysroot = declared.sysroot, project_declared = declared.project_declared, plan = plan,
+        arguments = arraylist.init(declared.allocator), allocations = arraylist.init(declared.allocator),
     }
-    try preflight_source(config, runtime, executable.source, true)
-    roots := arraylist.init(usize, config.allocator)
+}
+
+@hide:file
+materialize_references proc(run @mut Invocation, references []BuildRef, directory bool) []mut BuildRef ! Error {
+    result :: try config_allocate(BuildRef, run.config, references.len)
+    for references |reference, index| {
+        path :: try referenced_path(run, reference)
+        result[index] = if (directory) .tree{path} else .file{path}
+    }
+    return result
+}
+
+@hide:file
+prepare_installation_inner proc(declared @mut Config, runtime io.Io, name []u8, mode [;0]u8, bootstrap_override []u8) InstallationPreparation ! ExecutionError {
+    selected_recipe := declared.default_installation
+    if (name.len != 0) {
+        selected_recipe = null
+        for declared.installations |recipe, index| {
+            if (mem.eql(declared.artifacts[recipe.executable].name, name)) selected_recipe = index
+        }
+    }
+    recipe_index :: selected_recipe orelse return plan_failure(runtime, name,
+        (if (name.len == 0) "no default installation configured; use --artifact NAME" else "unknown installation recipe"))
+    recipe :: declared.installations[recipe_index]
+    index :: recipe.executable
+    plan :: try make_plan(declared, runtime)
+    execution := installation_execution(declared, plan)
+    errdefer deinit_config(&execution)
+    try select_output(&execution, index)
+    if (recipe.bootstrap == null) {
+        return .ready{PreparedInstallation{
+            declared = declared, execution = execution, executable = index, version = recipe.version, mode = .native{},
+        }}
+    }
+    executable :: match declared.artifacts[index].producer {
+        .executable |value|: value
+        else: return .invalid_config
+    }
+    try preflight_source(&execution, runtime, executable.source, true)
+    roots := arraylist.init(usize, execution.allocator)
     defer arraylist.deinit(&roots)
     try append_dependencies(&roots, plan.dependencies[index])
+    extra_tool :: if (bootstrap_override.len == 0) recipe.bootstrap else null
     if (extra_tool) |tool| {
-        try add_tool(config, runtime, &roots, tool)
+        try add_tool(&execution, runtime, &roots, tool)
         match tool {
             .external: {}
-            .executable |reference|: try preflight_reference(config, runtime, config.artifacts[index].name, reference)
+            .executable |reference|: try preflight_reference(&execution, runtime, execution.name, reference)
         }
     }
-    selected :: try selected_nodes(config, &plan, roots.items)
-    run := try init_invocation(config, runtime)
+    selected :: try selected_nodes(&execution, &plan, roots.items)
+    run := try init_invocation(&execution, runtime)
     status :: try execute_selected(&run, &plan, selected, &[], mode, executable.source)
-    if (status != 0) return Preparation{ status = status }
-    tools :: try resolved_tools(&run, is_compiler_artifact(config, index))
-    if (extra_tool) |tool| config.install_bootstrap = try resolved_tool(&run, tool)
+    if (status != 0) {
+        deinit_config(&execution)
+        return .failed{status}
+    }
+    tools :: try resolved_tools(&run, is_compiler_artifact(declared, index))
     try select_source(&run, executable.source, true)
-    try select_output(config, index)
-    source :: &config.sources[executable.source]
-    source.root = .file{config.source}
-    if (try fs.kind(config.allocator, config.source) == .directory) source.root = .tree{config.source}
-    for source.native.inputs |reference, position| {
-        source.native.inputs[position] = try materialize_reference(&run, reference, false)
+    try select_output(&execution, index)
+    source := declared.sources[executable.source]
+    source.root = if (try fs.kind(execution.allocator, execution.source) == .directory)
+        .tree{execution.source} else .file{execution.source}
+    source.native.inputs = try materialize_references(&run, source.native.inputs, false)
+    source.native.includes = try materialize_references(&run, source.native.includes, true)
+    source.native.lib_paths = try materialize_references(&run, source.native.lib_paths, true)
+    bootstrap_name :: if (extra_tool) |tool| try resolved_tool(&run, tool) else try config_text(&execution, bootstrap_override)
+    bootstrap_path :: try install_bootstrap_path(execution.allocator, bootstrap_name)
+    defer free_text(execution.allocator, bootstrap_path)
+    canonical_bootstrap :: try fs.canonical(execution.allocator, bootstrap_path)
+    defer mem.free(execution.allocator, canonical_bootstrap)
+    bootstrap :: try config_text(&execution, canonical_bootstrap)
+    if (try fs.kind(execution.allocator, bootstrap) != .file or c.access(ptrcast!(bootstrap.ptr), 1) != 0) return .invalid_install
+    freeze_compiler :: match declared.compiler_tool {
+        .external: false
+        .executable |reference|: match reference {
+            .artifact |compiler_name|: !mem.eql(compiler_name, execution.name)
+            else: true
+        }
     }
-    for source.native.includes |reference, position| {
-        source.native.includes[position] = try materialize_reference(&run, reference, true)
-    }
-    for source.native.lib_paths |reference, position| {
-        source.native.lib_paths[position] = try materialize_reference(&run, reference, true)
-    }
-    if (config.sysroot != null) config.sysroot = .tree{tools.sysroot}
-    config.compiler_tool = .external{tools.compiler}
-    return tools
+    return .ready{PreparedInstallation{
+        declared = declared, execution = execution, executable = index, version = recipe.version,
+        mode = .self_hosted{ResolvedInstallationInputs{
+            source = source, compiler = tools.compiler, sysroot = tools.sysroot,
+            bootstrap = bootstrap, freeze_compiler = freeze_compiler,
+        }},
+    }}
 }
 
-@hide
-select_installation proc(config @mut Config, runtime io.Io, name []u8, mode [;0]u8, bootstrap_override []u8) i32 ! ExecutionError {
-    selected := config.default_installation
-    if (name.len != 0) {
-        selected = null
-        for config.installations |recipe, index| {
-            if (mem.eql(config.artifacts[recipe.executable].name, name)) selected = index
-        }
+#! resolves one recipe into a fresh execution owner without rewriting declared references.
+#! `bootstrap_override` is captured by the caller once; preparation never rereads BOOTSTRAP.
+prepare_installation proc(declared @mut Config, runtime io.Io, name []u8, mode [;0]u8, bootstrap_override []u8) InstallationPreparation {
+    return prepare_installation_inner(declared, runtime, name, mode, bootstrap_override) catch |err| {
+        if (err == .binding_failed) return .failed{1}
+        io.write_all(io.stderr(runtime), "honey install: cannot prepare installation recipe\n") catch |_| {}
+        return .failed{2}
     }
-    index :: selected orelse return plan_failure(runtime, name,
-        (if (name.len == 0) "no default installation configured; use --artifact NAME" else "unknown installation recipe"))
-    recipe :: config.installations[index]
-    bootstrap [;0]u8 := ""
-    if (recipe.bootstrap != null) {
-        extra_tool :: if (bootstrap_override.len == 0) recipe.bootstrap else null
-        preparation :: try prepare_executable_dependencies(config, runtime, recipe.executable, mode, extra_tool)
-        if (preparation.status != 0) return preparation.status
-        bootstrap = if (bootstrap_override.len == 0) config.install_bootstrap else try config_text(config, bootstrap_override)
-    } else {
-        try select_executable(config, runtime, recipe.executable, false)
-    }
-    config.install_version = recipe.version
-    config.install_self_hosted = recipe.bootstrap != null
-    config.install_bootstrap = bootstrap
-    return 0
 }

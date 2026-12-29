@@ -18,21 +18,12 @@ posix_spawn_file_actions_addclose c_func(actions ?*mut c.posix_spawn_file_action
 #! builds and validates a private bundle before atomically replacing the managed launcher.
 #! reports failures to stderr; a failed candidate never removes an active bundle.
 install_command proc(allocator mem.Allocator, runtime io.Io, config @mut Config, name []u8, mode [;0]u8) i32 {
-    compiler_tool :: config.compiler_tool
-    selection :: select_installation(config, runtime, name, mode, install_environment("BOOTSTRAP")) catch |err| {
-        if (err == .binding_failed) return 1
-        io.write_all(io.stderr(runtime), "honey install: cannot prepare installation recipe\n") catch |_| {}
-        return 2
+    prepared := match prepare_installation(config, runtime, name, mode, install_environment("BOOTSTRAP")) {
+        .failed |status|: return status
+        .ready |value|: value
     }
-    if (selection != 0) return selection
-    freeze_compiler :: match compiler_tool {
-        .external: false
-        .executable |reference|: match reference {
-            .artifact |compiler_name|: !mem.eql(compiler_name, config.name)
-            else: true
-        }
-    }
-    install_project(allocator, runtime, config, mode, freeze_compiler) catch |err| {
+    defer deinit_prepared_installation(&prepared)
+    install_project(allocator, runtime, &prepared, mode) catch |err| {
         install_report(runtime, err)
         return 2
     }
@@ -303,15 +294,17 @@ install_build_stage1 proc(allocator mem.Allocator, runtime io.Io, compiler []u8,
 }
 
 @hide:file
-install_project proc(allocator mem.Allocator, runtime io.Io, config @mut Config, mode [;0]u8, freeze_compiler bool) void ! InstallError {
-    if (mem.eql(config.name, "honey") and !config.install_self_hosted) return .invalid_install
+install_project proc(allocator mem.Allocator, runtime io.Io, prepared @mut PreparedInstallation, mode [;0]u8) void ! InstallError {
+    config :: &prepared.execution
+    self_hosted :: match prepared.mode { .native: false, .self_hosted: true }
+    if (mem.eql(config.name, "honey") and !self_hosted) return .invalid_install
     paths :: try install_paths(allocator, config.name)
     defer install_close_paths(allocator, &paths)
     current :: try install_pointer(allocator, paths.versions, config.name, paths.launcher)
     defer free_text(allocator, current)
     previous :: try install_pointer(allocator, paths.versions, config.name, paths.previous)
     defer free_text(allocator, previous)
-    release :: try install_release(allocator, paths.versions, config.install_version)
+    release :: try install_release(allocator, paths.versions, prepared.version)
     defer free_text(allocator, release)
     activated := false
     defer { if (!activated) install_remove_tree(allocator, release) catch |_| {} }
@@ -320,7 +313,7 @@ install_project proc(allocator mem.Allocator, runtime io.Io, config @mut Config,
     try ensure_directory(allocator, bin)
     target :: try join(allocator, bin, config.name)
     defer free_text(allocator, target)
-    if (config.install_self_hosted) try install_self_host(allocator, runtime, config, release, target, mode, freeze_compiler)
+    if (self_hosted) try install_self_host(allocator, runtime, prepared, release, target, mode)
     else {
         if (execute_build(config, runtime, config.name, mode, target.ptr[..target.len;0]) != 0) return .install_build_failed
         if (try install_kind(target) != .file) return .install_build_failed
@@ -343,11 +336,10 @@ install_rollback proc(allocator mem.Allocator, runtime io.Io, name []u8) void ! 
 }
 
 @hide:file
-install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, release, target []u8, mode [;0]u8, freeze_compiler bool) void ! InstallError {
-    override :: install_environment("BOOTSTRAP")
-    bootstrap_input :: try install_bootstrap_path(allocator, (if (override.len != 0) override else config.install_bootstrap))
-    defer free_text(allocator, bootstrap_input)
-    if (bootstrap_input.len == 0 or try fs.kind(allocator, bootstrap_input) != .file or c.access(ptrcast!(bootstrap_input.ptr), 1) != 0) return .invalid_install
+install_self_host proc(allocator mem.Allocator, runtime io.Io, prepared @PreparedInstallation, release, target []u8, mode [;0]u8) void ! InstallError {
+    config :: &prepared.execution
+    resolved :: match prepared.mode { .self_hosted |value|: value, .native: return .invalid_install }
+    bootstrap_input :: resolved.bootstrap
     bootstrap_dir :: try join(allocator, release, "bootstrap")
     defer free_text(allocator, bootstrap_dir)
     try ensure_directory(allocator, bootstrap_dir)
@@ -390,7 +382,7 @@ install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, r
         io.write_all(io.stderr(runtime), "honey install: cannot freeze selected source imports\n") catch |_| {}
         return err
     }
-    frozen := install_snapshot_config(allocator, runtime, config, inputs, snapshot, source, freeze_compiler) catch |err| {
+    frozen := install_snapshot_config(allocator, runtime, prepared, inputs, snapshot, source) catch |err| {
         io.write_all(io.stderr(runtime), "honey install: cannot freeze selected native inputs\n") catch |_| {}
         return err
     }
@@ -439,7 +431,7 @@ install_self_host proc(allocator mem.Allocator, runtime io.Io, config @Config, r
     try install_smoke(allocator, runtime, target, mode)
 }
 
-@hide:file
+@hide
 install_bootstrap_path proc(allocator mem.Allocator, input []u8) []mut u8 ! InstallError {
     if (input.len == 0) return .invalid_install
     for input |byte| {
