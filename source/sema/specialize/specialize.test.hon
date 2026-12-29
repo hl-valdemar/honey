@@ -540,6 +540,78 @@ rejects_integer_forged_and_incomplete_materialized_pointers test {
     )
 }
 
+rejects_mixed_origins_in_raw_and_numeric_aggregate_snapshots test {
+    try expect_specialization(
+        `Overlay :: union { pointer @mut i16, bytes [8]mut u8 }
+        `produce proc() Overlay {
+        `    first i16 := 19
+        `    second i16 := 23
+        `    left Overlay := { pointer = &first }
+        `    right Overlay :: { pointer = &second }
+        `    left.bytes[1] = right.bytes[1]
+        `    return left
+        `}
+        `main proc() void { _ = $(produce()) }
+        , .invalid_pointer_access, 1,
+    )
+    try expect_specialization(
+        `Parts :: struct { first u32, second u32 }
+        `produce proc() Parts {
+        `    first i16 := 19
+        `    second i16 := 23
+        `    left @mut i16 := &first
+        `    right @mut i16 := &second
+        `    bytes :: ptrcast!(@mut [8]mut u8, &left)
+        `    other :: ptrcast!(@[8]u8, &right)
+        `    bytes[1] = other[1]
+        `    return ptrcast!(@Parts, &left)^
+        `}
+        `main proc() void { _ = $(produce()) }
+        , .invalid_pointer_access, 1,
+    )
+}
+
+preserves_coherent_relocations_across_numeric_record_fields test {
+    try expect_specialization(
+        `Parts :: struct { first u32, second u32 }
+        `produce proc() Parts {
+        `    value i16 := 19
+        `    pointer @mut i16 := &value
+        `    return ptrcast!(@Parts, &pointer)^
+        `}
+        `main proc() i16 {
+        `    parts Parts := $(produce())
+        `    return ptrcast!(@@mut i16, &parts)^^
+        `}
+        , .invalid_pointer_access, 0,
+    )
+}
+
+tagged_payload_snapshots_remain_available_to_comptime_type_consumers test {
+    try expect_specialization(
+        `Choice :: union(enum) { payload struct { values [2]i16, text string }, empty void }
+        `Packet :: struct { choices [2]Choice }
+        `make proc() Packet {
+        `    return { choices = [.payload { values = [40, 2], text = "ok" }, .empty] }
+        `}
+        `Captured proc(choice Choice) type {
+        `    match choice {
+        `        .payload |detail|: {
+        `            if (detail.text.len != 2) return bool
+        `            return [usize(detail.values[1])]i16
+        `        },
+        `        .empty: return bool,
+        `    }
+        `}
+        `main proc() i16 {
+        `    packet :: $(make())
+        `    values Captured(packet.choices[0]) :: [40, 2]
+        `    return values[0] + values[1]
+        `}
+        , .comptime_argument_required, 0,
+    )
+}
+
 promotes_owned_pointer_and_slice_defaults_into_optional_parameters test {
     try expect_specialization(
         `make_pointer proc() @mut i16 {

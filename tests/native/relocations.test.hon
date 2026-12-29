@@ -1,0 +1,78 @@
+import "@tests/support"
+
+comptime_numeric_fields_preserve_a_complete_pointer_relocation test {
+    context := try support.init("numeric relocation snapshot")
+    defer support.deinit(&context)
+    try support.check_text(
+        &context, "numeric_pointer_snapshot",
+        `Parts :: struct { first u32, second u32 }
+        `produce proc() Parts {
+        `    value i16 := 37
+        `    pointer @mut i16 := &value
+        `    return ptrcast!(@Parts, &pointer)^
+        `}
+        `main proc() i32 {
+        `    parts Parts := $(produce())
+        `    pointer :: ptrcast!(@@mut i16, &parts)^
+        `    pointer^ += 5
+        `    if (pointer^ != 42) return 1
+        `    return 42
+        `}
+        , support.Expected{ status = 42, stdout = "", diagnostic = null },
+    )
+}
+
+comptime_rejects_equal_numeric_bytes_from_distinct_relocations test {
+    context := try support.init("hybrid relocation snapshots")
+    defer support.deinit(&context)
+    sources [3][]u8 :: [
+        `Overlay :: union { pointer @mut i16, bytes [8]mut u8 }
+        `produce proc() Overlay {
+        `    a i16 := 19
+        `    b i16 := 23
+        `    left Overlay := { pointer = &a }
+        `    right Overlay :: { pointer = &b }
+        `    left.bytes[1] = right.bytes[1]
+        `    return left
+        `}
+        `main proc() void { _ = $(produce()) }
+        ,
+        `Callback :: alias @proc() i16
+        `Overlay :: union { callback Callback, bytes [8]mut u8 }
+        `first proc() i16 { return 19 }
+        `second proc() i16 { return 23 }
+        `produce proc() Overlay {
+        `    left Overlay := { callback = first }
+        `    right Overlay :: { callback = second }
+        `    left.bytes[1] = right.bytes[1]
+        `    return left
+        `}
+        `main proc() void { _ = $(produce()) }
+        ,
+        `Overlay :: union { text string, bytes [16]mut u8 }
+        `produce proc() Overlay {
+        `    left Overlay := { text = "left" }
+        `    right Overlay :: { text = "same" }
+        `    left.bytes[8] = right.bytes[8]
+        `    return left
+        `}
+        `main proc() void { _ = $(produce()) }
+        ,
+    ]
+    for (sources) |source, index| {
+        filename :: try support.concat(&context, [try support.number(&context, index), ".hon"])
+        file :: try support.put(&context, context.temporary, filename, source)
+        interpreted :: try support.run(&context, [context.compiler, "run", file], support.RunOptions{})
+        try support.expect(&context, interpreted.status == 1
+            and support.contains(interpreted.stderr, "pointer does not refer to live accessible storage"),
+            "hybrid relocation was not rejected by compile-time evaluation")
+        modes [2][;0]u8 :: ["--debug", "--release"]
+        for (modes) |mode| {
+            built :: try support.run(&context,
+                [context.compiler, "build", file, "-o", context.executable, mode], support.RunOptions{})
+            try support.expect(&context, built.status == 1
+                and support.contains(built.stderr, "pointer does not refer to live accessible storage"),
+                "native compilation accepted a hybrid compile-time relocation")
+        }
+    }
+}

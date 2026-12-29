@@ -3921,6 +3921,58 @@ snapshot_root_index proc(state @State, identity usize) usize {
     return no_index
 }
 
+@hide:file
+snapshot_requires_memory proc(module @ir.Module, value ir.Value) bool {
+    if (!ir.aggregate(value.type)) {
+        if (value.type == .pointer or value.type == .function or value.type == .string) return false
+        return value.relocation != .invalid or value.provenance_kinds != 0 or value.forged
+    }
+    shape :: module.arrays.items[usize(value.array_type)]
+    if (shape.is_union) {
+        if (shape.tag_type == .void) return false
+        for (0..shape.fields.len) |i| {
+            if (
+                ir.union_active(module, value, i)
+                and snapshot_requires_memory(module, ir.aggregate_item(module, value, i))
+            ) return true
+        }
+        return false
+    }
+    count :: if (shape.kind == .record) shape.fields.len else ir.array_storage_len(shape)
+    for (0..count) |i|
+        if snapshot_requires_memory(module, ir.aggregate_item(module, value, i)) return true
+    return false
+}
+
+@hide:file
+snapshot_reserve_bytes proc(
+    state @mut State, module @ir.Module, checked @typecheck.Result,
+    outcome @interpreter.Outcome, bytes []ir.Value, depth usize,
+) void ! Error {
+    if (bytes.len > state.snapshot_scan_remaining) {
+        state.snapshot_scan_remaining = 0
+        return
+    }
+    state.snapshot_scan_remaining -= bytes.len
+    # collect edges before recursive evaluation accessors can reuse their scratch.
+    children := arraylist.init(ir.Value, state.allocator)
+    defer arraylist.deinit(&children)
+    for (bytes) |byte, index| {
+        if (byte.relocation != .pointer or ir.storage_relocation(module, bytes[index..]) != .pointer) continue
+        initialized := true
+        for (0..usize(8)) |i|
+            if (bytes[index + i].uninitialized) initialized = false
+        if (!initialized or byte.provenance_origins[0] == maxval!(u32)) continue
+        try arraylist.append(&children,
+            ir.Value{ type = .pointer, data = ir.ValueData{ unsigned = u64(byte.provenance_origins[0]) } })
+    }
+    for (children.items) |child| {
+        if (state.snapshot_scan_remaining == 0) return
+        try snapshot_reserve(state, module, checked, outcome,
+            typecheck.Type{ kind = .pointer }, child, depth + 1)
+    }
+}
+
 # reserve pointer/mutable-slice roots before serializing readonly views, so their
 # aliases do not depend on record field order. ordinary readonly snapshots remain content-based.
 @hide:file
@@ -3934,6 +3986,19 @@ snapshot_reserve proc(
         return
     }
     state.snapshot_scan_remaining -= 1
+    if ((type.kind == .array or type.kind == .record) and snapshot_requires_memory(module, value)) {
+        size :: ir.storage_size(module, value.type, value.array_type)
+        if (size > state.snapshot_scan_remaining) {
+            state.snapshot_scan_remaining = 0
+            return
+        }
+        bytes :: try mem.alloc(ir.Value, state.allocator, size)
+        defer mem.free(state.allocator, bytes)
+        mem.set(bytes, ir.Value{ type = .u8 })
+        ir.write_storage(module, bytes, value)
+        try snapshot_reserve_bytes(state, module, checked, outcome, bytes, depth)
+        return
+    }
     if (type.kind == .pointer or type.kind == .slice) {
         pointer :: if (type.kind == .pointer) value else ir.aggregate_item(module, value, 0)
         mutable :: type.kind == .pointer or typecheck.array_type(checked, type.array_type).mutable
@@ -3942,25 +4007,7 @@ snapshot_reserve proc(
                 if (snapshot_root_index(state, location.identity) == no_index) {
                     try arraylist.append(state.snapshot_roots?, SnapshotRoot{ identity = location.identity })
                     borrowed :: interpreter.evaluation_storage(outcome, module, pointer)?
-                    if (borrowed.len > state.snapshot_scan_remaining) {
-                        state.snapshot_scan_remaining = 0
-                        return
-                    }
-                    state.snapshot_scan_remaining -= borrowed.len
-                    # collect edges before recursion invalidates raw-view scratch.
-                    children := arraylist.init(ir.Value, state.allocator)
-                    defer arraylist.deinit(&children)
-                    for (borrowed) |byte, index| {
-                        if (byte.relocation != .pointer or byte.relocation_byte != 0) continue
-                        if (borrowed.len - index < 8) continue
-                        try arraylist.append(&children,
-                            ir.read_storage(module, .pointer, ir.no_array, borrowed[index..], true))
-                    }
-                    for (children.items) |child| {
-                        if (state.snapshot_scan_remaining == 0) return
-                        try snapshot_reserve(state, module, checked, outcome,
-                            typecheck.Type{ kind = .pointer }, child, depth + 1)
-                    }
+                    try snapshot_reserve_bytes(state, module, checked, outcome, borrowed, depth)
                 }
             }
         }
@@ -4013,14 +4060,7 @@ snapshot_reserve proc(
     } else if (type.kind == .record) {
         record :: typecheck.record_type(checked, type.record_type)
         if (record.is_union and record.tag_type.kind != .enumeration) {
-            for (value.data.elements) |byte, i| {
-                if (state.snapshot_scan_remaining == 0) return
-                state.snapshot_scan_remaining -= 1
-                if (byte.relocation != .pointer or byte.relocation_byte != 0
-                    or value.data.elements.len - i < 8) continue
-                pointer :: ir.read_storage(module, .pointer, ir.no_array, value.data.elements[i..], true)
-                try snapshot_reserve(state, module, checked, outcome, typecheck.Type{ kind = .pointer }, pointer, depth + 1)
-            }
+            try snapshot_reserve_bytes(state, module, checked, outcome, value.data.elements, depth)
         } else {
             for (record.fields) |field, i| {
                 if (state.snapshot_scan_remaining == 0) return
@@ -4177,14 +4217,7 @@ snapshot_memory proc(
             continue
         }
         width :: ir.storage_size(module, byte.relocation, ir.no_array)
-        valid := byte.relocation_byte == 0 and width <= bytes.len - index
-        if (valid) {
-            for (0..width) |i| {
-                if (bytes[index + i].relocation != byte.relocation or usize(bytes[index + i].relocation_byte) != i)
-                    valid = false
-            }
-        }
-        if (!valid) {
+        if (ir.storage_relocation(module, bytes[index..]) != byte.relocation) {
             state.evaluation_diagnostic = try diagnostics.add(state.diagnostics, .invalid_pointer_access, span)
             return no_node
         }
@@ -4402,6 +4435,17 @@ serialize_value proc(
         return try snapshot_memory(state, module, checked, outcome, functions, annotation, bytes[..size], false, span, remaining)
     }
     result := no_node
+    if ((type.kind == .array or type.kind == .record) and snapshot_requires_memory(module, value)) {
+        annotation :: try serialized_type(state, checked, type, span, 0)
+        if (annotation == no_node) return no_node
+        size :: ir.storage_size(module, value.type, value.array_type)
+        bytes :: try mem.alloc(ir.Value, state.allocator, size)
+        defer mem.free(state.allocator, bytes)
+        mem.set(bytes, ir.Value{ type = .u8 })
+        ir.write_storage(module, bytes, value)
+        return try snapshot_memory(state, module, checked, outcome, functions,
+            annotation, bytes, false, span, remaining)
+    }
     if (type.kind == .slice) {
         slice :: typecheck.array_type(checked, type.array_type)
         pointer :: ir.aggregate_item(module, value, 0)

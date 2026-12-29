@@ -261,6 +261,8 @@ ValueData :: union {
     string StringId
     function FunctionId
     elements []mut Value
+    # forged string views retain both native words for subsequent fragment copies.
+    raw_bits [2]u64
     address u32
 }
 
@@ -279,6 +281,8 @@ Value :: struct {
     # two kind bits and four source-position bits per byte preserve those fragments.
     provenance_kinds u32 = 0
     provenance_positions u64 = 0
+    # exact symbolic identities, indexed by byte; max is reserved for null.
+    provenance_origins [16]mut u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     data ValueData = ValueData{ integer = 0 }
 }
 
@@ -650,6 +654,37 @@ storage_size proc(module @Module, type Type, shape ArrayId) usize {
     return enummap.get(&scalar_sizes, type)?
 }
 
+#! matches one complete symbolic relocation, including its encoded identity and string length.
+#! poisoned bytes retain their metadata without reading their payload; readers check initialization.
+storage_relocation proc(module @Module, cells []Value) Type {
+    if (cells.len == 0) return .invalid
+    kind :: cells[0].relocation
+    if (kind != .pointer and kind != .function and kind != .string) return .invalid
+    size :: storage_size(module, kind, no_array)
+    if (cells.len < size) return .invalid
+    origin :: cells[0].provenance_origins[0]
+    bits :: if (origin == maxval!(u32)) maxval!(u64) else u64(origin)
+    length := u64(0)
+    initialized := false
+    for (0..size) |i|
+        if (!cells[i].uninitialized) initialized = true
+    if (kind == .string and initialized) {
+        if (usize(origin) >= module.strings.items.len) return .invalid
+        length = u64(module.strings.items[usize(origin)].len)
+    }
+    for (0..size) |i| {
+        byte :: cells[i]
+        if (byte.relocation != kind or usize(byte.relocation_byte) != i
+            or byte.provenance_origins[0] != origin or byte.forged) return .invalid
+        if (byte.uninitialized) continue
+        expected := u64(0)
+        if (i < 8) expected = (bits >> u64(i * 8)) & 255
+        else expected = (length >> u64((i - 8) * 8)) & 255
+        if (byte.data.unsigned != expected) return .invalid
+    }
+    return kind
+}
+
 #! loads a scalar or borrows an aggregate from byte cells without allocating.
 read_storage proc(module @Module, type Type, shape ArrayId, cells []mut Value, raw bool) Value {
     if aggregate(type) return Value{ type = type, array_type = shape, raw = raw, data = ValueData{ elements = cells[..storage_size(module, type, shape)] } }
@@ -661,10 +696,11 @@ read_storage proc(module @Module, type Type, shape ArrayId, cells []mut Value, r
         if (cells[i].uninitialized) return Value{ type = type, uninitialized = true }
     }
     for 0..count |i| bits += cells[i].data.unsigned << u64(i * 8)
-    relocation := if (size == 0) Type.invalid else cells[0].relocation
-    complete := relocation != .invalid
+    relocation :: storage_relocation(module, cells[..size])
+    complete :: relocation != .invalid
     provenance_kinds := u32(0)
     provenance_positions := u64(0)
+    provenance_origins [16]mut u32 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     for (0..size) |i| {
         code u32 :: match cells[i].relocation {
             .pointer: 1
@@ -675,10 +711,9 @@ read_storage proc(module @Module, type Type, shape ArrayId, cells []mut Value, r
         if (code != 0) {
             provenance_kinds = provenance_kinds | (code << u32(i * 2))
             provenance_positions = provenance_positions | (u64(cells[i].relocation_byte) << u64(i * 4))
+            provenance_origins[i] = cells[i].provenance_origins[0]
         }
-        if (cells[i].relocation != relocation or usize(cells[i].relocation_byte) != i) complete = false
     }
-    if (!complete) relocation = .invalid
     forged := false
     if (type == .pointer and (!complete or (relocation != .pointer and relocation != .function))) forged = true
     if (
@@ -695,7 +730,13 @@ read_storage proc(module @Module, type Type, shape ArrayId, cells []mut Value, r
         .float: data = ValueData{ real = ptrcast!(@f64, &bits)^ }
         .float32: data = ValueData{ real = float32_real(bits) }
         .bool: data = ValueData{ boolean = (bits & 1) != 0 }
-        .string: data = ValueData{ string = StringId(bits) }
+        .string: {
+            if (forged) {
+                length := u64(0)
+                for (8..usize(16)) |i| length |= cells[i].data.unsigned << u64((i - 8) * 8)
+                data = ValueData{ raw_bits = [bits, length] }
+            } else data = ValueData{ string = StringId(bits) }
+        }
         .function: data = ValueData{ unsigned = bits }
         .void: return Value{}
         else: {}
@@ -703,6 +744,7 @@ read_storage proc(module @Module, type Type, shape ArrayId, cells []mut Value, r
     return Value{
         type = type, data = data, relocation = relocation,
         forged = forged, provenance_kinds = provenance_kinds, provenance_positions = provenance_positions,
+        provenance_origins = provenance_origins,
     }
 }
 
@@ -730,7 +772,10 @@ write_storage proc(module @Module, cells []mut Value, value Value) void {
         .float: bits = ptrcast!(@u64, &value.data.real)^
         .float32: bits = float32_bits(value.data.real)
         .bool: bits = if (value.data.boolean) 1 else 0
-        .string: bits = u64(value.data.string)
+        .string: {
+            if (value.forged) bits = value.data.raw_bits[0]
+            else bits = u64(value.data.string)
+        }
         .function: bits = if (value.data.function == maxval!(FunctionId)) maxval!(u64) else u64(value.data.function)
         .pointer: bits = value.data.unsigned
         .void: return
@@ -743,12 +788,26 @@ write_storage proc(module @Module, cells []mut Value, value Value) void {
         if (relocation == .invalid and (value.type == .pointer or value.type == .function or value.type == .string))
             relocation = value.type
     }
+    origin := u32(0)
+    if (value.provenance_kinds == 0 and relocation != .invalid) {
+        if (bits == maxval!(u64) and relocation != .string) origin = maxval!(u32)
+        else if (bits >= u64(maxval!(u32))) relocation = .invalid
+        else origin = u32(bits)
+    }
+    string_length := u64(0)
+    if (value.type == .string) {
+        if (value.forged) string_length = value.data.raw_bits[1]
+        else if (usize(value.data.string) < module.strings.items.len)
+            string_length = u64(module.strings.items[usize(value.data.string)].len)
+        else relocation = .invalid
+    }
     for (0..size) |i| {
         byte u64 := 0
         if (i < 8) byte = (bits >> u64(i * 8)) & 255
-        else byte = (u64(string_bytes(module, value.data.string).len) >> u64((i - 8) * 8)) & 255
+        else byte = (string_length >> u64((i - 8) * 8)) & 255
         byte_relocation := relocation
         position := u8(i)
+        byte_origin := origin
         if (value.provenance_kinds != 0) {
             code :: (value.provenance_kinds >> u32(i * 2)) & 3
             byte_relocation = match code {
@@ -758,12 +817,14 @@ write_storage proc(module @Module, cells []mut Value, value Value) void {
                 else: .invalid
             }
             position = u8((value.provenance_positions >> u64(i * 4)) & 15)
+            byte_origin = value.provenance_origins[i]
         }
         cells[i] = Value{
             type = .u8, uninitialized = value.uninitialized,
             relocation = byte_relocation, relocation_byte = position,
             data = ValueData{ unsigned = byte },
         }
+        cells[i].provenance_origins[0] = byte_origin
     }
 }
 

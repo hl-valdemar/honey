@@ -104,6 +104,111 @@ byte_views_preserve_relocations_split_across_native_scalar_leaves test {
     try testing.expect(read_storage(&module, .pointer, no_array, bytes[3..], true).forged)
 }
 
+equal_numeric_bytes_from_distinct_symbols_do_not_form_a_relocation test {
+    module := init(mem.c_allocator)
+    defer deinit(&module)
+    for (0..usize(2)) |_| {
+        owned :: try mem.alloc(u8, module.allocator, 1)
+        owned[0] = 'a'
+        try arraylist.append(&module.strings, StringStorage{ allocation = owned, len = 1 })
+    }
+    kinds [3]Type :: [.pointer, .function, .string]
+    for (kinds) |kind| {
+        left [16]mut Value := undefined
+        right [16]mut Value := undefined
+        first := Value{ type = kind, data = ValueData{ unsigned = 0 } }
+        second := Value{ type = kind, data = ValueData{ unsigned = 1 } }
+        if (kind == .function) {
+            first.data = ValueData{ function = FunctionId(0) }
+            second.data = ValueData{ function = FunctionId(1) }
+        } else if (kind == .string) {
+            first.data = ValueData{ string = StringId(0) }
+            second.data = ValueData{ string = StringId(1) }
+        }
+        size :: storage_size(&module, kind, no_array)
+        write_storage(&module, left[..size], first)
+        write_storage(&module, right[..size], second)
+        try testing.expect_equal(kind, storage_relocation(&module, left[..size]))
+        # both high bytes encode zero; their symbolic identities still differ.
+        try testing.expect_equal(left[1].data.unsigned, right[1].data.unsigned)
+        left[1] = right[1]
+        try testing.expect(read_storage(&module, kind, no_array, left[..size], true).forged)
+        try testing.expect_equal(Type.invalid, storage_relocation(&module, left[..size]))
+    }
+}
+
+string_relocations_validate_length_and_allow_poison_without_resolving_an_id test {
+    module := init(mem.c_allocator)
+    defer deinit(&module)
+    owned :: try mem.alloc(u8, module.allocator, 1)
+    owned[0] = 'a'
+    try arraylist.append(&module.strings, StringStorage{ allocation = owned, len = 1 })
+    bytes [16]mut Value := undefined
+    write_storage(&module, bytes[..], Value{ type = .string, data = ValueData{ string = StringId(0) } })
+    try testing.expect(!read_storage(&module, .string, no_array, bytes[..], true).forged)
+    bytes[8].data.unsigned = 2
+    try testing.expect(read_storage(&module, .string, no_array, bytes[..], true).forged)
+    write_storage(&module, bytes[..], Value{
+        type = .string, uninitialized = true, data = ValueData{ string = maxval!(StringId) },
+    })
+    for (0..bytes.len) |i| {
+        bytes[i].relocation = .string
+        bytes[i].provenance_origins[0] = maxval!(u32)
+    }
+    try testing.expect_equal(Type.string, storage_relocation(&module, bytes[..]))
+    try testing.expect(read_storage(&module, .string, no_array, bytes[..], true).uninitialized)
+    bytes[15].uninitialized = false
+    try testing.expect_equal(Type.invalid, storage_relocation(&module, bytes[..]))
+}
+
+forged_string_fragment_views_preserve_both_raw_words_and_relocations test {
+    module := init(mem.c_allocator)
+    defer deinit(&module)
+    bytes [16]mut Value := undefined
+    copied [16]mut Value := undefined
+    write_storage(&module, bytes[..], Value{ type = .pointer, data = ValueData{ unsigned = 19 } })
+    write_storage(&module, bytes[8..], Value{ type = .pointer, data = ValueData{ unsigned = 23 } })
+    fragment :: read_storage(&module, .string, no_array, bytes[..], true)
+    try testing.expect(fragment.forged)
+    write_storage(&module, copied[..], fragment)
+    first :: read_storage(&module, .pointer, no_array, copied[..], true)
+    second :: read_storage(&module, .pointer, no_array, copied[8..], true)
+    try testing.expect(!first.forged and !second.forged)
+    try testing.expect_equal(u64(19), first.data.unsigned)
+    try testing.expect_equal(u64(23), second.data.unsigned)
+    # a numeric string view also retains all bits, not just the low StringId word.
+    write_storage(&module, bytes[..], Value{ type = .u64, data = ValueData{ unsigned = 4294967315 } })
+    write_storage(&module, bytes[8..], Value{ type = .u64, data = ValueData{ unsigned = 8589934615 } })
+    write_storage(&module, copied[..], read_storage(&module, .string, no_array, bytes[..], true))
+    try testing.expect_equal(u64(4294967315), read_storage(&module, .u64, no_array, copied[..], true).data.unsigned)
+    try testing.expect_equal(u64(8589934615), read_storage(&module, .u64, no_array, copied[8..], true).data.unsigned)
+}
+
+fragment_moves_preserve_two_distinct_symbols_and_detect_payload_tampering test {
+    module := init(mem.c_allocator)
+    defer deinit(&module)
+    bytes [24]mut Value := undefined
+    copied [24]mut Value := undefined
+    mem.set(bytes[..], Value{ type = .u8 })
+    write_storage(&module, bytes[3..], Value{ type = .pointer, data = ValueData{ unsigned = 19 } })
+    write_storage(&module, bytes[11..], Value{ type = .function, data = ValueData{ function = FunctionId(23) } })
+    for (0..usize(3)) |i|
+        write_storage(&module, copied[i * 8..], read_storage(&module, .u64, no_array, bytes[i * 8..], true))
+    try testing.expect(!read_storage(&module, .pointer, no_array, copied[3..], true).forged)
+    try testing.expect(!read_storage(&module, .function, no_array, copied[11..], true).forged)
+    try testing.expect_equal(u64(19), read_storage(&module, .pointer, no_array, copied[3..], true).data.unsigned)
+    try testing.expect_equal(FunctionId(23), read_storage(&module, .function, no_array, copied[11..], true).data.function)
+    copied[3].data.unsigned = 20
+    try testing.expect(read_storage(&module, .pointer, no_array, copied[3..], true).forged)
+    write_storage(&module, bytes[..], Value{ type = .pointer, data = ValueData{ unsigned = maxval!(u64) } })
+    try testing.expect(!read_storage(&module, .pointer, no_array, bytes[..], true).forged)
+    try testing.expect_equal(maxval!(u64), read_storage(&module, .pointer, no_array, bytes[..], true).data.unsigned)
+    write_storage(&module, bytes[..], Value{ type = .pointer, data = ValueData{ unsigned = u64(maxval!(u32)) } })
+    try testing.expect(read_storage(&module, .pointer, no_array, bytes[..], true).forged)
+    write_storage(&module, bytes[..], Value{ type = .string, data = ValueData{ string = maxval!(StringId) } })
+    try testing.expect(read_storage(&module, .string, no_array, bytes[..], true).forged)
+}
+
 sentinel_array_storage_preserves_nested_and_raw_trailing_cells test {
     module := init(mem.c_allocator)
     defer deinit(&module)
