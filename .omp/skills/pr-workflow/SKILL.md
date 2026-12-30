@@ -1,101 +1,63 @@
 ---
 name: pr-workflow
-description: Use before changing Honey project files, preparing a Gitea pull request, updating a reviewed feature, or merging and cleaning up owned jj workspaces.
+description: Use before changing Honey project files, creating isolated parallel tasks, verifying integration candidates, landing autonomously on main, or preparing an optional Gitea PR.
 disable-model-invocation: true
 ---
 
-# Work through jj workspaces and Gitea PRs
+# parallel implementation and guarded delivery
 
-## Scope and authority
+## authority
 
-Use one external jj workspace per independent feature or fix. Keep the main checkout for integration and inspection, not feature edits.
+The user exclusively decides product direction, syntax, semantics, and public behavior or contract changes. Agents choose implementation details within approved product scope without per-change human approval. A product ambiguity stops only the affected work; independent tasks continue.
 
-An implementation request authorizes an owned local workspace and revisions. It does not authorize pushing, opening a PR, monitoring CI, merging, or deleting work. Perform those actions only within the user's requested scope.
+Agents may land independently reviewed and verified implementation changes within approved scope. Human quality checks and higher-level oversight are retrospective. Passing verification, writing an ADR, or publishing a change never grants authority to make a product decision.
 
-Read-only questions need no workspace or revision. Continue an existing task in its owned workspace instead of creating a duplicate.
+Force pushes, history rewrites, deployment, deletion of unrelated data, and changes to server protections are not authorized by this workflow. Optional PRs do not authorize any of those operations either.
 
-## Current merge policy
+## decisions and records
 
-Runner provisioning and server-side CI are deferred. Keep repository Actions disabled and required status checks off in Gitea. Retain the existing workflow files for future use; do not replace them with a passing placeholder job.
+Read [the ADR convention](../../../docs/adr/README.md) before making a consequential design decision. Product ADRs record the user's actual choices; agents may record consequential internal implementation decisions within delegated scope. Routine fixes restoring agreed behavior, contract-preserving refactors, and implementation of existing decisions need no new ADR. There is no ADR-per-commit requirement.
 
-Require passing local verification and explicit human approval for the current PR head. Record the full verified head commit ID, commands, and results in the PR, including failures and unexercised checks. After source or base changes, rerun affected checks and obtain approval of any changed content.
+Record approved product decisions before implementation depends on them. Internal implementation decisions may be recorded before or in the same landing as their implementation. Drafts are editable; accepted entry directories and their attachments are append-only and immutable after first publication to `main`.
 
-If no eligible independent reviewer exists, record the repository owner's manual sign-off. Do not claim that manual sign-off is a Gitea review approval.
+The convention and authority/delivery decisions are recorded in [ADR 0002](../../../docs/adr/0002/README.md) and [ADR 0003](../../../docs/adr/0003/README.md). [ADR 0004](../../../docs/adr/0004/README.md) records the delegated internal admission architecture and its experimental rationale. Preserve the existing legacy ADR unchanged.
 
-Local verification and manual sign-off are procedural gates, not server-enforced checks. Before restoring mandatory CI, provision a runner, verify a real PR run, configure required status checks, and update this policy.
+## isolated parallel work
 
-## Start isolated work
+Use a separate external jj workspace, task revision, build output, scratch directory, and evidence directory for each concurrent feature or fix. Keep the integration checkout exclusively owned by the landing transaction. Parallel workers may investigate, implement, and perform feature checks concurrently; only integration and publication are serialized.
 
-1. Inspect the repository, workspace, bookmarks, and intended base. Use both `--ignore-working-copy` and `--at-op=@` for passive jj reads. These reads show stored snapshots, not unsnapshotted files. Inspect live files separately when needed.
-2. Resolve `origin` and the target branch. Normal PRs target `main` in the Gitea repository identified by `origin`. Refresh `main@origin` with an authorized, branch-scoped fetch before selecting the base:
+Inspect source ownership before workspace creation: `jj workspace add` can snapshot its source checkout. Never snapshot another active writer's checkout without authority. Use both `--ignore-working-copy` and `--at-op=@` for passive jj reads; those show stored snapshots, not unsnapshotted files. Inspect live files separately when needed.
 
-   ```sh
-   jj --ignore-working-copy --at-op=@ git fetch --remote origin --branch main
-   jj --ignore-working-copy --at-op=@ log -r 'main@origin' --no-graph -T 'commit_id ++ "\n"'
-   ```
+Resolve the repository, remote, target, exact base commit, task revision, owned paths, and allowed actions before editing. Record remote freshness explicitly. Do not silently include unrelated integration work. An explicitly based workspace starts a new task revision; do not transfer dirty source edits unless required and attributable.
 
-   For local-only work without a refresh, record the explicitly chosen local base and that remote freshness is unverified. Do not silently include unpublished integration work. A stacked PR requires an explicit preceding feature branch as its target.
-3. Record the full base commit ID, target branch, workspace name and absolute path, task-owned change IDs, owned paths, and allowed actions. Choose a unique workspace name and a branch such as `feature/<topic>` or `fix/<topic>`.
-4. Check live source-checkout ownership before workspace creation. `jj workspace add` can snapshot that checkout. Do not run it against another active writer's checkout without authority for that snapshot.
-5. Create the workspace outside the repository. Replace the angle-bracket arguments below with the recorded values. Run these commands from the source checkout root:
+A shared checkout is permitted for strictly sequential work if one writer owns the whole edit–verify–publish transaction. It is not a shared writable directory for concurrent feature agents.
 
-   ```sh
-   jj workspace add --name <topic> -r <base-commit> -m '<goal>' ../honeylang-<topic>
-   cd ../honeylang-<topic>
-   ```
+Stop on unexpected ownership changes, divergent operations, stale workspaces, or conflicts. Preserve work before reconciliation. Do not rewrite another task's revisions or shared ancestors. Use the runtime's selective-commit interface and its documented jj handoff when recording changes; never fall back to raw Git commits for project work.
 
-   The new workspace already has a fresh task revision on the chosen base. Dirty source edits are not transferred. Transfer only required, attributable edits when explicitly in scope.
+## verification and independent review
 
-Workspaces share history and bookmarks. Never rewrite another task's revisions or a shared ancestor. Give parallel writers separate workspaces, task revisions, build outputs, and scratch paths. Do not share a writable `build/` directory. Stop on divergent operations, stale workspaces, conflicts, or unexpected ownership changes; preserve work before reconciliation.
+Follow [the workflow guide](../../../docs/workflow.md) and use [the workflow tooling](../../../tooling/workflow.py) for isolated task preparation, exact-candidate evidence, and guarded landing. Its command interface is available with `python3 tooling/workflow.py --help`. Provision each task's owned Python environment with the pinned [runtime requirements](../../../tooling/requirements.txt) before verification. Use [the ADR validator](../../../tooling/adr.py) with explicit base and candidate identities.
 
-## Implement and verify
+Choose a nonempty check plan from trusted base or external policy, not from an unreviewed candidate's attempt to redefine its own checks. Unknown change areas require an explicit plan; broad automatic check-selection is not assumed. Documentation-only changes have their own real checks, not fake compiler-test results. Compiler/bootstrap checks retain the requirements in [AGENTS.md](../../../AGENTS.md).
 
-1. Read the applicable routes and bootstrap requirements in [AGENTS.md](../../../AGENTS.md). Keep revisions scoped to the task. Do not move `main` or publish unrelated revisions.
-2. After the last source edit, run the focused checks covering the changed behavior and affected callers. Exercise every explicitly requested edge case. For documentation-only changes, validate links, skill metadata, and command interfaces rather than building the compiler.
-3. Finalize the owned revision's description with the goal, actual changes, and checks performed. Use `jj describe -r <owned-change> -m '<description>'`. Describe only attributable work. Respect the runtime's required selective-commit interface when recording content; never fall back to Git commits in a jj workspace.
+Finalize the candidate and verify the exact immutable inputs in a private checkout. Record full base/candidate/tree identities, plan identity, command arguments, output, statuses, completion, and relevant toolchain and compiler/library identities. Missing tools, failures, interruptions, timeouts, unexpectedly empty execution, changed inputs, or stale evidence cannot produce a ready result. Retain failure evidence.
 
-## Publish an owned head
+Obtain independent review bound to the same candidate and base. The reviewer checks approved product scope as well as implementation quality. Local review/evidence files are procedural records, not tamper-proof attestations. Verifier changes require independently established regression criteria; a candidate cannot earn publication merely by weakening its own verifier or plan.
 
-Proceed only when publication is authorized.
+Do not edit source or libraries while a verification run relies on them. Feature checks against an old base remain useful evidence, but do not prove the combined integration candidate after another feature lands.
 
-1. Finalize any required signing before pinning the head. Move the workspace to a new child revision with `jj new <head-commit> -m '<next goal>'` so the deliverable is outside every live workspace's working-copy revision.
-2. Record the finalized full head commit ID and its base. Review the complete outgoing stack, not only the current working-copy diff. Exclude unrelated revisions and resolve all conflicts before publication.
-3. Create a new owned bookmark with `jj --ignore-working-copy --at-op=@ bookmark create <branch> -r <head-commit>`. For an existing owned branch, use `bookmark set` instead. Do not reuse another task's bookmark or bypass a rejected movement with `--allow-backwards`.
-4. Preview only that bookmark. Set `branch` to the owned bookmark name before running this shell block:
+## autonomous landing
 
-   ```sh
-   count=${GIT_CONFIG_COUNT:-0}
-   env GIT_CONFIG_COUNT="$((count + 2))" \
-   	"GIT_CONFIG_KEY_${count}=push.followTags" \
-   	"GIT_CONFIG_VALUE_${count}=false" \
-   	"GIT_CONFIG_KEY_$((count + 1))=push.recurseSubmodules" \
-   	"GIT_CONFIG_VALUE_$((count + 1))=check" \
-   	jj --ignore-working-copy --at-op=@ --config git.sign-on-push=false \
-   	git push --remote origin --bookmark "$branch" --dry-run
-   ```
+A landing transaction owns integration. Construct the exact candidate against current target `main`; require the matching independent review, applicable verification, and ADR checks. No routine per-change human approval is required for implementation within approved scope.
 
-5. Confirm the bookmark still names the verified head. Repeat the same scoped command without `--dry-run` to publish. Never use `--all` or `--tracked`. Stop on unexpected remote movement instead of fetching and retrying blindly. Shared-branch rewrites require separate authorization.
-6. Read back the remote branch head through Gitea or another authorized remote interface. A local bookmark or successful preview is not publication evidence.
+Publish only a fast-forward candidate, with the expected old remote head enforced atomically at publication. A preflight read followed by an ordinary push is insufficient to enforce that condition. Check ancestry independently before using an expected-head lease; the lease is a compare-and-swap condition, not authority to rewrite remote history. Do not force-push or use forced refspecs. Reject unexpected remote movement rather than blindly retrying. Re-integrate and rerun affected checks after the base or candidate changes.
 
-## Open and update the PR
+Read back the remote head before reporting successful delivery. Restart/retry handling must derive the result from actual remote state and retained evidence, not blindly repeat publication. A local lock coordinates participating local processes; it does not prevent another machine or an administrator from writing.
 
-1. Use the authorized Gitea GUI, API, or installed CLI. Do not assume GitHub's `gh` CLI manages Gitea. Name the forge repository, owned head branch, and actual target branch explicitly.
-2. Open a PR against the recorded target branch. Mark incomplete work as draft. Use a short title and these body sections:
-   - `### Why`: the goal and consumer-visible problem.
-   - `### Changes`: what changed and any compatibility risks.
-   - `### Verification`: exact local checks and results, with failures and gaps identified.
-3. Read back the PR URL, target, head branch, and head commit. Report those values rather than claiming success from a command alone.
-4. Keep review fixes in the same owned workspace and PR. Prefer additional revisions after a published head. Rewriting reviewed history requires explicit authority. Scope any base update to the owned stack.
-5. Apply the [current merge policy](#current-merge-policy).
-6. Do not start unattended CI monitoring merely because a PR exists. Report the observed state and stop at the authorized boundary.
+## CI and optional PRs
 
-## Merge and clean up
+Runner provisioning and server-side CI remain deferred. Keep Actions disabled and required status checks off until a real runner, observed workflow run, and explicit policy update establish working enforcement. Retain the existing workflow file without substituting a passing placeholder job. Local gates are not independent server guarantees.
 
-Proceed only when merging is explicitly authorized.
+PRs remain optional for discussion or asynchronous inspection. When requested, use Gitea rather than assuming GitHub's CLI manages this repository. Name the actual forge repository, head, and target. Include why, changes, exact verification results, failures, and gaps. Read back the PR identity and candidate head. A PR does not implicitly start monitoring or grant deployment, merge-bypass, or cleanup authority.
 
-1. Recheck the PR's current head and target, local verification evidence, human approval, unresolved change requests, and base freshness. Honor any status checks and review requirements still configured in Gitea. Stop if the head moved, a requirement is unmet, or server settings conflict with the documented policy.
-2. Merge through Gitea with the repository's configured merge method. Never push directly to `main`, use an administrator bypass, or weaken branch protections to complete a task.
-3. Confirm Gitea reports the PR merged and record the resulting integration commit. Refresh the target branch only within the allowed scope. Do not assume a squash merge preserves feature commit IDs.
-4. Clean up only the owned feature branch and workspace after merge confirmation and explicit cleanup authority. Preserve unpublished edits and useful failure evidence first. Forgetting a workspace does not delete its files. Never force-remove a dirty workspace or run repository-wide rollback commands.
-
-Enforce blocked direct pushes, blocked force pushes, review requirements where applicable, and administrator restrictions in Gitea's branch protection settings. These instructions do not enforce server policy.
+Clean up only owned workspaces and branches within granted authority. Preserve unpublished edits and useful failure evidence. Never force-remove dirty workspaces or perform repository-wide rollback/cleanup.

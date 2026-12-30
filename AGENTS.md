@@ -2,7 +2,8 @@ style: before writing or reviewing `.hon` code, read [docs/style.md](docs/style.
 
 ## workflow routing (required)
 
-- Before changing project files or preparing a PR, read [the jj and Gitea PR workflow](.omp/skills/pr-workflow/SKILL.md).
+- Before changing project files, creating parallel tasks, landing on `main`, or preparing an optional PR, read [the parallel implementation and guarded delivery workflow](.omp/skills/pr-workflow/SKILL.md).
+- Before making a consequential product or design decision, read [the ADR convention](docs/adr/README.md). Product decisions belong exclusively to the user; implementation within approved scope does not require per-change human approval. Routine fixes restoring agreed behavior need no ADR.
 - For compiler CLI verification, read [verify-honey](.omp/skills/verify-honey/SKILL.md).
 - For changes to slice typing, lowering, checks, or pointer/length construction, read [verify-slice-bounds](.omp/skills/verify-slice-bounds/SKILL.md).
 

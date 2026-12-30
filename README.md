@@ -247,6 +247,14 @@ these checks cover the maintained sources, selected embedded programs, shared or
 
 the Zed adapter lives in `tooling/tree-sitter-honey/editors/zed`. select that directory with **Install Dev Extension** in Zed. its manifest pins a grammar revision in the Honey repository; update the pin after grammar changes.
 
+## development workflow
+
+product decisions, including syntax and semantics, belong exclusively to the project owner. agents may implement approved behavior and land independently reviewed, verified work autonomously; quality oversight is retrospective. optional PRs are not routine delivery gates.
+
+parallel tasks use separate jj workspaces, build outputs, and evidence. integration and publication to `main` are serialized and tied to the exact reviewed and verified candidate. see the [workflow guide](docs/workflow.md), [workflow policy](.omp/skills/pr-workflow/SKILL.md), and `python3 tooling/workflow.py --help` for the tooling interface.
+
+the [ADR convention](docs/adr/README.md) records consequential decisions and rationale in immutable entry folders. routine bug fixes restoring agreed behavior and refactors preserving contracts do not need new ADRs. product decisions must be made before implementation depends on them; internal implementation decisions can be recorded by agents within delegated scope.
+
 ## tests and compiler development
 
 ```sh
