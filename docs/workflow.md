@@ -60,7 +60,7 @@ Changes to verifier or plan policy require independent regression criteria. Do n
 
 Finalize a task-owned candidate through the runtime's selective-commit interface. Do not use raw Git commits to record project changes. Keep the candidate outside live working-copy revisions when publishing.
 
-If the runtime declines a native jj checkout, keep native editing isolated and materialize only the owned change into a separate Git handoff checkout of the accepted base. Use the selective-commit API there, then verify and publish its returned immutable commit from that repository. Do not fabricate a runtime handoff or include other work. Retain rejected candidates and their evidence locally; the accepted ADR files must enter `main` as completed records, not an earlier draft revision.
+If the runtime declines a native jj checkout, keep native editing isolated and materialize only the owned change into a separate Git handoff checkout of the accepted base. Use the selective-commit API there, then offer its returned immutable commit to central integration. Do not publish directly from the handoff repository. Do not fabricate a runtime handoff or include other work. Retain rejected candidates and their evidence locally; the accepted ADR files must enter `main` as completed records, not an earlier draft revision.
 
 Verification uses a private checkout and records exact candidate, base, tree, implementation author, trusted plan/tool identities, commands, outputs, statuses, and completion. The implementation author is distinct from the plan's policy author. For an already finalized candidate:
 
@@ -82,27 +82,67 @@ A fresh reviewer inspects the exact candidate against the acceptance criteria an
 
 Local evidence and review records are procedural gates, not tamper-proof attestations. A passing result says which properties were checked, not that every possible defect is absent.
 
+## prepare the exact integration
+
+Select the central default repository explicitly. `$LOCAL_BASE` is its exact last accepted local `main`; `$REMOTE` selects the actual publication target. A task clone's `origin` may only name its source clone.
+
+```sh
+"$PYTHON" tooling/workflow.py integrate --repo "$DEFAULT" --base "$LOCAL_BASE" \
+	--head "$TASK" "$CANDIDATE" --remote "$REMOTE" --branch main
+```
+
+Repeat `--head SOURCE FULL_ID` for each selected finalized feature. Zero heads are allowed only when observed remote `R` genuinely advances local `L`. The tool imports exact offers under retained refs into central jj history without snapshotting the source. It separates local `main` from tracking associations before observing imports. `main@origin` is remote observation, not acceptance.
+
+The candidate contains local `L`, observed remote `R`, and all offers. Redundant heads do not create gratuitous merges. An existing sufficient descendant is reused exactly; otherwise the tool combines outside the default checkout. Conflicts preserve tips and stop without a ready preparation.
+
+The JSON result contains `integration` (absolute prepared record path), `transaction`, `base`, `remote_base`, `candidate`, `tree`, ordered `parents`, canonical `lock`, and transaction `state` paths. Set `$PREPARED` to `integration`. The immutable record binds repository/default identity, target, offers, and exact revisions. Use the returned `lock` path for participating-writer handoff, not a separately chosen directory. It is the physical common Git metadata directory's `honey-workflow/lock`, shared across views. Transaction records live under `honey-workflow/transactions/<transaction>/`. There is no alternate state-directory option.
+
+Explicit `--git-only` supports a genuine plain-Git central default. It combines in owned private storage and later advances clean checked-out main with ordinary fast-forward promotion. It is rejected in jj workspaces. Missing jj never selects this mode implicitly; a linked feature workspace cannot impersonate the central default.
+
+## verify and review the integration
+
+Feature-only verification above is useful but cannot authorize publication. Verify the prepared exact integration with the trusted plan selected from accepted local `L` or external policy:
+
+```sh
+"$PYTHON" tooling/workflow.py verify --integration "$PREPARED" \
+	--implementation-author "$AUTHOR" --plan "$TRUSTED_PLAN" --evidence "$EVIDENCE"
+"$PYTHON" tooling/workflow.py review --evidence "$EVIDENCE" --review "$REVIEW" \
+	--reviewer "$REVIEWER" --scope-confirmed
+```
+
+Use `--plan-base-path PATH` instead of `--plan FILE` for an accepted-base plan. `--adr-tool FILE` selects an explicit trusted ADR checker where needed. Verifier upgrades also require independently established regression evidence and review with `--verifier-upgrade-reviewed`.
+
+Evidence and review bind the preparation digest and exact candidate, tree, parents, and base. Use the same retained `L`-selected trusted ADR checker against both accepted local `L` and published remote `R` when distinct. Both histories are frozen, including records accepted locally but not yet pushed. Check `recorded` against the actual intended UTC first-main date before preparation. Once promoted, date corrections require an append-only record or authorized resolution, never an amendment.
+
 ## land and reconcile
 
 ```sh
-"$PYTHON" tooling/workflow.py land --repo "$TASK" --evidence "$EVIDENCE" --review "$REVIEW" --remote "$REMOTE" --branch main --state-dir "$INTEGRATION_STATE"
-"$PYTHON" tooling/workflow.py status --repo "$TASK" --evidence "$EVIDENCE" --remote "$REMOTE" --branch main
+"$PYTHON" tooling/workflow.py land --integration "$PREPARED" --evidence "$EVIDENCE" --review "$REVIEW"
+"$PYTHON" tooling/workflow.py status --integration "$PREPARED"
 ```
 
-All participating landers use the same owned integration-state directory, separate from task checkouts. Its lock serializes publication, not feature implementation. Landing requires the exact matching review and successful verification, valid ADR history, approved scope, and a candidate incorporating current `main`.
+All participating default writers hand off exclusively through the canonical lock from activation through publication. Feature implementation and exact verification/review remain concurrent outside that lock. The lock does not exclude arbitrary editors, administrators, or other machines. Check-then-jj is not an atomic filesystem compare-and-swap.
 
-Set `$REMOTE` to the actual published integration remote. An isolated task's `origin` may point to a local source clone rather than the production server. Relative local remotes are interpreted against the task checkout, not the directory from which the workflow command was launched. Resolve Git's effective publication endpoint once, including configured URL rewrites, then use that exact endpoint for advertisement, fetch, publication, readback, status and recovery. Reapplying push-only rewrites must not separate where the command checks from where it publishes. Normal authentication and global transport settings remain in force. Selected named remotes with `uploadpack`, `receivepack`, `proxy`, `proxyAuthMethod`, `vcs`, `serverOption` or `mirror` overrides are rejected before publication; the literal binding must not silently discard configured behavior.
+Land passively checks stored default revision, workspace identity/staleness, operation state, live source bytes, executable modes, symlinks, missing files, nonignored untracked paths, and colocated Git HEAD/index/staged/unmerged state. Dirty, nonempty, conflicted, unrelated, stale, or unsupported sparse state refuses movement. An empty old default whose parent is an older ancestor of `L` may be migrated. Never stash, clean, reset, snapshot, or overwrite unowned work.
 
-The publication operation must enforce the expected old head atomically. An expected-head lease is a compare-and-swap condition, not authorization to rewrite history: candidate ancestry must independently establish a fast-forward before any update. Never force-push, use a forced refspec, weaken server protection, or blindly retry unexpected remote movement.
+Ignored build and tooling artifacts may remain when preflight proves they stay ignored and do not collide with either tracked checkout footprint, including file/directory, symlink, and filesystem aliases. Protect those paths without needlessly traversing or hashing their trees. Refuse collisions, ignore-policy exposure, or unproved preservation before movement. A successful jj checkout alone is insufficient: it can leave an ignored collision untouched, then snapshot those bytes on the next command. Never move or delete user artifacts to make the default pass.
 
-If another feature lands first, integrate it into the next candidate and rerun affected checks and review against the new identity. Old feature evidence alone does not establish combined behavior.
+Before changing the default, retain exact old revision `D` under a recovery bookmark. Precreate exact empty successor `S` of candidate `C` without a live workspace. Persist promotion intent and recheck the before-state. Use guarded normal jj editing to activate that exact `S`, not a metadata-only checkout or blanket stale update. Read back actual clean `S`, files, tree, index, and expected-old forward local bookmark movement `L` to `C`, including native Git export where needed. Record local promotion only after those observations.
 
-Read back the remote outcome. After interruption or uncertain publication, inspect status and actual remote state before retrying. Do not report a local success record as proof of publication, or publish a second time merely because the first process lost its acknowledgement. A renamed local repository remains the same target. Two resolved local targets are compared by their shared repository-directory object, not by overlapping locator strings; possible locator matches are fallback evidence only while selection is unavailable.
+Local `main` and the actual default now reflect the accepted integration before any push. Preserve unrelated workspaces and the original revision. Durable intent, receipt, and attempt records are separate and flushed before their external effects. Resume only exact recognized before/after states using persisted `S`; mixed states stop rather than inventing a replacement successor.
 
-If an observed head or its ancestry cannot be established, the result is `unknown`, not proof of non-integration. Preserve the attempt for reconciliation rather than treating an unavailable object as a definitive rejection.
+Under the same lock, recheck controls, evidence, review, both ADR histories, candidate, default, main, and target immediately before publication. Require independent fast-forward ancestry from actual remote `R`, an atomic expected-old lease, normal authentication/transport/server checks, and readback. A lease is not permission to rewrite history. Never use a forced refspec or bypass protections.
+
+The target is resolved once for observation, fetch, push, readback, and recovery, including Git URL rewrites. Relative selectors resolve from the bound repository. Named remote transport overrides that cannot be preserved are rejected, not silently discarded. Optional `land` or `status` `--remote SAME_TARGET_SELECTOR` supplies only a relocated selector for the same physical target or unchanged canonical endpoint. It cannot change destination.
+
+Inspect the separate flat `local` and `remote` classifications in `land` and `status` output, not a legacy `status` field. Local state can be `unpromoted`, `promoting`, `promoted`, `changed`, or `unknown`; remote state retains `current`, `integrated`, `missing`, `stale`, or `unknown` as applicable. Output also identifies actual remote `head`, `endpoint`, `ref`, `candidate`, `integration`, `transaction`, and observed `local_main`. `attempt` and `promotion` identify retained records or are null; `returncode` is the actual send outcome or null. `externally_present` is a separate boolean: inclusion observed without a prior local receipt is not retroactive proof of local-first publication. A fresh reviewed local adoption retains that provenance without sending anything. These facts are not interchangeable with successful delivery.
+
+After interruption, reconcile actual state before any send. An unknown attempt blocks another send to the same target/ref while the remote is the old expected head or unobservable. Candidate or proven descendant reconciles without resend. A definite known rejection permits a fresh explicit attempt after full revalidation and unchanged `R`; a nonzero process exit alone is not definite rejection. A different known remote head fences the old expected-head attempt and requires new integration, verification, and review. It does not prove that the old transport never ran.
+
+Preserve accepted local `C` after remote rejection or uncertainty. Base the next integration on `C` and the newly observed remote, never roll local main back to satisfy an old equality. Conflicting sealed ADR histories stop. Retain failed artifacts and refs.
 
 ## infrastructure boundaries
 
 PRs remain optional. Actions and mandatory server-side checks remain deferred; do not activate them or weaken existing remote protections as a side effect of this tooling. Local serialization does not prevent administrators or other machines from writing. Actual server enforcement must be established separately.
 
-See [the workflow policy](../.omp/skills/pr-workflow/SKILL.md) and [ADR 0003](adr/0003/README.md) for the adopted authority and delivery decision. This guide describes intended use; report actual checks and unexercised scope for each run.
+See [the workflow policy](../.omp/skills/pr-workflow/SKILL.md) and [ADR 0005](adr/0005/README.md) for the adopted authority and delivery decision. This guide describes intended use; report actual checks and unexercised scope for each run.

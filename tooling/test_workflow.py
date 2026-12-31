@@ -117,6 +117,9 @@ class WorkflowCLI(unittest.TestCase):
         self.plan = self.root / "plan.json"
         self.write_plan()
         self.number = 0
+        self.central = self.root / "central"
+        self.run_command("git", "clone", "-q", self.seed, self.central)
+        self.integrations = {}
 
     def run_command(self, *argv, input=None, good=True, cwd=None, timeout=30):
         result = subprocess.run([str(x) for x in argv], input=input, text=True, cwd=cwd,
@@ -225,10 +228,83 @@ class WorkflowCLI(unittest.TestCase):
                           "--reviewer", reviewer, "--scope-confirmed", *extra, good=good)
         return review, result
 
-    def land(self, evidence, review, *, repo=None, remote=None, good=True, cwd=None):
-        return self.cli("land", "--repo", repo or self.seed, "--evidence", evidence,
-                        "--review", review, "--remote", remote or self.remote,
-                        "--state-dir", self.root / "integration", good=good, cwd=cwd)
+    def prepare(self, candidate, *, repo=None, remote=None, base=None):
+        source = repo or self.seed
+        base = base or self.base
+        if not (self.central / ".jj").exists():
+            # Fixture setup explicitly installs accepted baseline changes; feature
+            # recording never writes this default checkout.
+            env = self.env.copy()
+            for name in tuple(self.env):
+                if name.startswith("GIT_") and not name.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_")):
+                    self.env.pop(name)
+            try:
+                current = self.run_command("git", "-C", self.central, "rev-parse", "HEAD").stdout.strip()
+                if current != base:
+                    self.run_command("git", "-C", self.central, "fetch", "--no-tags", source, base)
+                    ancestor = self.run_command("git", "-C", self.central, "merge-base",
+                                                "--is-ancestor", current, base, good=False)
+                    if ancestor.returncode == 0:
+                        self.run_command("git", "-C", self.central, "merge", "--ff-only", base)
+            finally:
+                self.env = env
+        args = ["integrate", "--repo", self.central, "--base", base, "--remote", remote or self.remote,
+                "--head", source, candidate]
+        if not (self.central / ".jj").exists():
+            args.append("--git-only")
+        return json.loads(self.cli(*args).stdout)
+
+    def delivery_verify(self, candidate=None, *, repo=None, good=True, plan=None, finalize=False,
+                        extra=(), remote=None, base=None):
+        source = repo or self.seed
+        if finalize:
+            self.run_command("jj", "-R", source, "new", "-m", "fixture finalized feature")
+            candidate = self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", source,
+                                         "log", "-r", "@-", "--no-graph", "-T", "commit_id").stdout.strip()
+        prepared = self.prepare(candidate, repo=source, remote=remote, base=base)
+        self.number += 1
+        evidence = self.root / f"evidence-{self.number}"
+        self.integrations[str(evidence)] = prepared
+        result = self.cli("verify", "--integration", prepared["integration"],
+                          "--implementation-author", "builder", "--evidence", evidence,
+                          *(plan or ["--plan", self.plan]), *extra, good=False)
+        if good and result.returncode:
+            self.fail(result.stdout + result.stderr + "\\n".join(
+                path.read_text(errors="replace") for path in evidence.glob("*.stderr")))
+        return evidence, result
+
+    def land(self, evidence, review, *, remote=None, good=True, cwd=None):
+        prepared = self.integrations[str(evidence)]
+        args = ["land", "--integration", prepared["integration"], "--evidence", evidence, "--review", review]
+        if remote is not None:
+            args += ["--remote", remote]
+        return self.cli(*args, good=good, cwd=cwd)
+
+    def observe(self, evidence, *, remote=None, good=True, cwd=None):
+        args = ["status", "--integration", self.integrations[str(evidence)]["integration"]]
+        if remote is not None:
+            args += ["--remote", remote]
+        return self.cli(*args, good=good, cwd=cwd)
+
+    def attempts(self):
+        gitdir = (Path(self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", self.central,
+                                       "git", "root").stdout.strip())
+                  if (self.central / ".jj").exists() else self.central / ".git")
+        return sorted((gitdir / "honey-workflow/transactions").glob("*/attempts/*.json"),
+                      key=lambda path: path.stat().st_mtime_ns)
+
+    def jj_oid(self, repo, expression):
+        return self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", repo,
+                                "log", "-r", expression, "--no-graph", "-T", "commit_id").stdout.strip()
+
+    def candidate_from(self, parent):
+        (self.seed / "feature.txt").write_text("feature\n")
+        return self.record(self.seed, parent, "candidate")
+
+    def native_central(self, *, colocated=False):
+        self.central = self.root / ("colocated-central" if colocated else "native-central")
+        self.run_command("jj", "git", "clone", "--colocate" if colocated else "--no-colocate",
+                         self.remote, self.central)
 
     def head(self):
         return self.run_command("git", "--git-dir", self.remote, "rev-parse", "refs/heads/main").stdout.strip()
@@ -255,7 +331,7 @@ class WorkflowCLI(unittest.TestCase):
             task = self.root / "contaminated-task"
             self.cli("workspace", "--repo", self.seed, "--base", self.base, "--task-dir", task)
             self.assertEqual((task / "source/README.md").read_text(), "Fixture base\n")
-            evidence, _ = self.verify(candidate)
+            evidence, _ = self.delivery_verify(candidate)
             record = json.loads((evidence / "evidence.json").read_text())
             self.assertEqual(record["candidate"], candidate)
             self.assertEqual(record["base"], self.base)
@@ -281,7 +357,7 @@ class WorkflowCLI(unittest.TestCase):
         replacement_base = self.record(self.seed, None, "replacement base policy")
         self.run_command("git", "-C", self.seed, "replace", candidate, replacement)
         self.run_command("git", "-C", self.seed, "replace", self.base, replacement_base)
-        evidence, _ = self.verify(candidate, plan=["--plan-base-path", "base-plan.json"])
+        evidence, _ = self.delivery_verify(candidate, plan=["--plan-base-path", "base-plan.json"])
         record = json.loads((evidence / "evidence.json").read_text())
         self.assertEqual(record["tree"], tree)
         self.assertEqual((evidence / "candidate/feature.txt").read_text(), "feature\n")
@@ -297,26 +373,24 @@ class WorkflowCLI(unittest.TestCase):
 
     def test_git_transport_environment_is_preserved_for_real_local_publication(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
         transport = self.root / "fixture-ssh"
-        transport.write_text("#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c \"$command\"\n")
+        transport.write_text('#!/bin/sh\nfor argument do command=$argument; done\nexec /bin/sh -c "$command"\n')
         transport.chmod(0o755)
         self.env.update(GIT_SSH_COMMAND=str(transport), GIT_SSH_VARIANT="ssh")
-        result = self.cli("land", "--repo", self.seed, "--evidence", evidence, "--review", review,
-                          "--remote", f"ssh://fixture.invalid{self.remote}",
-                          "--state-dir", self.root / "integration")
-        self.assertEqual(json.loads(result.stdout)["status"], "current")
+        url = f"ssh://fixture.invalid{self.remote}"
+        evidence, _ = self.delivery_verify(candidate, remote=url)
+        review, _ = self.review(evidence)
+        result = json.loads(self.land(evidence, review).stdout)
+        self.assertEqual((result["local"], result["remote"], result["head"]), ("promoted", "current", candidate))
         self.assertEqual(self.head(), candidate)
-        scp = f"fixture.invalid:{self.remote}"
-        status = json.loads(self.cli("status", "--repo", self.seed, "--evidence", evidence,
-                                     "--remote", scp).stdout)
-        self.assertEqual((status["status"], status["remote"], status["head"]), ("current", scp, candidate))
+        observed = json.loads(self.observe(evidence).stdout)
+        self.assertEqual((observed["endpoint"], observed["remote"]), (url, "current"))
+        self.assertNotEqual(self.observe(evidence, remote=f"fixture.invalid:{self.remote}", good=False).returncode, 0)
 
     def test_legacy_grafts_cannot_change_original_candidate_ancestry(self):
         candidate = self.candidate()
         (self.seed / ".git/info/grafts").write_text(candidate + "\n")
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
         self.land(evidence, review)
         self.assertEqual(self.head(), candidate)
@@ -473,7 +547,7 @@ class WorkflowCLI(unittest.TestCase):
                     {"name": "selected interpreter", "argv": ["/usr/bin/env", "-P", str(python.parent),
                                                              python.name, "-c", script],
                      "cwd": "tooling", "timeout": 2, "cases": {"pattern": r"cases=(\d+)", "minimum": 2}}])
-                evidence, _ = self.verify(candidate)
+                evidence, _ = self.delivery_verify(candidate)
                 raw = (evidence / "evidence.json").read_text()
                 self.assertNotIn(self.env["WORKFLOW_PRIVATE_TEST_SECRET"], raw)
                 record = json.loads(raw)
@@ -757,7 +831,7 @@ class WorkflowCLI(unittest.TestCase):
     def test_policy_author_may_review_but_implementation_author_cannot(self):
         candidate = self.candidate()
         self.write_plan(author="policy-author")
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         self.assertNotEqual(self.review(evidence, reviewer="builder", good=False)[1].returncode, 0)
         review, _ = self.review(evidence, reviewer="policy-author")
         self.assertEqual(json.loads(review.read_text())["implementation_author"], "builder")
@@ -869,7 +943,7 @@ class WorkflowCLI(unittest.TestCase):
                 if role == "argument":
                     plan["checks"][0]["argv"] = [sys.executable, str(lookup)]
                 self.plan.write_text(json.dumps(plan))
-                evidence, _ = self.verify(candidate)
+                evidence, _ = self.delivery_verify(candidate)
                 review, _ = self.review(evidence)
                 alias.unlink()
                 alias.symlink_to(replacement / "inside", target_is_directory=True)
@@ -938,7 +1012,7 @@ class WorkflowCLI(unittest.TestCase):
                 (replacement / "consumer").write_bytes((original / "consumer").read_bytes())
                 plan["checks"][0]["argv"] = argv
                 self.plan.write_text(json.dumps(plan))
-                evidence, _ = self.verify(candidate)
+                evidence, _ = self.delivery_verify(candidate)
                 record = json.loads((evidence / "evidence.json").read_text())
                 tool = record["checks"][-1]["tool"]
                 if mode == "env-path":
@@ -1013,7 +1087,7 @@ class WorkflowCLI(unittest.TestCase):
                 plan = self.write_plan()
                 plan["checks"][0]["argv"] = argv
                 self.plan.write_text(json.dumps(plan))
-                evidence, _ = self.verify(candidate)
+                evidence, _ = self.delivery_verify(candidate)
                 record = json.loads((evidence / "evidence.json").read_text())
                 tool = record["checks"][-1]["tool"]
                 if argv[0] == "/usr/bin/env":
@@ -1081,6 +1155,7 @@ class WorkflowCLI(unittest.TestCase):
         plan = self.write_plan(inputs=[str(ADR)])
         plan["checks"][0]["argv"] = ["/usr/bin/env", sys.executable, "-E", *plan["checks"][0]["argv"][1:]]
         self.plan.write_text(json.dumps(plan))
+        prepared = self.prepare(candidate)
         self.env.update(PYTHONHOME=str(self.seed), PYTHONPATH=str(self.seed),
                         PYTHONSTARTUP=str(self.seed / "startup.py"))
         evidence = self.root / "isolated-evidence"
@@ -1105,8 +1180,8 @@ class WorkflowCLI(unittest.TestCase):
             runpy.run_path({str(ADR)!r}, run_name="__main__")
             """))
         result = self.run_command(
-            sys.executable, "-I", CLI, "verify", "--repo", self.seed, "--base", self.base,
-            "--candidate", candidate, "--implementation-author", "builder",
+            sys.executable, "-I", CLI, "verify", "--integration", prepared["integration"],
+            "--implementation-author", "builder",
             "--plan", self.plan, "--adr-tool", bootstrap, "--evidence", evidence)
         self.assertEqual(json.loads(result.stdout)["status"], "ready")
         self.assertFalse(marker.exists(), "judge imported caller/candidate startup hooks")
@@ -1119,9 +1194,10 @@ class WorkflowCLI(unittest.TestCase):
         landing_home = self.root / "landing-home"
         landing_home.mkdir()
         self.env.update({key: str(landing_home if key == "HOME" else landing_home / key) for key in expected})
+        self.integrations[str(evidence)] = prepared
         review, _ = self.review(evidence)
         result = self.land(evidence, review)
-        self.assertEqual(json.loads(result.stdout)["adr_stdout"], checked)
+        self.assertEqual(json.loads(result.stdout)["remote"], "current")
         self.assertEqual(self.head(), candidate)
 
     def test_virtualenv_interpreter_selection_and_retargeted_invocation_are_preserved(self):
@@ -1138,7 +1214,7 @@ class WorkflowCLI(unittest.TestCase):
             "assert dependency.value == 'selected environment'; print('cases=2')")
         plan["checks"][0]["argv"][0] = str(python)
         self.plan.write_text(json.dumps(plan))
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         record = json.loads((evidence / "evidence.json").read_text())
         self.assertEqual(record["checks"][-1]["argv"][0], str(python))
         self.assertEqual(record["checks"][-1]["tool"]["path"], str(python.resolve()))
@@ -1208,7 +1284,7 @@ class WorkflowCLI(unittest.TestCase):
         plan["checks"][0]["argv"] = ["/usr/bin/env", "python3", "-c", script]
         self.env["PATH"] = str(invocation_root / "bin") + os.pathsep + self.env["PATH"]
         self.plan.write_text(json.dumps(plan))
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         record = json.loads((evidence / "evidence.json").read_text())
         tool = record["checks"][-1]["tool"]["indirect"][0]
         self.assertEqual(record["checks"][-1]["cases"], [4])
@@ -1368,7 +1444,7 @@ class WorkflowCLI(unittest.TestCase):
                     plan = self.write_plan(body)
                     plan["inputs"] = [str(alias / "value")]
                 self.plan.write_text(json.dumps(plan))
-                evidence, _ = self.verify(candidate)
+                evidence, _ = self.delivery_verify(candidate)
                 review, _ = self.review(evidence)
                 alias.unlink()
                 alias.symlink_to(replacement, target_is_directory=role == "input")
@@ -1447,7 +1523,7 @@ class WorkflowCLI(unittest.TestCase):
         plan = self.write_plan(inputs=[str(lookup)])
         plan["checks"][0].update(argv=[sys.executable, str(lookup)], cases={"pattern": r"cases=(\d+)", "minimum": 4})
         self.plan.write_text(json.dumps(plan))
-        evidence, _ = self.verify(candidate, extra=["--adr-tool", bootstrap])
+        evidence, _ = self.delivery_verify(candidate, extra=["--adr-tool", bootstrap])
         self.assertEqual((evidence / "1.stdout").read_text(), "cases=4\n")
         review, _ = self.review(evidence)
         self.assertEqual((repo / "feature.txt").read_text(), "feature\n")
@@ -1469,8 +1545,6 @@ class WorkflowCLI(unittest.TestCase):
                 ("workspace", "--repo", self.seed, "--base", self.base, "--task-dir", destinations[0]),
                 ("verify", "--repo", self.seed, "--base", self.base, "--candidate", candidate,
                  "--plan", self.plan, "--implementation-author", "builder", "--evidence", destinations[1]),
-                ("land", "--repo", self.seed, "--evidence", self.root / "unused-evidence",
-                 "--review", self.root / "unused-review", "--remote", self.remote, "--state-dir", destinations[2]),
             )
             for args in commands:
                 with self.subTest(command=args[0]):
@@ -1517,15 +1591,17 @@ class WorkflowCLI(unittest.TestCase):
         plan = self.write_plan()
         plan["checks"][0].update(argv=[sys.executable, str(harness)], timeout=4)
         self.plan.write_text(json.dumps(plan))
-        result = self.cli("verify", "--repo", self.seed, "--base", self.base, "--candidate", candidate,
+        prepared = self.prepare(candidate)
+        self.integrations[str(evidence)] = prepared
+        result = self.cli("verify", "--integration", prepared["integration"],
                           "--plan", self.plan, "--implementation-author", "builder", "--evidence", evidence,
                           good=False)
         if result.returncode:
             self.fail(result.stderr + "\n" + "\n".join(path.read_text() for path in evidence.glob("*.stderr")))
         self.assertEqual((evidence / "1.stdout").read_text(), "cases=2\n")
         review, _ = self.review(evidence)
-        self.cli("land", "--repo", self.seed, "--evidence", evidence, "--review", review,
-                 "--remote", self.remote, "--state-dir", state)
+        self.land(evidence, review)
+        self.assertEqual(Path(prepared["lock"]), self.central.resolve() / ".git/honey-workflow/lock")
         self.assertEqual(self.head(), candidate)
 
     def test_python_directory_bundle_is_admitted_as_code_only_at_the_script_operand(self):
@@ -1542,7 +1618,7 @@ class WorkflowCLI(unittest.TestCase):
         plan = self.write_plan()
         plan["checks"][0]["argv"] = [sys.executable, "-BWignore", "--", "{candidate}/judge"]
         self.plan.write_text(json.dumps(plan))
-        evidence, result = self.verify(candidate, good=False)
+        evidence, result = self.delivery_verify(candidate, good=False)
         self.assertIn("trusted admission harness", result.stderr)
         self.assertFalse(marker.exists())
         self.assertEqual((evidence / "1.stdout").read_text(), "")
@@ -1586,7 +1662,7 @@ class WorkflowCLI(unittest.TestCase):
         ]
         self.write_plan(checks=[{"name": name, "argv": argv, "timeout": 4,
                                  "cases": {"pattern": r"cases=(\d+)", "minimum": 1}} for name, argv in checks])
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         self.assertEqual((evidence / "1.stdout").read_text(), "cases=2\n")
         self.assertEqual((evidence / "2.stdout").read_text(), "cases=1\n")
         for directory in (data, evidence / "scratch", evidence / "build"):
@@ -1653,7 +1729,7 @@ class WorkflowCLI(unittest.TestCase):
                     {"name": name, "argv": [str(program)], "timeout": 3,
                      "cases": {"pattern": r"cases=(\d+)", "minimum": 1}}
                     for name, program in (("kernel argv", printf), ("kernel interpreter", judge))])
-                evidence, _ = self.verify(candidate)
+                evidence, _ = self.delivery_verify(candidate)
                 self.assertIn('<cases=1><"two><words">', (evidence / "1.stdout").read_text())
                 self.assertEqual((evidence / "2.stdout").read_text(), "cases=2\n")
                 review, _ = self.review(evidence)
@@ -1763,6 +1839,7 @@ class WorkflowCLI(unittest.TestCase):
         self.assertEqual((evidence / "1.stdout").read_text(), "cases=1\n")
 
     def test_control_tools_are_bound_protected_and_reused_across_verification_and_publication(self):
+        self.native_central()
         source = self.root / "native"
         self.run_command("jj", "git", "clone", "--no-colocate", self.remote, source)
         (source / "feature.txt").write_text("feature\n")
@@ -1797,7 +1874,7 @@ class WorkflowCLI(unittest.TestCase):
                     raise AssertionError("selected control tool was writable")
             print("cases=2")
             """), inputs=[str(ADR)])
-        evidence, _ = self.verify(repo=source, finalize=True, extra=["--adr-tool", bootstrap])
+        evidence, _ = self.delivery_verify(repo=source, finalize=True, extra=["--adr-tool", bootstrap])
         record = json.loads((evidence / "evidence.json").read_text())
         self.assertEqual((evidence / "1.stdout").read_text(), "cases=2\n")
         for tool in (git, jj):
@@ -1822,10 +1899,10 @@ class WorkflowCLI(unittest.TestCase):
         review, _ = self.review(evidence)
         original = jj.read_bytes()
         jj.write_bytes(original + b"\n# changed without changing version\n")
-        self.assertIn("toolchain identity changed", self.land(evidence, review, repo=source, good=False).stderr)
+        self.assertIn("toolchain identity changed", self.land(evidence, review, good=False).stderr)
         self.assertEqual(self.head(), self.base)
         jj.write_bytes(original)
-        self.land(evidence, review, repo=source)
+        self.land(evidence, review)
         self.assertFalse(marker.exists())
         self.assertEqual(self.head(), record["candidate"])
         self.assertIn("jj: -R", log.read_text())
@@ -1851,10 +1928,15 @@ class WorkflowCLI(unittest.TestCase):
         evidence, _ = self.verify(candidate)
         self.assertNotIn("jj", json.loads((evidence / "evidence.json").read_text())["control_tools"])
         self.assertFalse(marker.exists())
+        evidence, _ = self.delivery_verify(candidate)
+        review, _ = self.review(evidence)
+        self.land(evidence, review)
+        self.assertEqual(self.head(), candidate)
+        self.assertFalse(marker.exists())
 
     def test_existing_ready_and_failed_evidence_retries_preserve_prior_runs_and_review(self):
         candidate = self.candidate()
-        ready, _ = self.verify(candidate)
+        ready, _ = self.delivery_verify(candidate)
         review, _ = self.review(ready)
         ready_record = (ready / "evidence.json").read_bytes()
         ready_outputs = {path.name: path.read_bytes() for path in ready.iterdir()
@@ -2043,7 +2125,7 @@ class WorkflowCLI(unittest.TestCase):
     def test_failed_evidence_cannot_reach_publication(self):
         candidate = self.candidate()
         self.write_plan("print('cases=1'); raise SystemExit(7)")
-        evidence, _ = self.verify(candidate, good=False)
+        evidence, _ = self.delivery_verify(candidate, good=False)
         result = self.land(evidence, self.root / "missing-review.json", good=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("evidence is incomplete or failed", result.stderr)
@@ -2069,50 +2151,39 @@ class WorkflowCLI(unittest.TestCase):
             self.assertEqual(json.loads((evidence / "evidence.json").read_text())["status"], "failed")
 
     def test_two_parallel_jj_tasks_and_second_requires_reintegration(self):
-        self.run_command("jj", "git", "init", "--colocate", self.seed)
-        original = self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", self.seed,
-                                    "log", "-r", "@", "--no-graph", "-T", "commit_id").stdout
-        (self.seed / "unowned.txt").write_text("do not snapshot me\n")
+        self.native_central(colocated=True)
+        old = self.jj_oid(self.central, "@")
         tasks = [self.root / name for name in ("task-a", "task-b")]
-        processes = [subprocess.Popen([sys.executable, str(CLI), "workspace", "--repo", str(self.seed),
-                                      "--base", self.base, "--task-dir", str(task)], env=self.env,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for task in tasks]
-        for process in processes:
-            stdout, stderr = process.communicate(timeout=20)
-            self.assertEqual(process.returncode, 0, stdout + stderr)
-        after = self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", self.seed,
-                                 "log", "-r", "@", "--no-graph", "-T", "commit_id").stdout
-        self.assertEqual(after, original)
-        self.assertEqual((self.seed / "unowned.txt").read_text(), "do not snapshot me\n")
         for index, task in enumerate(tasks):
-            (task / "source" / "feature.txt").write_text("feature\n")
-            (task / "source" / f"task-{index}.txt").write_text(str(index))
-            (task / "build" / "same-name").write_text(str(index))
-        self.assertFalse((tasks[1] / "source" / "task-0.txt").exists())
-        self.assertFalse((tasks[0] / "source" / "task-1.txt").exists())
-        self.assertEqual([(task / "build/same-name").read_text() for task in tasks], ["0", "1"])
-        evidence = [self.verify(repo=task / "source", finalize=True)[0] for task in tasks]
-        reviews = [self.review(item)[0] for item in evidence]
-        first = json.loads((evidence[0] / "evidence.json").read_text())["candidate"]
-        self.land(evidence[0], reviews[0], repo=tasks[0] / "source")
-        self.assertEqual(self.head(), first)
-        self.land(evidence[1], reviews[1], repo=tasks[1] / "source", good=False)
-        self.assertEqual(self.head(), first)
-        second = json.loads((evidence[1] / "evidence.json").read_text())["candidate"]
-        source = tasks[1] / "source"
-        self.run_command("git", "-C", source, "fetch", self.remote, "main:refs/remotes/integration/main")
-        self.run_command("jj", "-R", source, "git", "import")
-        self.run_command("jj", "-R", source, "rebase", "-s", second, "-o", first)
-        integrated = self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", source,
-                                      "log", "-r", "@-", "--no-graph", "-T", "commit_id").stdout.strip()
-        self.base = first
-        combined, _ = self.verify(integrated, repo=source)
-        combined_review, _ = self.review(combined)
-        self.land(combined, combined_review, repo=source)
-        self.assertEqual(self.head(), integrated)
-        contents = self.run_command("git", "--git-dir", self.remote, "ls-tree", "--name-only", integrated).stdout
-        self.assertIn("task-0.txt", contents)
-        self.assertIn("task-1.txt", contents)
+            self.cli("workspace", "--repo", self.central, "--base", self.base, "--task-dir", task)
+            (task / "source/feature.txt").write_text("feature\n")
+            (task / f"source/task-{index}.txt").write_text(str(index))
+            for area in ("build", "scratch"):
+                (task / area / "same-name").write_text(str(index))
+        heads = []
+        for task in tasks:
+            evidence, _ = self.verify(repo=task / "source", finalize=True)
+            heads.append(json.loads((evidence / "evidence.json").read_text())["candidate"])
+        first, _ = self.delivery_verify(heads[0], repo=tasks[0] / "source")
+        second, _ = self.delivery_verify(heads[1], repo=tasks[1] / "source")
+        first_review, _ = self.review(first)
+        second_review, _ = self.review(second)
+        self.assertEqual(self.jj_oid(self.central, "@"), old)
+        for head in heads:
+            self.assertEqual(self.jj_oid(self.central, head), head)
+        self.land(first, first_review)
+        self.assertNotEqual(self.land(second, second_review, good=False).returncode, 0)
+        combined, _ = self.delivery_verify(heads[1], repo=tasks[1] / "source", base=heads[0])
+        record = json.loads((combined / "evidence.json").read_text())
+        self.assertEqual(set(record["parents"]), set(heads))
+        review, _ = self.review(combined)
+        self.land(combined, review)
+        self.assertEqual(self.head(), record["candidate"])
+        for index, task in enumerate(tasks):
+            self.assertEqual((self.central / f"task-{index}.txt").read_text(), str(index))
+            self.assertEqual((task / "build/same-name").read_text(), str(index))
+            self.assertFalse((task / f"source/task-{1-index}.txt").exists())
+        self.assertEqual(self.jj_oid(self.central, f'honey/recovery/{old}'), old)
 
     def test_native_jj_source_is_cloned_without_snapshotting_and_live_head_rejected(self):
         native = self.root / "native"
@@ -2170,62 +2241,35 @@ class WorkflowCLI(unittest.TestCase):
 
     def test_observed_remote_oid_disappearance_preserves_unknown_status_and_initial_landing(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
+        url, control, receives = self.moving_ref_transport()
+        evidence, _ = self.delivery_verify(candidate, remote=url)
         review, _ = self.review(evidence)
         writer = self.root / "remote-writer"
         self.run_command("git", "clone", "-q", self.seed, writer)
         (writer / "remote-only.txt").write_text("advertised then replaced\n")
         observed = self.record(writer, candidate, "remote-only observed descendant")
         self.run_command("git", "-C", writer, "push", self.remote, f"{observed}:refs/heads/main")
-        self.assertNotEqual(self.run_command("git", "-C", self.seed, "cat-file", "-e", observed, good=False).returncode, 0)
-        url, control, receives = self.moving_ref_transport()
         control.write_text(json.dumps({"observed": observed, "replacement": candidate}))
-        result = self.cli("status", "--repo", self.seed, "--evidence", evidence, "--remote", url)
-        status = json.loads(result.stdout)
-        self.assertEqual(status["status"], "unknown")
-        self.assertEqual(status["head"], observed)
+        status = json.loads(self.observe(evidence).stdout)
+        self.assertEqual((status["remote"], status["head"], status["local"]), ("unknown", observed, "unpromoted"))
         self.assertIn("cannot determine commit ancestry", status["error"])
         self.assertFalse(control.exists())
-        missing = self.run_command("git", "-C", self.seed, "merge-base", "--is-ancestor",
-                                   candidate, observed, good=False)
-        self.assertGreater(missing.returncode, 1)
-        self.assertEqual(self.head(), candidate)
-
-        self.run_command("git", "--git-dir", self.remote, "update-ref", "refs/heads/main", self.base, candidate)
-        status = json.loads(self.cli("status", "--repo", self.seed, "--evidence", evidence, "--remote", url).stdout)
-        self.assertEqual(status["status"], "not-integrated")
-        self.assertEqual(self.run_command("git", "-C", self.seed, "merge-base", "--is-ancestor",
-                                         candidate, self.base, good=False).returncode, 1)
-        self.run_command("git", "--git-dir", self.remote, "update-ref", "refs/heads/main", observed, self.base)
-        status = json.loads(self.cli("status", "--repo", self.seed, "--evidence", evidence, "--remote", url).stdout)
-        self.assertEqual(status["status"], "integrated")
-        self.assertEqual(status["head"], observed)
-        self.assertEqual(self.run_command("git", "-C", self.seed, "merge-base", "--is-ancestor",
-                                         candidate, observed).returncode, 0)
-
-        (writer / "remote-only.txt").write_text("second disappearing observation\n")
-        next_observed = self.record(writer, observed, "next remote-only observed descendant")
-        self.run_command("git", "-C", writer, "push", self.remote, f"{next_observed}:refs/heads/main")
-        control.write_text(json.dumps({"observed": next_observed, "replacement": candidate}))
-        result = self.cli("land", "--repo", self.seed, "--evidence", evidence, "--review", review,
-                          "--remote", url, "--state-dir", self.root / "integration", good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("landing unknown", result.stderr)
-        transactions = [json.loads(path.read_text()) for path in (self.root / "integration").glob("*.json")]
-        self.assertEqual(len(transactions), 1)
-        self.assertEqual(transactions[0]["status"], "unknown")
-        self.assertEqual(transactions[0]["observed"], next_observed)
-        self.assertNotIn("argv", transactions[0])
         self.assertFalse(receives.exists())
         self.assertEqual(self.head(), candidate)
-        recovered = self.cli("land", "--repo", self.seed, "--evidence", evidence, "--review", review,
-                             "--remote", url, "--state-dir", self.root / "integration")
-        self.assertEqual(json.loads(recovered.stdout)["status"], "current")
+        self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+        self.assertEqual(json.loads(self.observe(evidence).stdout)["local"], "unpromoted")
+        evidence, _ = self.delivery_verify(candidate, remote=url)
+        review, _ = self.review(evidence)
+        result = json.loads(self.land(evidence, review).stdout)
+        self.assertEqual((result["local"], result["remote"]), ("promoted", "current"))
+        self.assertTrue(result["externally_present"])
+        self.assertTrue(json.loads(self.observe(evidence).stdout)["externally_present"])
         self.assertFalse(receives.exists())
 
     def test_post_push_observed_oid_disappearance_stays_unknown_and_recovery_never_republishes(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
+        url, control, receives = self.moving_ref_transport()
+        evidence, _ = self.delivery_verify(candidate, remote=url)
         review, _ = self.review(evidence)
         writer = self.root / "post-receive-writer"
         self.run_command("git", "clone", "-q", self.seed, writer)
@@ -2237,102 +2281,59 @@ class WorkflowCLI(unittest.TestCase):
         hook.write_text(f"#!/bin/sh\necho received >> '{count}'\n"
                         f"git --git-dir='{self.remote}' update-ref refs/heads/main {observed} {candidate}\n")
         hook.chmod(0o755)
-        url, control, receives = self.moving_ref_transport()
         control.write_text(json.dumps({"observed": observed, "replacement": candidate, "after_receive": True}))
-        result = self.cli("land", "--repo", self.seed, "--evidence", evidence, "--review", review,
-                          "--remote", url, "--state-dir", self.root / "integration", good=False)
-        self.assertNotEqual(result.returncode, 0)
+        result = self.land(evidence, review, good=False)
         self.assertIn("landing unknown", result.stderr)
-        transactions = [json.loads(path.read_text()) for path in (self.root / "integration").glob("*.json")]
-        self.assertEqual(len(transactions), 1)
-        first = transactions[0]
-        self.assertEqual(first["status"], "unknown")
-        self.assertEqual(first["returncode"], 0)
-        self.assertEqual(first["readback"], observed)
-        self.assertIn("cannot determine commit ancestry", first["error"])
-        self.assertGreater(self.run_command("git", "-C", self.seed, "merge-base", "--is-ancestor",
-                                           candidate, observed, good=False).returncode, 1)
+        attempt = json.loads(self.attempts()[-1].read_text())
+        self.assertEqual((attempt["status"], attempt["head_after"], attempt["returncode"]), ("unknown", observed, 0))
         self.assertEqual(self.head(), candidate)
         self.assertEqual(count.read_text().splitlines(), ["received"])
         self.assertEqual(receives.read_text().splitlines(), ["receive"])
-
         hook.unlink()
-        (writer / "remote-only.txt").write_text("recovery observation\n")
-        next_observed = self.record(writer, observed, "remote-only recovery descendant")
-        self.run_command("git", "-C", writer, "push", self.remote, f"{next_observed}:refs/heads/object-pool")
-        self.run_command("git", "--git-dir", self.remote, "update-ref", "refs/heads/main", next_observed, candidate)
-        control.write_text(json.dumps({"observed": next_observed, "replacement": candidate}))
-        result = self.cli("land", "--repo", self.seed, "--evidence", evidence, "--review", review,
-                          "--remote", url, "--state-dir", self.root / "integration", good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("landing unknown", result.stderr)
-        transactions = [json.loads(path.read_text()) for path in (self.root / "integration").glob("*.json")]
-        self.assertEqual(len(transactions), 2)
-        self.assertTrue(all(transaction["status"] == "unknown" for transaction in transactions))
-        self.assertEqual(count.read_text().splitlines(), ["received"])
-        self.assertEqual(receives.read_text().splitlines(), ["receive"])
-        recovered = self.cli("land", "--repo", self.seed, "--evidence", evidence, "--review", review,
-                             "--remote", url, "--state-dir", self.root / "integration")
-        self.assertEqual(json.loads(recovered.stdout)["status"], "current")
-        status = self.cli("status", "--repo", self.seed, "--evidence", evidence, "--remote", url)
-        self.assertEqual(json.loads(status.stdout)["status"], "current")
+        result = json.loads(self.land(evidence, review).stdout)
+        self.assertEqual(result["remote"], "current")
         self.assertEqual(count.read_text().splitlines(), ["received"])
         self.assertEqual(receives.read_text().splitlines(), ["receive"])
 
     def test_publication_retry_and_later_descendant_reconcile_remote(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
-        caller = self.root / "other" / "caller"
+        caller = self.root / "other/caller"
         caller.mkdir(parents=True)
-        other_remote = caller.parent / self.remote.name
-        self.run_command("git", "clone", "-q", "--bare", self.remote, other_remote)
+        other = caller.parent / "remote.git"
+        self.run_command("git", "clone", "-q", "--bare", self.remote, other)
         relative = "../remote.git"
-        self.run_command("git", "-C", self.seed, "remote", "add", "delivery", other_remote)
-        self.run_command("git", "-C", self.seed, "remote", "set-url", "--push", "delivery", relative)
-        landing = dict(remote="delivery", cwd=caller)
-        first = json.loads(self.land(evidence, review, **landing).stdout)
-        self.assertEqual(first["remote"], relative)
-        self.assertEqual(first["readback"], candidate)
-        self.assertEqual(self.head(), candidate)
-        self.assertEqual(json.loads(self.land(evidence, review, **landing).stdout)["status"], "current")
-
+        self.run_command("git", "-C", self.central, "remote", "add", "delivery", other)
+        self.run_command("git", "-C", self.central, "remote", "set-url", "--push", "delivery", relative)
+        evidence, _ = self.delivery_verify(candidate, remote="delivery")
+        review, _ = self.review(evidence)
+        first = json.loads(self.land(evidence, review, cwd=caller).stdout)
+        self.assertEqual((first["endpoint"], first["head"], first["remote"]), (relative, candidate, "current"))
+        self.assertEqual(json.loads(self.land(evidence, review).stdout)["remote"], "current")
         writer = self.root / "writer"
         self.run_command("git", "clone", "-q", self.remote, writer)
         (writer / "later.txt").write_text("later")
         later = self.record(writer, candidate, "later")
         self.run_command("git", "-C", writer, "push", self.remote, f"{later}:refs/heads/main")
-        self.assertNotEqual(self.run_command("git", "-C", self.seed, "cat-file", "-e", later,
-                                             good=False).returncode, 0)
-        result = self.cli("status", "--repo", self.seed, "--evidence", evidence, "--remote", "delivery", cwd=caller)
-        self.assertEqual(json.loads(result.stdout)["status"], "integrated")
-        self.assertEqual(json.loads(result.stdout)["head"], later)
-        self.assertEqual(json.loads(self.land(evidence, review, **landing).stdout)["status"], "integrated")
-        for remote in (relative, self.remote.as_uri()):
-            with self.subTest(remote=remote):
-                result = self.cli("status", "--repo", self.seed, "--evidence", evidence, "--remote", remote,
-                                  cwd=caller)
-                status = json.loads(result.stdout)
-                self.assertEqual((status["status"], status["remote"], status["head"]), ("integrated", remote, later))
-        self.assertEqual(self.head(), later)
-        self.assertEqual(self.run_command("git", "--git-dir", other_remote,
-                                          "rev-parse", "refs/heads/main").stdout.strip(), self.base)
+        for selector in (None, relative, self.remote.as_uri()):
+            observed = json.loads(self.observe(evidence, remote=selector, cwd=caller).stdout)
+            self.assertEqual((observed["remote"], observed["head"], observed["local_main"]),
+                             ("integrated", later, candidate))
+        self.assertEqual(json.loads(self.land(evidence, review).stdout)["remote"], "integrated")
+        self.assertEqual(self.run_command("git", "--git-dir", other, "rev-parse", "main").stdout.strip(), self.base)
 
     def test_named_and_direct_rewrites_bind_one_literal_publication_endpoint(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
         writer = self.root / "rewrite-writer"
         self.run_command("git", "clone", "-q", self.seed, writer)
-
         for mode in ("insteadOf", "pushInsteadOf"):
             with self.subTest(mode=mode):
-                (writer / "later.txt").write_text(f"only reachable from the {mode} endpoint\n")
-                later = self.record(writer, candidate, "remote-only descendant")
                 fixture = self.root / mode
                 fixture.mkdir()
-                source, endpoint, other = (fixture / name for name in
-                                           ("source.git", "publish = café.git", "other.git"))
+                self.central = fixture / "central"
+                self.run_command("git", "clone", "-q", self.remote, self.central)
+                (writer / "later.txt").write_text(mode)
+                later = self.record(writer, candidate, "remote-only descendant")
+                source, endpoint, other = (fixture / name for name in ("source.git", "publish = café.git", "other.git"))
                 for remote in (source, endpoint, other):
                     self.run_command("git", "clone", "-q", "--bare", self.remote, remote)
                 self.run_command("git", "-C", writer, "push", endpoint, f"{later}:refs/heads/object-pool")
@@ -2340,71 +2341,40 @@ class WorkflowCLI(unittest.TestCase):
                 hook.write_text(f"#!/bin/sh\ngit --git-dir='{endpoint}' update-ref refs/heads/main {later} {candidate}\n")
                 hook.chmod(0o755)
                 if mode == "insteadOf":
-                    spec = "delivery"
-                    self.run_command("git", "-C", self.seed, "remote", "add", spec, other)
-                    self.run_command("git", "-C", self.seed, "remote", "set-url", "--push", spec, source)
+                    selector = "delivery"
+                    self.run_command("git", "-C", self.central, "remote", "add", selector, other)
+                    self.run_command("git", "-C", self.central, "remote", "set-url", "--push", selector, source)
                 else:
-                    spec = source
-                self.run_command("git", "-C", self.seed, "config", f"url.{endpoint}.{mode}", source)
-                self.run_command("git", "-C", self.seed, "config", f"url.{other}.{mode}", endpoint)
-                self.run_command("git", "-C", self.seed, "config", "remote.unrelated.url",
-                                 fixture / "unrelated.git")
-                self.assertNotEqual(self.run_command("git", "-C", self.seed, "cat-file", "-e", later,
-                                                     good=False).returncode, 0)
-                config = (self.seed / ".git/config").read_bytes()
-                landed = self.land(evidence, review, remote=spec)
-                result = json.loads(landed.stdout)
-                self.assertEqual((result["remote"], result["observed"], result["readback"], result["status"]),
-                                 (str(endpoint), self.base, later, "integrated"))
-                self.assertNotIn(str(fixture / "unrelated.git"), landed.stdout + landed.stderr)
-                status_result = self.cli("status", "--repo", self.seed, "--evidence", evidence,
-                                         "--remote", source)
-                status = json.loads(status_result.stdout)
-                self.assertEqual((status["remote"], status["head"], status["status"]),
-                                 (str(endpoint), later, "integrated"))
-                self.assertNotIn(str(fixture / "unrelated.git"), status_result.stdout + status_result.stderr)
-                self.assertEqual((self.seed / ".git/config").read_bytes(), config)
+                    selector = source
+                self.run_command("git", "-C", self.central, "config", f"url.{endpoint}.{mode}", source)
+                self.run_command("git", "-C", self.central, "config", f"url.{other}.{mode}", endpoint)
+                evidence, _ = self.delivery_verify(candidate, remote=selector)
+                review, _ = self.review(evidence)
+                config = (self.central / ".git/config").read_bytes()
+                result = json.loads(self.land(evidence, review).stdout)
+                self.assertEqual((result["endpoint"], result["head"], result["remote"]), (str(endpoint), later, "integrated"))
+                self.assertEqual((self.central / ".git/config").read_bytes(), config)
                 for remote, expected in ((source, self.base), (endpoint, later), (other, self.base)):
-                    self.assertEqual(self.run_command("git", "--git-dir", remote, "rev-parse",
-                                                      "refs/heads/main").stdout.strip(), expected)
+                    self.assertEqual(self.run_command("git", "--git-dir", remote, "rev-parse", "main").stdout.strip(), expected)
 
     def test_landing_declines_missing_ambiguous_or_unframed_push_endpoints(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
         other = self.root / "multiple.git"
         self.run_command("git", "clone", "-q", "--bare", self.remote, other)
-        self.run_command("git", "-C", self.seed, "remote", "add", "multiple", self.remote)
+        self.run_command("git", "-C", self.central, "remote", "add", "multiple", self.remote)
         for endpoint in (self.remote, other):
-            self.run_command("git", "-C", self.seed, "config", "--add", "remote.multiple.pushurl", endpoint)
-        self.run_command("git", "-C", self.seed, "config", "remote.missing.fetch",
-                         "+refs/heads/*:refs/remotes/missing/*")
-
-        remotes = ("multiple", "missing", "unframed", "framed", "rewrite")
-        for remote in remotes:
-            with self.subTest(remote=remote):
-                if remote in ("unframed", "framed"):
-                    self.run_command("git", "-C", self.seed, "remote", "add", remote, self.remote)
-                    value = (f"{self.remote}\nsecond line" if remote == "unframed"
-                             else f"{self.remote} (push)\n{remote}\t{other}")
-                    self.run_command("git", "-C", self.seed, "config", f"remote.{remote}.pushurl", value)
-                elif remote == "rewrite":
-                    self.run_command("git", "-C", self.seed, "remote", "add", remote, self.remote)
-                    self.run_command("git", "-C", self.seed, "config",
-                                     f"url.{other}\tsecond.pushInsteadOf", self.remote)
-                result = self.land(evidence, review, remote=remote, good=False)
+            self.run_command("git", "-C", self.central, "config", "--add", "remote.multiple.pushurl", endpoint)
+        self.run_command("git", "-C", self.central, "config", "remote.missing.fetch", "+refs/heads/*:refs/remotes/missing/*")
+        for selector in ("multiple", "missing", "framed"):
+            with self.subTest(selector=selector):
+                if selector == "framed":
+                    self.run_command("git", "-C", self.central, "remote", "add", selector, self.remote)
+                    self.run_command("git", "-C", self.central, "config", "remote.framed.pushurl", f"{self.remote}\nsecond line")
+                result = self.cli("integrate", "--repo", self.central, "--base", self.base, "--git-only",
+                                  "--head", self.seed, candidate, "--remote", selector, good=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.head(), self.base)
-                self.assertEqual(self.run_command("git", "--git-dir", other, "rev-parse",
-                                                  "refs/heads/main").stdout.strip(), self.base)
-                if remote in ("unframed", "framed"):
-                    self.run_command("git", "-C", self.seed, "config", "--unset-all", f"remote.{remote}.pushurl")
-        transactions = [json.loads(path.read_text()) for path in (self.root / "integration").glob("*.json")]
-        self.assertEqual(len(transactions), len(remotes))
-        for transaction in transactions:
-            self.assertEqual(transaction["status"], "rejected")
-            self.assertNotIn("observed", transaction)
-            self.assertNotIn("argv", transaction)
+                self.assertEqual(self.run_command("git", "-C", self.central, "rev-parse", "HEAD").stdout.strip(), self.base)
 
     def test_failure_evidence_missing_zero_exit_timeout_and_dirty_inputs(self):
         candidate = self.candidate()
@@ -2493,7 +2463,7 @@ class WorkflowCLI(unittest.TestCase):
         compiler = self.root / "retained-compiler"
         compiler.write_text("version one")
         self.write_plan(inputs=[str(compiler)])
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
         saved = review.read_bytes()
         record = json.loads(saved)
@@ -2503,7 +2473,7 @@ class WorkflowCLI(unittest.TestCase):
         review.write_bytes(saved)
         (evidence / "1.stdout").write_text("modified evidence")
         self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
         compiler.write_text("version two")
         self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
@@ -2511,11 +2481,11 @@ class WorkflowCLI(unittest.TestCase):
         self.plan.write_text(self.plan.read_text() + "\n")
         self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
         self.assertEqual(self.head(), self.base)
-        self.assertGreaterEqual(len(list((self.root / "integration").glob("*.json"))), 4)
+        self.assertFalse(self.attempts())
 
     def test_review_independence_and_missing_review(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, result = self.review(evidence, reviewer="builder", good=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
@@ -2531,11 +2501,11 @@ class WorkflowCLI(unittest.TestCase):
         (self.seed / "tooling" / "adr.py").write_text("raise SystemExit(0)\n")
         (self.seed / "base-plan.json").write_text('{"schema":1,"checks":[]}')
         candidate = self.record(self.seed, self.base, "attempted self weakening")
-        evidence, result = self.verify(candidate, plan=["--plan-base-path", "base-plan.json"], good=False)
+        evidence, result = self.delivery_verify(candidate, plan=["--plan-base-path", "base-plan.json"], good=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("upgrade_checks", (evidence / "evidence.json").read_text())
         self.upgrade_plan()
-        evidence, result = self.verify(candidate, good=False)
+        evidence, result = self.delivery_verify(candidate, good=False)
         self.assertNotEqual(result.returncode, 0)
         record = json.loads((evidence / "evidence.json").read_text())
         self.assertEqual(record["checks"][0]["status"], "passed")
@@ -2555,7 +2525,7 @@ class WorkflowCLI(unittest.TestCase):
             "    print('ADR schema 1')\n    raise SystemExit(0)\n"
             "runpy.run_path(str(Path(__file__).with_name('adr_core.py')), run_name='__main__')\n")
         upgraded = self.record(self.seed, self.base, "validator version option")
-        evidence, _ = self.verify(upgraded)
+        evidence, _ = self.delivery_verify(upgraded)
         record = json.loads((evidence / "evidence.json").read_text())
         self.assertIn("tooling/adr.py", record["gate_changes"])
         self.assertEqual(record["checks"][-1]["cases"], [3])
@@ -2576,20 +2546,20 @@ class WorkflowCLI(unittest.TestCase):
         accepted_helper = helper.read_bytes()
         helper.write_text("raise SystemExit(0)\n")
         unsafe_helper = self.record(self.seed, upgraded, "helper-only unsafe validator upgrade")
-        evidence, result = self.verify(unsafe_helper, good=False)
+        evidence, result = self.delivery_verify(unsafe_helper, good=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads((evidence / "evidence.json").read_text())["gate_changes"],
                          ["tooling/adr_core.py"])
         self.assertIn("upgrade_checks", (evidence / "evidence.json").read_text())
         self.upgrade_plan()
-        evidence, result = self.verify(unsafe_helper, good=False)
+        evidence, result = self.delivery_verify(unsafe_helper, good=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("accepted a frozen legacy edit", (evidence / "2.stderr").read_text())
         self.assertFalse(self.review(evidence, good=False,
                                     extra=["--verifier-upgrade-reviewed"])[0].exists())
         helper.write_bytes(accepted_helper + b"\n")
         helper_upgrade = self.record(self.seed, upgraded, "compatible helper-only upgrade")
-        evidence, _ = self.verify(helper_upgrade)
+        evidence, _ = self.delivery_verify(helper_upgrade)
         self.assertEqual(json.loads((evidence / "evidence.json").read_text())["gate_changes"],
                          ["tooling/adr_core.py"])
         review, result = self.review(evidence, good=False)
@@ -2602,7 +2572,7 @@ class WorkflowCLI(unittest.TestCase):
         self.write_plan()
         (self.seed / "successor.txt").write_text("ordinary successor\n")
         successor = self.record(self.seed, self.base, "ordinary successor after validator upgrade")
-        evidence, _ = self.verify(successor)
+        evidence, _ = self.delivery_verify(successor)
         record = json.loads((evidence / "evidence.json").read_text())
         self.assertEqual(record["base"], self.base)
         self.assertEqual(record["checks"][0]["status"], "passed")
@@ -2653,7 +2623,7 @@ class WorkflowCLI(unittest.TestCase):
                     """))
                 candidate = self.candidate()
                 self.assertEqual(self.run_command(sys.executable, checker, "--version").stdout, "ADR schema 1\n")
-                evidence, result = self.verify(candidate, good=False)
+                evidence, result = self.delivery_verify(candidate, good=False)
                 self.assertNotEqual(result.returncode, 0)
                 record = json.loads((evidence / "evidence.json").read_text())
                 self.assertEqual(record["status"], "failed")
@@ -2702,45 +2672,37 @@ class WorkflowCLI(unittest.TestCase):
     def test_atomic_receive_race_and_ordinary_push_is_insufficient(self):
         (self.seed / "intermediate.txt").write_text("first")
         intermediate = self.record(self.seed, self.base, "intermediate")
-        (self.seed / "feature.txt").write_text("feature\n")
-        candidate = self.record(self.seed, intermediate, "candidate")
+        candidate = self.candidate_from(intermediate)
         self.run_command("git", "-C", self.seed, "push", self.remote, f"{candidate}:refs/heads/object-pool")
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
-        hook = self.seed / ".git/hooks/pre-push"
+        hook = self.central / ".git/hooks/pre-push"
         hook.write_text(f"#!/bin/sh\ngit --git-dir='{self.remote}' update-ref refs/heads/main {intermediate} {self.base}\n")
         hook.chmod(0o755)
-        result = self.land(evidence, review, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.head(), intermediate)
-        transactions = [json.loads(p.read_text()) for p in (self.root / "integration").glob("*.json")]
-        self.assertNotEqual(transactions[-1]["returncode"], 0)
-        self.assertEqual(transactions[-1]["expected"], self.base)
-        self.assertEqual(transactions[-1]["readback"], intermediate)
+        self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+        attempt = json.loads(self.attempts()[-1].read_text())
+        self.assertEqual((attempt["remote_base"], attempt["head_after"]), (self.base, intermediate))
+        self.assertNotEqual(attempt["returncode"], 0)
+        self.assertEqual(self.run_command("git", "-C", self.central, "rev-parse", "HEAD").stdout.strip(), candidate)
         hook.unlink()
-        # An ordinary FF push would accept exactly this stale observed base.
         self.run_command("git", "-C", self.seed, "push", self.remote, f"{candidate}:refs/heads/main")
         self.assertEqual(self.head(), candidate)
-        self.assertEqual(self.run_command("git", "--git-dir", self.remote, "config", "receive.denyNonFastForwards").stdout.strip(), "true")
 
     def test_lander_waits_for_the_owned_transaction_lock(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
-        state = self.root / "integration"
-        state.mkdir()
-        with (state / "landing.lock").open("a") as lock:
+        prepared = self.integrations[str(evidence)]
+        with Path(prepared["lock"]).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            process = subprocess.Popen(
-                [sys.executable, str(CLI), "land", "--repo", str(self.seed),
-                 "--evidence", str(evidence), "--review", str(review), "--remote", str(self.remote),
-                 "--state-dir", str(state)], env=self.env, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True)
+            process = subprocess.Popen([sys.executable, str(CLI), "land", "--integration", prepared["integration"],
+                                        "--evidence", str(evidence), "--review", str(review)], env=self.env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
                 with self.assertRaises(subprocess.TimeoutExpired):
                     process.communicate(timeout=0.2)
-                self.assertFalse(list(state.glob("*.json")), "lander entered transaction while lock held")
                 self.assertEqual(self.head(), self.base)
+                self.assertFalse(self.attempts())
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 stdout, stderr = process.communicate(timeout=20)
@@ -2752,125 +2714,68 @@ class WorkflowCLI(unittest.TestCase):
         (self.seed / "later.txt").write_text("later\n")
         later = self.record(self.seed, candidate, "post-receive descendant")
         self.run_command("git", "-C", self.seed, "push", self.remote, f"{later}:refs/heads/object-pool")
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
         hook = self.remote / "hooks/post-receive"
         hook.write_text(f"#!/bin/sh\ngit --git-dir='{self.remote}' update-ref refs/heads/main {later} {candidate}\n")
         hook.chmod(0o755)
         result = json.loads(self.land(evidence, review).stdout)
-        self.assertEqual(result["status"], "integrated")
-        self.assertEqual(result["readback"], later)
-        self.assertEqual(self.head(), later)
+        self.assertEqual((result["remote"], result["head"], result["local_main"]), ("integrated", later, candidate))
 
     def test_lost_receive_acknowledgement_reconciles_success_without_republishing(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
         count = self.root / "receive-count"
         hook = self.remote / "hooks/post-receive"
-        hook.write_text(f"#!/bin/sh\necho received >> '{count}'\nkill -TERM \"$PPID\"\n")
+        hook.write_text(f'#!/bin/sh\necho received >> \'{count}\'\nkill -TERM "$PPID"\n')
         hook.chmod(0o755)
         result = json.loads(self.land(evidence, review).stdout)
         self.assertNotEqual(result["returncode"], 0)
-        self.assertEqual(result["status"], "current")
-        self.assertEqual(self.head(), candidate)
-        self.assertEqual(json.loads(self.land(evidence, review).stdout)["status"], "current")
+        self.assertEqual((result["local"], result["remote"]), ("promoted", "current"))
+        self.assertEqual(json.loads(self.land(evidence, review).stdout)["remote"], "current")
         self.assertEqual(count.read_text().splitlines(), ["received"])
 
     def test_unavailable_readback_retains_unknown_and_reconciles_without_republishing(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
-        launcher = self.root / "launchers" / "first"
-        launcher.mkdir(parents=True)
-        recovery = launcher.with_name("second")
-        recovery.mkdir()
-        original = self.root / "recovery-alternative.git"
-        self.run_command("git", "clone", "-q", "--bare", self.remote, original)
-        self.run_command("git", "-C", self.seed, "remote", "add", "delivery", original)
-        relative = "../remote"
-        self.run_command("git", "-C", self.seed, "config", f"url.{relative}.pushInsteadOf", original)
-        self.run_command("git", "-C", self.seed, "config", f"url.{original}.pushInsteadOf", relative)
-        retry = dict(remote=original, cwd=recovery)
         moved = self.root / "moved-remote.git"
         count = self.root / "receive-count"
         hook = self.remote / "hooks/post-receive"
         hook.write_text(f"#!/bin/sh\necho received >> '{count}'\nmv '{self.remote}' '{moved}'\n")
         hook.chmod(0o755)
-        result = self.land(evidence, review, remote="delivery", cwd=launcher, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        transactions = [json.loads(path.read_text()) for path in (self.root / "integration").glob("*.json")]
-        self.assertEqual(transactions[-1]["status"], "unknown")
-        self.assertEqual(transactions[-1]["remote"], relative)
-        result = self.land(evidence, review, **retry, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        transactions = [json.loads(path.read_text()) for path in (self.root / "integration").glob("*.json")]
-        self.assertTrue(all(transaction["status"] == "unknown" for transaction in transactions))
-        status = self.cli("status", "--repo", self.seed, "--evidence", evidence, "--remote", "delivery", cwd=recovery)
-        self.assertEqual(json.loads(status.stdout)["status"], "unknown")
+        self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+        self.assertEqual(json.loads(self.attempts()[-1].read_text())["status"], "unknown")
+        self.assertEqual(json.loads(self.observe(evidence).stdout)["remote"], "unknown")
+        self.run_command("git", "--git-dir", moved, "update-ref", "refs/heads/main", self.base)
+        refused = self.land(evidence, review, remote=moved, good=False)
+        self.assertIn("earlier publication is uncertain", refused.stderr)
         self.assertEqual(count.read_text().splitlines(), ["received"])
-        moved.rename(self.remote)
-        self.run_command("git", "--git-dir", self.remote, "update-ref", "refs/heads/main", self.base)
-        result = self.land(evidence, review, **retry, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("earlier publication is uncertain", result.stderr)
+        self.run_command("git", "--git-dir", moved, "update-ref", "refs/heads/main", candidate)
+        result = json.loads(self.land(evidence, review, remote=moved).stdout)
+        self.assertEqual((result["local"], result["remote"]), ("promoted", "current"))
         self.assertEqual(count.read_text().splitlines(), ["received"])
-        alias = self.root / "remote-alias.git"
-        alias.symlink_to(self.remote, target_is_directory=True)
-        for locator in (".././remote.git", str(self.remote), self.remote.as_uri(),
-                        self.remote.as_uri().replace("file://", "file://localhost", 1),
-                        self.remote.as_uri().replace("file://", "file://LOCALHOST", 1),
-                        self.remote.as_uri().replace("file://", "file://example.invalid", 1), str(alias)):
-            with self.subTest(locator=locator):
-                result = self.land(evidence, review, remote=locator, cwd=recovery, good=False)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("earlier publication is uncertain", result.stderr)
-                self.assertEqual(self.head(), self.base)
-                self.assertEqual(count.read_text().splitlines(), ["received"])
-        relocated = self.root / "same-repository-renamed.git"
-        self.remote.rename(relocated)
-        result = self.land(evidence, review, remote=relocated, cwd=recovery, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("earlier publication is uncertain", result.stderr)
-        self.assertEqual(self.run_command("git", "--git-dir", relocated, "rev-parse",
-                                          "refs/heads/main").stdout.strip(), self.base)
-        self.assertEqual(count.read_text().splitlines(), ["received"])
-        relocated.rename(self.remote)
-        for suffix in ("?view=text", "#details"):
-            with self.subTest(suffix=suffix):
-                separate = self.remote.with_name(self.remote.name + suffix)
-                self.run_command("git", "clone", "-q", "--bare", self.remote, separate)
-                result = self.land(evidence, review, remote="file://" + str(separate), cwd=recovery)
-                self.assertEqual(json.loads(result.stdout)["status"], "current")
-                self.assertEqual(self.run_command("git", "--git-dir", separate, "rev-parse",
-                                                  "refs/heads/main").stdout.strip(), candidate)
-                self.assertEqual(self.head(), self.base)
-                self.assertEqual(count.read_text().splitlines(), ["received"])
-        self.run_command("git", "--git-dir", self.remote, "update-ref", "refs/heads/main", candidate)
-        self.assertEqual(json.loads(self.land(evidence, review, **retry).stdout)["status"], "current")
-        self.assertEqual(count.read_text().splitlines(), ["received"])
-        self.assertEqual(self.run_command("git", "--git-dir", original, "rev-parse",
-                                          "refs/heads/main").stdout.strip(), self.base)
 
     def test_named_transport_overrides_are_rejected_before_publication(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
+        evidence, _ = self.delivery_verify(candidate)
         review, _ = self.review(evidence)
-        self.run_command("git", "-C", self.seed, "remote", "add", "delivery", self.remote)
+        self.run_command("git", "-C", self.central, "remote", "add", "delivery", self.remote)
         for option, value in (
                 ("uploadpack", "git-upload-pack"), ("receivepack", "git-receive-pack"),
                 ("proxy", ""), ("proxyAuthMethod", "basic"), ("vcs", "git"),
                 ("serverOption", "configured-option"), ("mirror", "true")):
             with self.subTest(option=option):
                 key = "remote.delivery." + option
-                self.run_command("git", "-C", self.seed, "config", key, value)
+                self.run_command("git", "-C", self.central, "config", key, value)
                 result = self.land(evidence, review, remote="delivery", good=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("unsupported named-remote transport override", result.stderr)
                 self.assertEqual(self.head(), self.base)
-                self.run_command("git", "-C", self.seed, "config", "--unset-all", key)
+                self.run_command("git", "-C", self.central, "config", "--unset-all", key)
         result = self.land(evidence, review, remote="delivery")
-        self.assertEqual(json.loads(result.stdout)["status"], "current")
+        self.assertEqual(json.loads(result.stdout)["remote"], "current")
         self.assertEqual(self.head(), candidate)
 
     def lose_local_routing_readback(self, candidate, evidence, review, locator, gitdir, label):
@@ -2893,150 +2798,361 @@ class WorkflowCLI(unittest.TestCase):
         home.mkdir()
         self.env["HOME"] = str(home)
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
         gitdir = home / "tilde-target"
         self.run_command("git", "clone", "-q", "--bare", self.remote, gitdir)
-        count = self.lose_local_routing_readback(
-            candidate, evidence, review, "~/tilde-target", gitdir, "tilde")
+        evidence, _ = self.delivery_verify(candidate, remote="~/tilde-target")
+        review, _ = self.review(evidence)
+        count = self.lose_local_routing_readback(candidate, evidence, review, "~/tilde-target", gitdir, "tilde")
         result = self.land(evidence, review, remote=gitdir, good=False)
-        self.assertNotEqual(result.returncode, 0)
         self.assertIn("earlier publication is uncertain", result.stderr)
         self.assertEqual(count.read_text().splitlines(), ["received"])
-        self.assertEqual(self.run_command("git", "--git-dir", gitdir, "rev-parse",
-                                          "refs/heads/main").stdout.strip(), self.base)
 
     def test_uncertain_linked_worktree_and_common_repository_share_main_identity(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
-        gitdir = self.root / "linked-common.git"
-        linked = self.root / "linked-checkout"
+        gitdir, linked = self.root / "linked-common.git", self.root / "linked-checkout"
         self.run_command("git", "clone", "-q", "--bare", self.remote, gitdir)
-        self.run_command("git", "--git-dir", gitdir, "worktree", "add",
-                         "-q", "-b", "linked-side", linked, self.base)
-        count = self.lose_local_routing_readback(
-            candidate, evidence, review, linked, gitdir, "linked")
-        result = self.land(evidence, review, remote=gitdir, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("earlier publication is uncertain", result.stderr)
+        self.run_command("git", "--git-dir", gitdir, "worktree", "add", "-q", "-b", "linked-side", linked, self.base)
+        evidence, _ = self.delivery_verify(candidate, remote=linked)
+        review, _ = self.review(evidence)
+        count = self.lose_local_routing_readback(candidate, evidence, review, linked, gitdir, "linked")
+        self.assertIn("earlier publication is uncertain", self.land(evidence, review, remote=gitdir, good=False).stderr)
         self.assertEqual(count.read_text().splitlines(), ["received"])
-        self.assertEqual(self.run_command("git", "--git-dir", gitdir, "rev-parse",
-                                          "refs/heads/main").stdout.strip(), self.base)
 
     def test_uncertain_suffix_worktree_locator_never_repeats_receive(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
-        locator = self.root / "suffix-worktree"
-        gitdir = self.root / "suffix-worktree.git/.git"
+        locator, gitdir = self.root / "suffix-worktree", self.root / "suffix-worktree.git/.git"
         gitdir.parent.mkdir()
         self.run_command("git", "clone", "-q", "--bare", self.remote, gitdir)
-        count = self.lose_local_routing_readback(
-            candidate, evidence, review, locator, gitdir, "suffix-worktree")
-        result = self.land(evidence, review, remote=gitdir, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("earlier publication is uncertain", result.stderr)
+        evidence, _ = self.delivery_verify(candidate, remote=locator)
+        review, _ = self.review(evidence)
+        count = self.lose_local_routing_readback(candidate, evidence, review, locator, gitdir, "suffix-worktree")
+        self.assertIn("earlier publication is uncertain", self.land(evidence, review, remote=gitdir, good=False).stderr)
         self.assertEqual(count.read_text().splitlines(), ["received"])
-        self.assertEqual(self.run_command("git", "--git-dir", gitdir, "rev-parse",
-                                          "refs/heads/main").stdout.strip(), self.base)
 
     def test_uncertain_nested_suffix_locator_does_not_discover_parent_repository(self):
         candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
-        locator = self.seed / "nested-target"
+        locator, gitdir = self.seed / "nested-target", self.seed / "nested-target.git"
         locator.mkdir()
-        gitdir = self.seed / "nested-target.git"
         self.run_command("git", "clone", "-q", "--bare", self.remote, gitdir)
-        count = self.lose_local_routing_readback(
-            candidate, evidence, review, locator, gitdir, "nested-target")
-        result = self.land(evidence, review, remote=gitdir, good=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("earlier publication is uncertain", result.stderr)
+        evidence, _ = self.delivery_verify(candidate, remote=locator)
+        review, _ = self.review(evidence)
+        count = self.lose_local_routing_readback(candidate, evidence, review, locator, gitdir, "nested-target")
+        self.assertIn("earlier publication is uncertain", self.land(evidence, review, remote=gitdir, good=False).stderr)
         self.assertEqual(count.read_text().splitlines(), ["received"])
-        self.assertEqual(self.run_command("git", "--git-dir", gitdir, "rev-parse",
-                                          "refs/heads/main").stdout.strip(), self.base)
 
     def test_repository_entry_precedence_keeps_distinct_targets_independent(self):
-        candidate = self.candidate()
-        evidence, _ = self.verify(candidate)
-        review, _ = self.review(evidence)
+        first = self.candidate()
         for kind in ("worktree", "bare"):
             with self.subTest(kind=kind):
+                central = self.root / ("precedence-central-" + kind)
+                self.run_command("git", "clone", "-q", self.remote, central)
+                self.central = central
                 locator = self.root / ("precedence-" + kind)
                 fallback = self.root / (locator.name + ".git")
                 self.run_command("git", "clone", "-q", "--bare", self.remote, fallback)
-                count = self.lose_local_routing_readback(
-                    candidate, evidence, review, locator, fallback, "precedence-" + kind)
+                evidence, _ = self.delivery_verify(first, remote=locator)
+                review, _ = self.review(evidence)
+                count = self.lose_local_routing_readback(first, evidence, review, locator, fallback, "precedence-" + kind)
                 if kind == "worktree":
                     locator.mkdir()
                     preferred = locator / ".git"
                 else:
                     preferred = locator
                 self.run_command("git", "clone", "-q", "--bare", self.remote, preferred)
-                result = self.land(evidence, review, remote=locator)
-                self.assertEqual(json.loads(result.stdout)["status"], "current")
-                self.assertEqual(self.run_command("git", "--git-dir", preferred, "rev-parse",
-                                                  "refs/heads/main").stdout.strip(), candidate)
-                self.assertEqual(self.run_command("git", "--git-dir", fallback, "rev-parse",
-                                                  "refs/heads/main").stdout.strip(), self.base)
+                self.assertNotEqual(self.land(evidence, review, remote=locator, good=False).returncode, 0)
+                (self.seed / "next.txt").write_text(kind)
+                successor = self.record(self.seed, first, "next independent publication")
+                fresh, _ = self.delivery_verify(successor, remote=locator, base=first)
+                fresh_review, _ = self.review(fresh)
+                self.assertEqual(json.loads(self.land(fresh, fresh_review).stdout)["remote"], "current")
+                self.assertEqual(self.run_command("git", "--git-dir", preferred, "rev-parse", "main").stdout.strip(), successor)
+                self.assertEqual(self.run_command("git", "--git-dir", fallback, "rev-parse", "main").stdout.strip(), self.base)
                 self.assertEqual(count.read_text().splitlines(), ["received"])
 
     def test_two_contending_landers_publish_only_one_candidate(self):
         first = self.candidate()
-        evidence_a, _ = self.verify(first)
+        evidence_a, _ = self.delivery_verify(first)
         review_a, _ = self.review(evidence_a)
         (self.seed / "other.txt").write_text("second")
         second = self.record(self.seed, self.base, "competing second")
-        evidence_b, _ = self.verify(second)
+        evidence_b, _ = self.delivery_verify(second)
         review_b, _ = self.review(evidence_b)
-        retained = Path(tempfile.mkdtemp(prefix="honey-workflow-contention-", dir="/tmp"))
         processes = []
-        bootstrap = ("import faulthandler,runpy,signal,sys; "
-                     "faulthandler.register(signal.SIGUSR1,all_threads=True); "
-                     "sys.argv=sys.argv[1:]; runpy.run_path(sys.argv[0],run_name='__main__')")
         try:
-            for index, (evidence, review) in enumerate(((evidence_a, review_a), (evidence_b, review_b))):
-                out = (retained / f"{index}.stdout").open("w")
-                self.addCleanup(out.close)
-                err = (retained / f"{index}.stderr").open("w")
-                self.addCleanup(err.close)
-                process = subprocess.Popen(
-                    [sys.executable, "-c", bootstrap, str(CLI), "land", "--repo", str(self.seed),
-                     "--evidence", str(evidence), "--review", str(review), "--remote", str(self.remote),
-                     "--state-dir", str(self.root / "integration")], env=self.env, stdout=out, stderr=err)
-                self.addCleanup(self.reap_child, process)
+            for evidence, review in ((evidence_a, review_a), (evidence_b, review_b)):
+                process = subprocess.Popen([sys.executable, str(CLI), "land", "--integration",
+                                            self.integrations[str(evidence)]["integration"], "--evidence", str(evidence),
+                                            "--review", str(review)], env=self.env, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, text=True)
                 processes.append(process)
-            for process in processes:
-                process.wait(timeout=20)
-            outcomes = [process.returncode for process in processes]
-            self.assertEqual(sorted(outcomes), [0, 1])
+            results = [process.communicate(timeout=20) for process in processes]
+            self.assertEqual(sorted(process.returncode for process in processes), [0, 1], results)
             self.assertIn(self.head(), (first, second))
-        except BaseException:
-            for index, process in enumerate(processes):
-                if process.poll() is None:
-                    try:
-                        process.send_signal(signal.SIGUSR1)
-                        with (retained / f"{index}.state").open("w") as state:
-                            subprocess.run(["/bin/ps", "-p", str(process.pid), "-o", "pid,ppid,pgid,state,wchan,command"],
-                                           stdout=state, stderr=state, timeout=2, check=False)
-                        sample = Path("/usr/bin/sample")
-                        if sample.is_file():
-                            subprocess.run([str(sample), str(process.pid), "1", "1",
-                                            "-file", str(retained / f"{index}.sample")],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, check=False)
-                    except (OSError, subprocess.SubprocessError) as error:
-                        (retained / f"{index}.diagnostic-error").write_text(str(error))
-            print(f"contender streams and owned-child diagnostics: {retained}", file=sys.stderr, flush=True)
-            raise
+            self.assertEqual(self.run_command("git", "-C", self.central, "rev-parse", "HEAD").stdout.strip(), self.head())
         finally:
             for process in processes:
                 self.reap_child(process)
-            for index in range(len(processes)):
-                print(f"contender {index} retained streams: {retained}/{index}.stdout and .stderr",
-                      file=sys.stderr, flush=True)
 
+
+    def test_native_and_colocated_receive_observes_real_local_promotion(self):
+        candidate = self.candidate()
+        for colocated in (False, True):
+            with self.subTest(colocated=colocated):
+                # Each run has an independent ordinary remote and default.
+                if colocated:
+                    self.remote = self.root / "colocated-remote.git"
+                    self.run_command("git", "clone", "-q", "--bare", self.seed, self.remote)
+                    self.run_command("git", "--git-dir", self.remote, "update-ref", "refs/heads/main", self.base)
+                self.native_central(colocated=colocated)
+                old = self.jj_oid(self.central, "@")
+                evidence, _ = self.delivery_verify(candidate)
+                prepared = self.integrations[str(evidence)]
+                self.assertEqual(prepared["candidate"], candidate)
+                self.assertEqual(self.jj_oid(self.central, "@"), old)
+                self.assertEqual(self.jj_oid(self.central, "main"), self.base)
+                review, _ = self.review(evidence)
+                witness = self.root / f"receive-{colocated}.json"
+                hook = self.remote / "hooks/pre-receive"
+                hook.write_text(textwrap.dedent(f"""\
+                    #!{sys.executable}
+                    import json, os, subprocess, sys
+                    from pathlib import Path
+                    env = {{k:v for k,v in os.environ.items() if not k.startswith("GIT_")}}
+                    def oid(expression):
+                        return subprocess.check_output(
+                            ["jj", "--ignore-working-copy", "--at-op=@", "-R", {str(self.central)!r},
+                             "log", "-r", expression, "--no-graph", "-T", "commit_id"], env=env, text=True).strip()
+                    received = sys.stdin.read().split()
+                    assert received == [{self.base!r}, {candidate!r}, "refs/heads/main"], received
+                    assert oid("main") == {candidate!r}
+                    assert oid("@-") == {candidate!r}
+                    assert oid("@") != {candidate!r}
+                    assert (Path({str(self.central)!r}) / "feature.txt").read_text() == "feature\\n"
+                    Path({str(witness)!r}).write_text(json.dumps({{"main":oid("main"), "successor":oid("@")}}))
+                    """))
+                hook.chmod(0o755)
+                result = json.loads(self.land(evidence, review).stdout)
+                observed = json.loads(witness.read_text())
+                self.assertEqual((result["local"], result["remote"], observed["main"]),
+                                 ("promoted", "current", candidate))
+                self.assertEqual(self.jj_oid(self.central, "@"), observed["successor"])
+                self.assertEqual(self.jj_oid(self.central, f"honey/recovery/{old}"), old)
+                self.assertEqual(self.jj_oid(self.central, "main@origin"), candidate)
+
+    def test_dirty_staged_untracked_and_nonempty_defaults_refuse_without_snapshot(self):
+        candidate = self.candidate()
+        for mode in ("tracked", "staged", "untracked", "nonempty"):
+            with self.subTest(mode=mode):
+                self.central = self.root / ("default-" + mode)
+                self.run_command("jj", "git", "clone", "--colocate", self.remote, self.central)
+                evidence, _ = self.delivery_verify(candidate)
+                review, _ = self.review(evidence)
+                name = "README.md" if mode in ("tracked", "staged", "nonempty") else "unowned.txt"
+                path = self.central / name
+                path.write_text("unowned work\n")
+                if mode == "staged":
+                    self.run_command("git", "-C", self.central, "add", name)
+                elif mode == "nonempty":
+                    self.run_command("jj", "-R", self.central, "status")
+                before = self.jj_oid(self.central, "@")
+                index = (self.central / ".git/index").read_bytes()
+                result = self.land(evidence, review, good=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(path.read_text(), "unowned work\n")
+                self.assertEqual(self.jj_oid(self.central, "@"), before)
+                self.assertEqual(self.jj_oid(self.central, "main"), self.base)
+                self.assertEqual((self.central / ".git/index").read_bytes(), index)
+                self.assertEqual(self.head(), self.base)
+                self.assertFalse(self.attempts())
+
+    def test_conflicting_offers_preserve_tips_and_issue_no_preparation(self):
+        self.native_central()
+        (self.seed / "README.md").write_text("left\n")
+        first = self.candidate()
+        source = self.root / "right-feature"
+        self.run_command("git", "clone", "-q", self.remote, source)
+        (source / "README.md").write_text("right\n")
+        second = self.record(source, self.base, "right feature")
+        old = self.jj_oid(self.central, "@")
+        result = self.cli("integrate", "--repo", self.central, "--base", self.base,
+                          "--head", self.seed, first, "--head", source, second,
+                          "--remote", self.remote, good=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("integration conflict preserved", result.stderr)
+        self.assertEqual(self.jj_oid(self.central, first), first)
+        self.assertEqual(self.jj_oid(self.central, second), second)
+        self.assertEqual(self.jj_oid(self.central, "@"), old)
+        self.assertEqual(self.jj_oid(self.central, "main"), self.base)
+        conflicts = self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", self.central,
+                                     "log", "-r", "conflicts()", "--no-graph", "-T", "commit_id").stdout
+        self.assertTrue(conflicts)
+        backing = Path(self.run_command("jj", "--ignore-working-copy", "--at-op=@", "-R", self.central,
+                                        "git", "root").stdout.strip())
+        self.assertFalse(list((backing / "honey-workflow/transactions").glob("*/prepared.json")))
+
+    def test_divergent_remote_after_rejection_uses_local_and_remote_adr_baselines(self):
+        first = self.candidate()
+        evidence, _ = self.delivery_verify(first)
+        review, _ = self.review(evidence)
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\necho 'fixture rejection' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+        self.assertEqual(json.loads(self.attempts()[-1].read_text())["status"], "rejected")
+        self.assertEqual(self.run_command("git", "-C", self.central, "rev-parse", "HEAD").stdout.strip(), first)
+        hook.unlink()
+        writer = self.root / "divergent-remote"
+        self.run_command("git", "clone", "-q", self.remote, writer)
+        (writer / "remote.txt").write_text("published remote\n")
+        remote = self.record(writer, self.base, "remote-only advance")
+        self.run_command("git", "-C", writer, "push", self.remote, f"{remote}:refs/heads/main")
+        (self.seed / "next.txt").write_text("next feature\n")
+        next_head = self.record(self.seed, first, "next feature")
+        combined, _ = self.delivery_verify(next_head, base=first)
+        record = json.loads((combined / "evidence.json").read_text())
+        self.assertEqual(record["adr_bases"], [first, remote])
+        self.assertEqual([check["name"] for check in record["checks"][:2]], ["adr", "adr-remote"])
+        for baseline in (first, remote):
+            self.run_command("git", "-C", self.central, "merge-base", "--is-ancestor", baseline, record["candidate"])
+        review, _ = self.review(combined)
+        self.land(combined, review)
+        self.assertEqual((self.central / "remote.txt").read_text(), "published remote\n")
+        self.assertEqual((self.central / "next.txt").read_text(), "next feature\n")
+        self.assertEqual(self.head(), record["candidate"])
+
+    def test_unknown_receive_blocks_new_local_promotion_at_same_expected_head(self):
+        first = self.candidate()
+        evidence, _ = self.delivery_verify(first)
+        review, _ = self.review(evidence)
+        count = self.lose_local_routing_readback(first, evidence, review, self.remote, self.remote, "unknown")
+        (self.seed / "next.txt").write_text("next feature\n")
+        second = self.record(self.seed, first, "next feature")
+        fresh, _ = self.delivery_verify(second, base=first)
+        fresh_review, _ = self.review(fresh)
+        before = (self.central / "feature.txt").read_bytes()
+        refused = self.land(fresh, fresh_review, good=False)
+        self.assertIn("earlier publication is uncertain", refused.stderr)
+        self.assertEqual(self.run_command("git", "-C", self.central, "rev-parse", "HEAD").stdout.strip(), first)
+        self.assertFalse((self.central / "next.txt").exists())
+        self.assertEqual((self.central / "feature.txt").read_bytes(), before)
+        self.assertEqual(count.read_text().splitlines(), ["received"])
+
+    def test_ignored_outputs_survive_native_and_colocated_promotion_without_snapshot(self):
+        (self.seed / ".gitignore").write_text("build/\ncache-link\n")
+        self.base = self.record(self.seed, self.base, "accepted ignore policy")
+        self.run_command("git", "-C", self.seed, "push", self.remote, f"{self.base}:refs/heads/main")
+        candidate = self.candidate()
+        for colocated in (False, True):
+            with self.subTest(colocated=colocated):
+                if colocated:
+                    remote = self.root / "ignored-colocated.git"
+                    self.run_command("git", "clone", "-q", "--bare", self.remote, remote)
+                    self.run_command("git", "--git-dir", remote, "update-ref", "refs/heads/main", self.base, candidate)
+                    self.remote = remote
+                self.native_central(colocated=colocated)
+                build = self.central / "build"
+                build.mkdir()
+                tool = build / "tool"
+                tool.write_bytes(b"owned executable\n")
+                tool.chmod(0o755)
+                outside = self.root / f"outside-{colocated}"
+                outside.write_text("outside target\n")
+                link = self.central / "cache-link"
+                link.symlink_to(outside)
+                before = (build.lstat().st_ino, tool.lstat().st_ino, link.lstat().st_ino)
+                evidence, _ = self.delivery_verify(candidate)
+                review, _ = self.review(evidence)
+                self.land(evidence, review)
+                successor = self.jj_oid(self.central, "@")
+                self.run_command("jj", "-R", self.central, "status")
+                self.assertEqual(self.jj_oid(self.central, "@"), successor)
+                self.assertEqual((build.lstat().st_ino, tool.lstat().st_ino, link.lstat().st_ino), before)
+                self.assertEqual(tool.read_bytes(), b"owned executable\n")
+                self.assertTrue(tool.stat().st_mode & 0o111)
+                self.assertEqual(link.readlink(), outside)
+                self.assertEqual(outside.read_text(), "outside target\n")
+
+    def test_ignored_checkout_collisions_and_policy_exposure_refuse_before_activation(self):
+        (self.seed / ".gitignore").write_text("build/\n")
+        self.base = self.record(self.seed, self.base, "accepted ignore policy")
+        self.run_command("git", "-C", self.seed, "push", self.remote, f"{self.base}:refs/heads/main")
+        for mode in ("collision", "policy"):
+            with self.subTest(mode=mode):
+                self.central = self.root / ("ignored-default-" + mode)
+                self.run_command("jj", "git", "clone", "--colocate", self.remote, self.central)
+                build = self.central / "build"
+                build.mkdir()
+                (build / "tool").write_text("unowned tool\n")
+                source = self.root / ("ignored-feature-" + mode)
+                self.run_command("git", "clone", "-q", self.remote, source)
+                (source / "feature.txt").write_text("feature\n")
+                if mode == "collision":
+                    (source / "build").mkdir()
+                    (source / "build/tool").write_text("tracked collision\n")
+                    self.run_command("git", "-C", source, "add", "--force", "build/tool")
+                else:
+                    (source / ".gitignore").write_text("other-cache/\n")
+                head = self.record(source, self.base, "candidate " + mode)
+                old = self.jj_oid(self.central, "@")
+                result = self.cli("integrate", "--repo", self.central, "--base", self.base,
+                                  "--head", source, head, "--remote", self.remote, good=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.jj_oid(self.central, "@"), old)
+                self.assertEqual(self.jj_oid(self.central, "main"), self.base)
+                self.assertEqual((build / "tool").read_text(), "unowned tool\n")
+                self.assertEqual(self.head(), self.base)
+
+    def test_next_day_retry_preserves_the_first_local_acceptance_date(self):
+        day = self.root / "clock-offset"
+        day.write_text("0")
+        wrapper = self.root / "dated-workflow.py"
+        wrapper.write_text(textwrap.dedent(f"""\
+            import datetime
+            from pathlib import Path
+            import runpy
+            original = datetime.datetime
+            class Clock(original):
+                @classmethod
+                def now(cls, tz=None):
+                    return original.now(tz) + datetime.timedelta(days=int(Path({str(day)!r}).read_text()))
+            datetime.datetime = Clock
+            runpy.run_path({str(CLI)!r}, run_name="__main__")
+            """))
+        self.cli = lambda *argv, **kwargs: self.run_command(sys.executable, wrapper, *argv, **kwargs)
+        entry = self.seed / "docs/adr/0002/README.md"
+        entry.parent.mkdir(parents=True)
+        recorded = time.strftime("%Y-%m-%d", time.gmtime())
+        entry.write_text(f'---\nschema: 1\nid: "0002"\nrecorded: "{recorded}"\n---\n'
+                         '# first local acceptance\n\n## context\nRetain the decision.\n\n'
+                         '## decision\nKeep its original acceptance date.\n\n'
+                         '## rationale\nRemote retry is not a new local acceptance.\n\n'
+                         '## consequences\nDo not amend the sealed entry.\n\n'
+                         '## evidence\nA bounded local fixture.\n')
+        candidate = self.candidate()
+        self.native_central(colocated=True)
+        count = self.root / "dated-receives"
+        reject = self.root / "dated-reject"
+        reject.touch()
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text(f"#!/bin/sh\necho receive >> '{count}'\n"
+                        f"if test -e '{reject}'; then exit 1; fi\n")
+        hook.chmod(0o755)
+        evidence, _ = self.delivery_verify(candidate)
+        review, _ = self.review(evidence)
+        self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+        receipt = Path(self.integrations[str(evidence)]["state"]) / "local.json"
+        sealed = receipt.read_bytes()
+        successor = self.jj_oid(self.central, "@")
+        self.assertEqual(self.head(), self.base)
+        self.assertEqual(self.jj_oid(self.central, "main"), candidate)
+        day.write_text("1")
+        reject.unlink()
+        self.land(evidence, review)
+        self.assertEqual(self.head(), candidate)
+        self.assertEqual(self.jj_oid(self.central, "@"), successor)
+        self.assertEqual(receipt.read_bytes(), sealed)
+        self.assertEqual(count.read_text().splitlines(), ["receive", "receive"])
+        self.assertEqual((self.central / "docs/adr/0002/README.md").read_text(), entry.read_text())
 
 if __name__ == "__main__":
     unittest.main()

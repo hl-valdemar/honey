@@ -44,14 +44,25 @@ review records independent procedural review, not a cryptographic attestation or
 product authority. Reviewers must inspect the exact diff, evidence, approved
 scope, and upgrade criteria before recording scope confirmation.
 
-land requires a shared, exclusively owned --state-dir for local serialization.
-It checks strict ancestry and uses an explicit --force-with-lease=ref:base as the
-atomic expected-head condition, NOT as history-rewrite authority: no --force or
-+ refspec is used, and only a strict descendant can be sent. Server protections
-remain authoritative. A normal fast-forward push alone does not enforce the
-expected-old condition. A rejection is retained, never automatically retried.
-status and repeated land reconcile real remote ancestry after publication,
-including a later descendant head; they never republish an integrated candidate.
+integrate --repo DEFAULT --base L --head SOURCE FULL_ID --remote SELECTOR
+imports finalized offers into the central history and prepares one exact candidate
+containing local main L and the observed remote R. Use verify --integration and
+review for that preparation, then land --integration --evidence --review.
+Feature-only verification cannot publish. Explicit --git-only supports a genuine
+plain-Git default; native jj never silently falls back to Git.
+
+The canonical common-Git-directory honey-workflow/lock serializes participating
+integrators and default writers through activation, publication and readback.
+Writers must hand off the default checkout; this is not OS exclusion against
+arbitrary editors or an atomic filesystem compare-and-swap. Guarded normal jj
+edit activates a precreated exact empty successor, preserving the old revision,
+then local main advances before any receive. Dirty or mixed state stops.
+
+Publication checks ancestry independently and uses --force-with-lease=ref:R only
+as the atomic expected-old condition, never history-rewrite authority. No forced
+refspec is used. Normal auth, transport and server protections remain in force.
+Unknown sends cannot be repeated while their old expected head is still current.
+status observes separate local and remote facts without promoting or publishing.
 Local evidence is editable and enforcement remains procedural, not tamper-proof.
 
 Git plumbing ignores inherited repository/object/config overrides, replacements
@@ -86,6 +97,7 @@ import threading
 import time
 from typing import NamedTuple, cast
 from urllib.parse import unquote
+import unicodedata
 import uuid
 
 
@@ -133,8 +145,16 @@ def digest(path):
 def save(path, value):
     path = Path(path)
     temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
+    with temporary.open("w") as stream:
+        stream.write(json.dumps(value, indent=2, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
     os.replace(temporary, path)
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def load(path):
@@ -739,6 +759,7 @@ class ControlTools:
     def __init__(self, repo=None, *, need_jj=False, retained=None, roots=()):
         self.environment = git_environment()
         self.identities = {}
+        self.repositories = {}
         roots = (*roots, repo) if repo is not None else roots
         cwd = Path.cwd()
         native = repo is not None and (Path(repo) / ".jj").exists()
@@ -795,11 +816,28 @@ class ControlTools:
 
     def gitdir(self, repo):
         repo = physical_path(repo)
+        entries = [repo / ".git", repo / ".jj" / "repo"]
+        jj_repository = entries[1]
+        if jj_repository.is_file():
+            jj_repository = physical_path(repo / ".jj" / jj_repository.read_text().strip())
+        if jj_repository.is_dir():
+            entries.extend(jj_repository / "store" / name for name in ("type", "git_target"))
+        lookup = []
+        for entry in entries:
+            item = path_binding(entry)
+            if entry.is_file():
+                item["sha256"] = digest(item["path"])
+            lookup.append(item)
+        cached = self.repositories.get(repo)
+        if cached and cached[0] == lookup and object_binding(cached[1]) == cached[2]:
+            return cached[1]
         if (repo / ".jj").exists():
             location = self.jj("--ignore-working-copy", "--at-op=@", "-R", repo, "git", "root")
         else:
             location = self.git_command("-C", repo, "rev-parse", "--absolute-git-dir")
-        return physical_path(location.stdout.strip())
+        result = physical_path(location.stdout.strip())
+        self.repositories[repo] = lookup, result, object_binding(result)
+        return result
 
     def git_context(self, repo):
         # Keep Git's relative transport paths rooted in the task checkout,
@@ -1273,6 +1311,16 @@ def adr_argv(python, tool, repo, base, candidate, *, bundled):
 
 
 def verify(args):
+    if args.integration:
+        require(not any((args.repo, args.base, args.candidate, args.finalize)),
+                "--integration cannot override repository, base or candidate")
+        prepared, _ = preparation(args.integration)
+        args.repo = prepared["repository"]["root"]
+        args.base = prepared["base"]["commit"]
+        args.candidate = prepared["candidate"]["commit"]
+    else:
+        require(args.repo and args.base and (args.candidate or args.finalize),
+                "feature verification requires --repo --base and --candidate or --finalize")
     evidence = outside(args.evidence, args.repo)
     evidence.mkdir(parents=True, exist_ok=False)
     record = {"schema": 1, "status": "running", "complete": False, "started": now(), "checks": []}
@@ -1299,8 +1347,15 @@ def verify_candidate(args, evidence, record):
         record["control_tools"] = control.identities
         base = commit(control, repo, args.base)
         candidate = commit(control, repo, finalize(control, repo) if args.finalize else args.candidate)
-        record.update(base=base, candidate=candidate,
-                      tree=control.git(repo, "rev-parse", candidate + "^{tree}").stdout.strip())
+        record.update(base=base, candidate=candidate, **{
+            key: value for key, value in revision(control, repo, candidate).items() if key != "commit"})
+        if args.integration:
+            prepared, prepared_control = preparation(args.integration)
+            require(prepared_control.identities == control.identities, "integration control tools changed")
+            require(prepared["candidate"] == revision(control, repo, candidate),
+                    "prepared candidate changed")
+            record.update(schema=2, integration=integration_binding(args.integration, prepared),
+                          remote_base=prepared["remote_base"]["commit"])
         require(base != candidate and descendant(control, repo, base, candidate),
                 "candidate must strictly descend from accepted base")
         changed = control.git(repo, "diff", "--no-renames", "--name-only", "-z", base, candidate).stdout.rstrip("\0").split("\0")
@@ -1312,7 +1367,17 @@ def verify_candidate(args, evidence, record):
             conflicts = control.jj("--ignore-working-copy", "--at-op=@", "-R", repo,
                                    "log", "-r", candidate, "--no-graph", "-T", "conflict").stdout.strip()
             require(conflicts == "false", "candidate contains unresolved jj conflicts")
+        sources = [repo]
+        if args.integration:
+            sources.extend(Path(offer["source"]["path"]) for offer in prepared["offers"])
         plan, provenance = read_plan(control, args, repo, base)
+        for source in sources[1:]:
+            if args.plan:
+                outside(args.plan, source)
+            if args.adr_tool:
+                outside(args.adr_tool, source)
+            for path in plan.get("inputs", []):
+                outside(path, source)
         record.update(plan=plan, plan_identity=provenance, verifier=path_identity(__file__),
                       toolchains={"python": sys.version, "git": control.git_command("--version").stdout.strip()})
         if (repo / ".jj").exists():
@@ -1320,6 +1385,10 @@ def verify_candidate(args, evidence, record):
         private_clone(control, repo, evidence / "candidate", candidate)
         private_clone(control, repo, evidence / "trusted", base)
         root, trusted = evidence / "candidate", evidence / "trusted"
+        adr_bases = list(dict.fromkeys((base, record.get("remote_base", base))))
+        record["adr_bases"] = adr_bases
+        for adr_base in adr_bases:
+            control.git(root, "fetch", "--no-tags", "--no-write-fetch-head", control.gitdir(repo), adr_base)
         protected = GATES | set(plan.get("protected_paths", []))
         if provenance["kind"] == "base":
             protected.add(provenance["path"])
@@ -1345,16 +1414,18 @@ def verify_candidate(args, evidence, record):
         for name in ("scratch", "build", "home"):
             (evidence / name).mkdir()
         env, substitutions = judge_context(control, evidence)
-        checks = [(dict(name="adr", kind="operation",
-                        argv=adr_argv(sys.executable, tool, root, base, candidate, bundled=not args.adr_tool),
-                        cwd=".", timeout=30), trusted)]
+        checks = [(dict(name="adr" if index == 0 else "adr-remote", kind="operation",
+                        argv=adr_argv(sys.executable, tool, root, adr_base, candidate, bundled=not args.adr_tool),
+                        cwd=".", timeout=30), trusted) for index, adr_base in enumerate(adr_bases)]
         checks += [(dict(check, kind="suite"), trusted) for check in plan["checks"]]
         checks += [(dict(check, kind="suite"), trusted) for check in plan.get("upgrade_checks", [])] if upgrades else []
         protected_files, file_literals = protections(external_identities(record))
         control_files, control_literals = control.protection
         protected_inputs = [root, trusted, tool, *protected_files, *control_files]
+        if args.integration:
+            protected_inputs.extend((repo, prepared["repository"]["common"]))
         literals = [*file_literals, *control_literals]
-        prepared = [prepare_check(check, cwd, index, env, substitutions, [root, repo])
+        prepared = [prepare_check(check, cwd, index, env, substitutions, [root, *sources])
                     for index, (check, cwd) in enumerate(checks)]
         # No check runs until the entire selected execution frontier is admitted.
         rejected = next((check for check in prepared if "error" in check.record), None)
@@ -1408,11 +1479,23 @@ def validate_external(record):
 def accepted_evidence(path, repo=None):
     evidence = outside(path, repo) if repo is not None else physical_path(path)
     record = load(evidence / "evidence.json")
-    require(record.get("schema") == 1 and record.get("complete") is True and record.get("status") == "ready",
+    require(record.get("schema") in (1, 2) and record.get("complete") is True and record.get("status") == "ready",
             "verification evidence is incomplete or failed")
     require(record.get("checks") and all(check["status"] == "passed" for check in record["checks"]),
             "required check evidence is missing or failed")
-    expected = ["adr"] + [c["name"] for c in record["plan"]["checks"]]
+    adr_bases = list(dict.fromkeys((record["base"], record.get("remote_base", record["base"])) ))
+    require(record.get("adr_bases") == adr_bases, "ADR baseline evidence mismatch")
+    expected = ["adr"] + (["adr-remote"] if len(adr_bases) == 2 else []) + [
+        c["name"] for c in record["plan"]["checks"]]
+    if record["schema"] == 2:
+        prepared, _ = preparation(record["integration"]["path"])
+        require(integration_binding(record["integration"]["path"], prepared) == record["integration"],
+                "stale integration evidence")
+        require(record["base"] == prepared["base"]["commit"] and
+                record["remote_base"] == prepared["remote_base"]["commit"] and
+                {key: record[key] for key in ("candidate", "tree", "parents")} ==
+                {"candidate": prepared["candidate"]["commit"], "tree": prepared["candidate"]["tree"],
+                 "parents": prepared["candidate"]["parents"]}, "integration revision evidence mismatch")
     if record["gate_changes"]:
         expected += [c["name"] for c in record["plan"]["upgrade_checks"]]
     require([check["name"] for check in record["checks"]] == expected, "required check evidence mismatch")
@@ -1431,9 +1514,12 @@ def accepted_evidence(path, repo=None):
 
 
 def binding(record, evidence):
-    return {key: record[key] for key in ("base", "candidate", "tree", "implementation_author")} | {
+    result = {key: record[key] for key in ("base", "candidate", "tree", "parents", "implementation_author")} | {
         "plan_sha256": record["plan_identity"]["sha256"],
         "evidence_sha256": digest(Path(evidence) / "evidence.json")}
+    if record["schema"] == 2:
+        result.update(integration=record["integration"], remote_base=record["remote_base"])
+    return result
 
 
 def review(args):
@@ -1444,7 +1530,7 @@ def review(args):
             "reviewer must assess independent verifier upgrade evidence and criteria")
     path = Path(args.review)
     require(not path.exists(), "review artifact already exists; preserve old review and create a fresh one")
-    result = {"schema": 1, **binding(record, evidence), "reviewer": args.reviewer,
+    result = {"schema": record["schema"], **binding(record, evidence), "reviewer": args.reviewer,
               "approved_scope": record["plan"]["approved_scope"], "scope_confirmed": True,
               "verifier_upgrade_reviewed": args.verifier_upgrade_reviewed, "decision": "approve", "recorded": now()}
     save(path, result)
@@ -1453,7 +1539,8 @@ def review(args):
 
 def reviewed(path, record, evidence):
     review_record = load(path)
-    require(review_record.get("schema") == 1 and review_record.get("decision") == "approve", "independent approval required")
+    require(review_record.get("schema") == record["schema"] and review_record.get("decision") == "approve",
+            "independent approval required")
     require(all(review_record.get(k) == v for k, v in binding(record, evidence).items()), "stale review identity")
     require(review_record.get("reviewer") and review_record["reviewer"] != record["implementation_author"], "review is not independent")
     require(review_record.get("scope_confirmed") is True and
@@ -1599,118 +1686,745 @@ def remote_relation(control, repo, publication: PublicationTarget, head, candida
         raise AncestryUnknown(str(error)) from error
 
 
-def status(args):
-    evidence = outside(args.evidence, args.repo)
-    record = load(evidence / "evidence.json")
-    result = {"status": "unknown", "candidate": record["candidate"]}
-    try:
-        control = ControlTools(args.repo, retained=record["control_tools"],
-                               roots=(evidence / "candidate", evidence / "trusted"))
-        publication = target(control, args)
-        result.update(remote=publication.endpoint, target_identity=publication.identity, ref=publication.ref)
-        head = remote_head(control, args.repo, publication)
-        result["head"] = head
-        result["status"] = remote_relation(control, args.repo, publication, head, record["candidate"])
-    except (Rejected, OSError, subprocess.SubprocessError) as error:
-        result["error"] = str(error)
+def jj_read(control, repo, *args):
+    return control.jj("--ignore-working-copy", "--at-op=@", "-R", repo,
+                      "--config", "git.auto-local-bookmark=false",
+                      "--config", "git.abandon-unreachable-commits=false",
+                      "--config", "experimental-advance-branches.enabled-branches=[]", *args)
+
+
+def jj_id(control, repo, expression):
+    output = jj_read(control, repo, "log", "-r", expression, "--no-graph",
+                     "-T", 'commit_id ++ "\\n"').stdout.splitlines()
+    require(len(output) == 1 and IDENTITY.fullmatch(output[0]), "revision is missing, conflicted or ambiguous")
+    return output[0]
+
+
+def revision(control, repo, oid):
+    oid = commit(control, repo, oid)
+    values = control.git(repo, "show", "-s", "--format=%T%n%P", oid).stdout.splitlines()
+    return {"commit": oid, "tree": values[0], "parents": values[1].split() if len(values) > 1 else []}
+
+
+def object_binding(path):
+    path = physical_path(path)
+    info = path.stat()
+    return {"path": str(path), "object": [info.st_dev, info.st_ino]}
+
+
+def repository_binding(control, repo, git_only=False):
+    root = physical_path(repo)
+    common = physical_path(control.git(
+        root, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+    result = {"kind": "git" if git_only else "jj", "root": str(root),
+              "root_identity": object_binding(root), "common": str(common),
+              "common_identity": object_binding(common)}
+    if git_only:
+        require(not (root / ".jj").exists() and not (common.parent / ".jj").exists(),
+                "--git-only is not allowed in a jj repository")
+        require(control.git(root, "rev-parse", "--show-toplevel").stdout.strip() == str(root),
+                "Git-only integration requires the actual central worktree root")
+    else:
+        require((root / ".jj" / "repo").is_dir() and not (root / ".jj" / "repo").is_symlink(),
+                "integration requires the central default, not a linked jj workspace")
+        require(physical_path(jj_read(control, root, "root").stdout.strip()) == root,
+                "integration requires the actual jj root")
+        require(not (root / ".jj").is_symlink(), "default jj metadata may not be a symlink")
+        result["jj_repository"] = object_binding(root / ".jj" / "repo")
+        result["jj_workspace"] = object_binding(root / ".jj" / "working_copy")
+        result["workspace"] = "default"
+        require(jj_id(control, root, "@") == jj_id(control, root, "default@"),
+                "integration requires the default jj workspace")
     return result
+
+
+def workflow_state(repository):
+    return Path(repository["common"]) / "honey-workflow"
+
+
+def state_directory(path):
+    if not path.exists():
+        state_directory(path.parent)
+        path.mkdir(exist_ok=True)
+        descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    return path
+
+
+@contextlib.contextmanager
+def integration_lock(repository):
+    state = workflow_state(repository)
+    state_directory(state)
+    with (state / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield state
+
+
+def local_main(control, prepared):
+    repo = prepared["repository"]["root"]
+    branch = prepared["branch"]
+    if prepared["repository"]["kind"] == "jj":
+        return jj_id(control, repo, "bookmarks(exact:" + json.dumps(branch) + ")")
+    return commit(control, repo, control.git(repo, "rev-parse", "refs/heads/" + branch).stdout.strip())
+
+
+def backing_main(control, prepared, expected):
+    value = control.git(prepared["repository"]["root"], "rev-parse", "--verify",
+                        "refs/heads/" + prepared["branch"], ok=False)
+    require(value.returncode == 0 and value.stdout.strip() == expected,
+            "backing Git main differs from accepted local main")
+
+
+def untrack_main(control, repo, branch):
+    # No --remote filter: all existing associations must stop owning local main.
+    jj_read(control, repo, "bookmark", "untrack", "exact:" + branch)
+
+
+def finalized(control, repo, oid):
+    value = revision(control, repo, oid)
+    if (Path(repo) / ".jj").exists():
+        require(not jj_read(control, repo, "log", "-r", f"working_copies() & {oid}", "--no-graph",
+                            "-T", "commit_id").stdout.strip(),
+                "candidate is still a live jj working-copy revision; finalize it first")
+        require(jj_read(control, repo, "log", "-r", oid, "--no-graph", "-T", "conflict").stdout == "false",
+                f"unresolved jj conflicts: {oid}")
+    return value
+
+
+def import_head(control, repository, source, oid, ref):
+    repo = repository["root"]
+    source_control = ControlTools(source)
+    value = finalized(source_control, source, oid)
+    provenance = {"source": object_binding(source), "git": object_binding(source_control.gitdir(source)),
+                  "revision": value, "ref": ref}
+    control.git(repo, "fetch", "--no-tags", "--no-write-fetch-head", source_control.gitdir(source),
+                f"{oid}:{ref}")
+    if repository["kind"] == "jj":
+        jj_read(control, repo, "git", "import")
+        require(jj_id(control, repo, oid) == oid, "selected head is not visible in central jj history")
+    require(revision(control, repo, oid) == value, "imported revision identity changed")
+    return provenance
+
+
+def observe_head(control, prepared, publication, oid, ref):
+    repo = prepared["repository"]["root"]
+    control.git(repo, "fetch", "--no-tags", "--no-write-fetch-head", publication.alias,
+                f"{publication.ref}:{ref}", config=publication.config)
+    require(control.git(repo, "rev-parse", ref).stdout.strip() == oid,
+            "remote moved during observation; prepare again")
+    if prepared["repository"]["kind"] == "jj":
+        # Import an exact observation, never fetch a possibly different configured
+        # origin URL and label that result as the publication endpoint.
+        listing = control.git(repo, "remote", "-v").stdout
+        for line in listing.splitlines():
+            match = re.fullmatch(r"([^\t]+)\t(.*) \(fetch\)", line)
+            if match and publication_may_share_target(
+                    publication.identity, publication_identity(control, repo, match[2])):
+                observer = "refs/remotes/" + match[1] + "/" + prepared["branch"]
+                control.git(repo, "update-ref", observer, oid)
+        jj_read(control, repo, "git", "import")
+
+
+def check_adr_dates(control, repo, bases, candidate):
+    accepted = set()
+    for base in bases:
+        accepted.update(control.git(repo, "ls-tree", "-r", "--name-only", "-z", base,
+                                    "--", "docs/adr").stdout.split("\0"))
+    paths = control.git(repo, "ls-tree", "-r", "--name-only", "-z", candidate,
+                        "--", "docs/adr").stdout.split("\0")
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    for path in paths:
+        if path not in accepted and re.fullmatch(r"docs/adr/[0-9]{4,}/README\.md", path):
+            text = control.git(repo, "show", f"{candidate}:{path}").stdout
+            date = re.search(r"""(?m)^recorded:\s*["']?(\d{4}-\d{2}-\d{2})["']?\s*$""", text)
+            require(date and date[1] == today,
+                    f"{path}: recorded must match actual first-main acceptance/publication date {today}")
+
+
+def pending_promotion(state, transaction=None):
+    for path in (state / "transactions").glob("*/promotion-intent.json"):
+        if path.parent.name != transaction and not (path.parent / "local.json").exists():
+            raise Rejected(f"pending default transition must be reconciled first: {path}")
+
+
+def integrate(args):
+    repo = physical_path(args.repo)
+    control = ControlTools(repo, need_jj=not args.git_only,
+                           roots=tuple(physical_path(source) for source, _ in args.head))
+    repository = repository_binding(control, repo, args.git_only)
+    with integration_lock(repository) as state:
+        pending_promotion(state)
+        transaction = uuid.uuid4().hex
+        directory = state_directory(state / "transactions" / transaction)
+        prepared = {"schema": 2, "transaction": transaction, "repository": repository,
+                    "branch": args.branch, "selector": args.remote, "created": now(),
+                    "control_tools": control.identities}
+        base = commit(control, repo, args.base)
+        require(local_main(control, prepared) == base, "stale local main; integrate from current accepted main")
+        if repository["kind"] == "jj":
+            untrack_main(control, repo, args.branch)
+        prepared["default"] = read_default(control, prepared, base)
+        publication = target(control, argparse.Namespace(repo=str(repo), remote=args.remote, branch=args.branch))
+        prepared["publication"] = {"endpoint": publication.endpoint, "identity": publication.identity,
+                                   "ref": publication.ref}
+        remote = remote_head(control, repo, publication)
+        observe_head(control, prepared, publication, remote, f"refs/remotes/honey-{transaction}/published")
+        prepared["base"] = revision(control, repo, base)
+        prepared["remote_base"] = revision(control, repo, remote)
+        offers = []
+        for index, (source, oid) in enumerate(args.head):
+            source = physical_path(source)
+            offers.append(import_head(control, repository, source, oid,
+                                      f"refs/remotes/honey-{transaction}/offer-{index}"))
+        prepared["offers"] = offers
+        require(offers or (remote != base and descendant(control, repo, base, remote)),
+                "select finalized offers, or an observed remote that advances local main")
+        inputs = list(dict.fromkeys([base, *(offer["revision"]["commit"] for offer in offers), remote]))
+        parents = [oid for oid in inputs if not any(
+            oid != other and descendant(control, repo, oid, other) for other in inputs)]
+        if len(parents) == 1:
+            candidate = parents[0]
+        elif repository["kind"] == "jj":
+            description = "Honey integration " + transaction
+            jj_read(control, repo, "new", "--no-edit", *parents, "-m", description)
+            candidate = jj_id(control, repo, "description(exact:" + json.dumps(description + "\n") + ")")
+            jj_read(control, repo, "bookmark", "create", "honey/integration/" + transaction, "-r", candidate)
+            require(jj_read(control, repo, "log", "-r", candidate, "--no-graph",
+                            "-T", "conflict").stdout == "false",
+                    f"integration conflict preserved at {candidate}; resolve separately and prepare again")
+        else:
+            checkout = directory / "combine"
+            private_clone(control, repo, checkout, parents[0])
+            combined = control.git_command("-C", checkout, "merge", "--no-ff", "--no-edit",
+                                           "--no-autostash", *parents[1:], ok=False)
+            require(combined.returncode == 0, f"integration conflict preserved in {checkout}: {combined.stderr}")
+            candidate = control.git_command("-C", checkout, "rev-parse", "HEAD").stdout.strip()
+            control.git(repo, "fetch", "--no-tags", "--no-write-fetch-head", checkout,
+                        f"{candidate}:refs/remotes/honey-{transaction}/combined")
+        prepared["candidate"] = finalized(control, repo, candidate)
+        require(candidate != base and all(descendant(control, repo, oid, candidate) for oid in inputs),
+                "integration must advance and contain local main, remote and every selected head")
+        require(prepared["candidate"]["tree"] != prepared["base"]["tree"], "integration contains zero changed files")
+        check_adr_dates(control, repo, (base, remote), candidate)
+        if repository["kind"] == "jj":
+            pin = "honey/integration/" + transaction
+            if len(parents) == 1:
+                jj_read(control, repo, "bookmark", "create", pin, "-r", candidate)
+            prepared["pin"] = pin
+        else:
+            prepared["pin"] = f"refs/honey/integration/{transaction}"
+            control.git(repo, "update-ref", prepared["pin"], candidate, "0" * len(candidate))
+        require(local_main(control, prepared) == base and
+                read_default(control, prepared, base) == prepared["default"],
+                "default or local main changed during preparation")
+        require(repository_binding(control, repo, args.git_only) == repository, "repository binding changed")
+        path = directory / "prepared.json"
+        save(path, prepared)
+        return {"integration": str(path), "transaction": transaction, "base": base,
+                "remote_base": remote, "candidate": candidate, "tree": prepared["candidate"]["tree"],
+                "parents": prepared["candidate"]["parents"], "state": str(directory),
+                "lock": str(state / "lock")}
+
+
+def integration_binding(path, prepared):
+    return {"path": str(physical_path(path)), "sha256": digest(path), "transaction": prepared["transaction"],
+            "repository": prepared["repository"]}
+
+
+def preparation(path):
+    path = physical_path(path)
+    value = load(path)
+    require(isinstance(value, dict) and value.get("schema") == 2, "schema2 prepared integration required")
+    require(isinstance(value.get("transaction"), str) and re.fullmatch(r"[a-f0-9]{32}", value["transaction"]),
+            "invalid integration transaction")
+    repository = value["repository"]
+    require(repository["kind"] in ("jj", "git"), "invalid repository kind")
+    expected = workflow_state(repository) / "transactions" / value["transaction"] / "prepared.json"
+    require(path == expected and not path.is_symlink(), "prepared integration is outside canonical state")
+    control = ControlTools(repository["root"], retained=value["control_tools"])
+    require(repository_binding(control, repository["root"], repository["kind"] == "git") == repository,
+            "central repository or default identity changed")
+    revisions = {}
+    for item in (value["base"], value["remote_base"], value["candidate"],
+                 *(offer["revision"] for offer in value["offers"])):
+        oid = item["commit"]
+        if oid not in revisions:
+            revisions[oid] = revision(control, repository["root"], oid)
+        require(revisions[oid] == item, "prepared revision changed")
+    candidate = value["candidate"]["commit"]
+    pin = (jj_id(control, repository["root"], "bookmarks(exact:" + json.dumps(value["pin"]) + ")")
+           if repository["kind"] == "jj" else
+           control.git(repository["root"], "rev-parse", value["pin"]).stdout.strip())
+    require(pin == candidate, "integration retention pin changed")
+    finalized(control, repository["root"], candidate)
+    return value, control
+
+
+def tree_manifest(control, repo, oid):
+    result = {}
+    for entry in control.git(repo, "ls-tree", "-r", "-z", oid).stdout.split("\0"):
+        if entry:
+            metadata, name = entry.split("\t", 1)
+            mode, kind, object_id = metadata.split()
+            require(kind == "blob" and mode in ("100644", "100755", "120000"),
+                    "unsupported default materialization (submodule or special entry)")
+            result[name] = [mode, object_id]
+    return result
+
+
+def footprint(path):
+    # Conservative also on case-sensitive filesystems. It covers APFS case and
+    # normalization aliases without following ignored symlinks or their targets.
+    return unicodedata.normalize("NFD", path).casefold().rstrip("/")
+
+
+def manifest(control, repo, oid, candidate=None):
+    expected = tree_manifest(control, repo, oid)
+    future = tree_manifest(control, repo, candidate) if candidate and candidate != oid else expected
+    tracked = tuple(footprint(name) for name in expected.keys() | future.keys())
+    actual, ignored = {}, []
+    directories = {str(parent) for name in expected for parent in Path(name).parents if str(parent) != "."}
+    algorithm = "sha256" if len(oid) == 64 else "sha1"
+    def walk(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                relative = str(Path(entry.path).relative_to(repo))
+                if directory == Path(repo) and entry.name in (".git", ".jj"):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                is_directory = stat.S_ISDIR(info.st_mode)
+                if relative not in expected and relative not in directories:
+                    classification = control.git(
+                        repo, "--work-tree", repo, "-c", "core.bare=false", "check-ignore",
+                        "--no-index", "--quiet", "--", relative + ("/" if is_directory else ""), ok=False)
+                    require(classification.returncode in (0, 1), "cannot classify live default ignore policy")
+                    if classification.returncode == 0:
+                        key = footprint(relative)
+                        require(not any(key == name or name.startswith(key + "/") or key.startswith(name + "/")
+                                        for name in tracked), f"ignored default path collides with checkout: {relative}")
+                        require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or is_directory,
+                                f"unsupported ignored entry: {relative}")
+                        item = {"path": relative, "object": [info.st_dev, info.st_ino], "mode": info.st_mode,
+                                "mtime": info.st_mtime_ns, "ctime": info.st_ctime_ns}
+                        if stat.S_ISLNK(info.st_mode):
+                            item["target"] = os.readlink(entry.path)
+                        ignored.append(item)
+                        continue
+                    require(is_directory, f"default has nonignored untracked work: {relative}")
+                if is_directory:
+                    walk(Path(entry.path))
+                    # An untracked directory containing only ignored roots is
+                    # permitted; an empty unignored directory is not.
+                    require(relative in directories or any(
+                        item["path"].startswith(relative + "/") for item in ignored),
+                        f"unexpected default directory: {relative}")
+                    continue
+                h = hashlib.new(algorithm)
+                if stat.S_ISLNK(info.st_mode):
+                    raw = os.fsencode(os.readlink(entry.path))
+                    h.update(f"blob {len(raw)}\0".encode())
+                    h.update(raw)
+                    mode = "120000"
+                else:
+                    require(stat.S_ISREG(info.st_mode), f"unsupported live default entry: {relative}")
+                    h.update(f"blob {info.st_size}\0".encode())
+                    with open(entry.path, "rb") as stream:
+                        require(os.path.samestat(info, os.fstat(stream.fileno())), "default changed during scan")
+                        for block in iter(lambda: stream.read(1024 * 1024), b""):
+                            h.update(block)
+                        after = os.fstat(stream.fileno())
+                    require((info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                            (after.st_size, after.st_mtime_ns, after.st_ctime_ns), "default changed during scan")
+                    mode = "100755" if info.st_mode & 0o111 else "100644"
+                actual[relative] = [mode, h.hexdigest()]
+    walk(Path(repo))
+    require(actual == expected, "default has dirty or missing tracked files")
+    if ignored:
+        policy = lambda values: {name: value for name, value in values.items() if Path(name).name == ".gitignore"}
+        require(policy(expected) == policy(future),
+                "tracked ignore-policy changes with protected ignored data require explicit resolution")
+    return {"source": hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest(),
+            "ignored": sorted(ignored, key=lambda item: item["path"])}
+
+
+def read_default(control, prepared, accepted):
+    repository, repo = prepared["repository"], prepared["repository"]["root"]
+    require(repository_binding(control, repo, repository["kind"] == "git") == repository,
+            "default repository identity changed")
+    if repository["kind"] == "jj":
+        oid = jj_id(control, repo, "@")
+        value = revision(control, repo, oid)
+        require(len(value["parents"]) == 1, "default must be an empty single-parent revision")
+        parent = value["parents"][0]
+        require(value["tree"] == revision(control, repo, parent)["tree"], "default revision is nonempty")
+        require(descendant(control, repo, parent, accepted), "default parent is unrelated to accepted local main")
+        require(jj_read(control, repo, "log", "-r", oid, "--no-graph", "-T", "conflict").stdout == "false",
+                "default revision is conflicted")
+        require(jj_read(control, repo, "sparse", "list").stdout.strip() == ".", "sparse default is unsupported")
+        working = jj_read(control, repo, "debug", "working-copy").stdout
+        operation = re.search(r'Current operation: OperationId\("([0-9a-f]+)"\)', working)
+        tree = re.search(r'Resolved\(TreeId\("([0-9a-f]+)"\)\)', working)
+        require(operation and tree and tree[1] == value["tree"], "default working-copy state is stale or unsupported")
+        recorded = jj_id(control, repo, "at_operation(" + operation[1] + ", @)")
+        require(recorded == oid, "default workspace is stale")
+        state = {"revision": value, "working_copy_operation": operation[1]}
+    else:
+        oid = control.git(repo, "rev-parse", "HEAD").stdout.strip()
+        require(oid == accepted and control.git(repo, "symbolic-ref", "HEAD").stdout.strip() ==
+                "refs/heads/" + prepared["branch"], "Git-only default must be on accepted local main")
+        for entry in control.git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0\0"):
+            fields = dict(field.split(" ", 1) for field in entry.split("\0") if " " in field)
+            if fields.get("branch") == "refs/heads/" + prepared["branch"]:
+                require(physical_path(fields["worktree"]) == Path(repo),
+                        "accepted branch is also checked out in another Git worktree")
+        state = {"revision": revision(control, repo, oid)}
+        parent = oid
+    state["manifest"] = manifest(control, repo, oid, prepared.get("candidate", {}).get("commit"))
+    if (Path(repo) / ".git").exists():
+        if repository["kind"] == "jj":
+            backing_main(control, prepared, local_main(control, prepared))
+        require(control.git(repo, "rev-parse", "HEAD").stdout.strip() == parent,
+                "colocated Git HEAD differs from default parent")
+        require(not control.git(repo, "ls-files", "--unmerged").stdout, "default index is unmerged")
+        require(not control.git(repo, "diff", "--cached", "--quiet", parent, ok=False).returncode,
+                "default has staged index changes")
+        flags = control.git(repo, "ls-files", "-v", "-z").stdout.split("\0")
+        require(all(not entry or entry.startswith("H ") for entry in flags),
+                "default index has unsupported skip-worktree or assume-unchanged state")
+        state["git_head"] = parent
+        state["index"] = control.git(repo, "ls-files", "--stage", "-z").stdout
+        gitdir = control.gitdir(repo)
+        require(not any((gitdir / name).exists() for name in
+                        ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "index.lock")),
+                "default has an in-progress Git operation")
+    return state
+
+
+def selected_target(control, prepared, selector=None):
+    publication = target(control, argparse.Namespace(repo=prepared["repository"]["root"],
+                         branch=prepared["branch"], remote=selector or prepared["selector"]))
+    pinned = prepared["publication"]
+    require(publication.ref == pinned["ref"] and publication_may_share_target(pinned["identity"], publication.identity),
+            "publication target changed; prepare a new integration")
+    return publication
+
+
+def receipt_bindings(path, prepared, evidence, review):
+    return {"schema": 2, "integration": integration_binding(path, prepared),
+            "evidence": {"path": str(evidence), "sha256": digest(evidence / "evidence.json")},
+            "review": {"path": str(physical_path(review)), "sha256": digest(review)}}
+
+
+def adr_recheck(control, record, retained):
+    controls, control_literals = control.protection
+    env, paths = judge_context(control, retained)
+    for check in record["checks"]:
+        if check["kind"] != "operation":
+            continue
+        files, literals = protections((*external_identities(record), *tool_paths(check["tool"])))
+        command(sandbox_command(check["argv"], [paths["candidate"], paths["trusted"],
+                record["integration"]["repository"]["root"], record["integration"]["repository"]["common"],
+                *controls, *files], (*control_literals, *literals)), cwd=paths["trusted"], env=env)
+    validate_external(record)
+
+
+def promote(path, prepared, control, evidence, review, *, externally_present=False):
+    directory = Path(path).parent
+    intent_path, receipt_path = directory / "promotion-intent.json", directory / "local.json"
+    bindings = receipt_bindings(path, prepared, evidence, review)
+    repo, kind = prepared["repository"]["root"], prepared["repository"]["kind"]
+    base, candidate = prepared["base"]["commit"], prepared["candidate"]["commit"]
+    if receipt_path.exists():
+        receipt = load(receipt_path)
+        require(all(receipt.get(key) == value for key, value in bindings.items()), "stale local promotion receipt")
+        require(local_main(control, prepared) == candidate and
+                read_default(control, prepared, candidate) == receipt["after"], "local promotion changed")
+        backing_main(control, prepared, candidate)
+        return receipt_path
+    if intent_path.exists():
+        intent = load(intent_path)
+        require(all(intent.get(key) == value for key, value in bindings.items()), "stale promotion intent")
+    else:
+        require(local_main(control, prepared) == base and
+                read_default(control, prepared, base) == prepared["default"],
+                "default or local main changed since preparation")
+        check_adr_dates(control, repo, (base, prepared["remote_base"]["commit"]), candidate)
+        before = prepared["default"]
+        recovery = "honey/recovery/" + before["revision"]["commit"]
+        if kind == "jj":
+            existing = jj_read(control, repo, "log", "-r", "present(bookmarks(exact:" + json.dumps(recovery) + "))",
+                               "--no-graph", "-T", "commit_id").stdout.strip()
+            require(not existing or existing == before["revision"]["commit"], "recovery bookmark changed")
+            if not existing:
+                jj_read(control, repo, "bookmark", "create", recovery, "-r", before["revision"]["commit"])
+            description = "Honey default successor " + prepared["transaction"]
+            expression = "description(exact:" + json.dumps(description + "\n") + ")"
+            existing = jj_read(control, repo, "log", "-r", expression, "--no-graph",
+                               "-T", 'commit_id ++ "\\n"').stdout.splitlines()
+            require(len(existing) <= 1, "multiple owned successors; preserve and inspect")
+            if existing:
+                successor = existing[0]
+            else:
+                jj_read(control, repo, "new", "--no-edit", candidate, "-m", description)
+                successor = jj_id(control, repo, expression)
+        else:
+            recovery = "refs/" + recovery
+            existing = control.git(repo, "rev-parse", "--verify", recovery, ok=False)
+            require(existing.returncode != 0 or existing.stdout.strip() == base, "recovery ref changed")
+            if existing.returncode:
+                control.git(repo, "update-ref", recovery, base, "0" * len(base))
+            successor = None
+        intent = {**bindings, "before": before, "successor": successor,
+                  "recovery": recovery, "externally_present": externally_present, "started": now()}
+        save(intent_path, intent)
+    main = local_main(control, prepared)
+    require(main in (base, candidate), "local main changed during promotion")
+    if kind == "jj":
+        successor = intent["successor"]
+        workspaces = jj_read(control, repo, "workspace", "list", "-T",
+                             'name ++ " " ++ target.commit_id() ++ "\\n"').stdout.splitlines()
+        require(all(name == "default" or oid != successor
+                    for name, oid in (line.rsplit(" ", 1) for line in workspaces)),
+                "owned successor is active in another workspace")
+        require(revision(control, repo, successor)["parents"] == [candidate] and
+                revision(control, repo, successor)["tree"] == prepared["candidate"]["tree"],
+                "owned successor changed")
+        active = jj_id(control, repo, "@")
+        if active == intent["before"]["revision"]["commit"]:
+            require(main == base and read_default(control, prepared, base) == intent["before"],
+                    "default changed before activation")
+            # This guard is secondary to writer handoff and the complete live
+            # preflight. Normal jj edit can snapshot a nonparticipating editor.
+            guarded = (successor + " & roots(ancestors(@ & " + active + ")):: & "
+                       "roots(ancestors(bookmarks(exact:" + json.dumps(prepared["branch"]) + ") & " + base + "))::")
+            control.jj("--at-op=@", "-R", repo, "--config", "snapshot.auto-update-stale=false",
+                       "--config", "experimental-advance-branches.enabled-branches=[]", "edit", guarded)
+        require(jj_id(control, repo, "@") == successor, "default is not the exact owned successor")
+        after = read_default(control, prepared, candidate)
+        require(after["revision"]["commit"] == successor, "default changed after activation")
+        if main == base:
+            check_adr_dates(control, repo, (base, prepared["remote_base"]["commit"]), candidate)
+            jj_read(control, repo, "bookmark", "move", "exact:" + prepared["branch"],
+                    "--from", base, "--to", candidate)
+        jj_read(control, repo, "git", "export")
+        require(control.git(repo, "rev-parse", "refs/heads/" + prepared["branch"]).stdout.strip() == candidate,
+                "accepted local main was not exported to backing Git")
+    else:
+        if main == base:
+            require(read_default(control, prepared, base) == intent["before"], "default changed before activation")
+            check_adr_dates(control, repo, (base, prepared["remote_base"]["commit"]), candidate)
+            control.git(repo, "merge", "--ff-only", "--no-autostash", candidate)
+    require(local_main(control, prepared) == candidate, "local main changed after activation")
+    backing_main(control, prepared, candidate)
+    after = read_default(control, prepared, candidate)
+    require(after["manifest"]["ignored"] == intent["before"]["manifest"]["ignored"],
+            "protected ignored paths changed during activation; preserve and inspect")
+    if kind == "jj":
+        require(after["revision"]["commit"] == intent["successor"], "default successor changed")
+    save(receipt_path, {**bindings, "before": intent["before"], "after": after,
+                        "successor": intent["successor"], "recovery": intent["recovery"],
+                        "externally_present": intent["externally_present"], "finished": now()})
+    return receipt_path
+
+
+def local_fact(path, prepared, control):
+    directory = Path(path).parent
+    candidate, base = prepared["candidate"]["commit"], prepared["base"]["commit"]
+    main = local_main(control, prepared)
+    receipt = directory / "local.json"
+    intent = directory / "promotion-intent.json"
+    if receipt.exists():
+        value = load(receipt)
+        backing_main(control, prepared, candidate)
+        return ("promoted" if main == candidate and read_default(control, prepared, candidate) == value["after"]
+                else "changed"), main
+    if intent.exists():
+        value = load(intent)
+        current = read_default(control, prepared, candidate)
+        if main == base and current == value["before"]:
+            return "promoting", main
+        if main in (base, candidate) and current["revision"]["commit"] == value["successor"]:
+            return "promoting", main
+        return "changed", main
+    return ("unpromoted" if main == base and read_default(control, prepared, base) == prepared["default"]
+            else "changed"), main
+
+
+def result_facts(path, prepared, control, publication):
+    directory = Path(path).parent
+    attempts = sorted((directory / "attempts").glob("*.json"), key=lambda item: item.stat().st_mtime_ns)
+    latest = attempts[-1] if attempts else None
+    result = {"local": "unknown", "remote": "unknown", "externally_present": False,
+              "head": None, "endpoint": publication.endpoint,
+              "ref": publication.ref, "candidate": prepared["candidate"]["commit"],
+              "integration": str(path), "transaction": prepared["transaction"], "local_main": None,
+              "attempt": str(latest) if latest else None,
+              "promotion": str(directory / "local.json") if (directory / "local.json").exists() else None,
+              "returncode": load(latest).get("returncode") if latest else None}
+    try:
+        result["local"], result["local_main"] = local_fact(path, prepared, control)
+    except (Rejected, OSError, subprocess.SubprocessError) as error:
+        result["local"] = "changed"
+        result["local_error"] = str(error)
+        try:
+            result["local_main"] = local_main(control, prepared)
+        except (Rejected, OSError, subprocess.SubprocessError):
+            pass
+    return result
+
+
+def remote_facts(control, prepared, publication, result):
+    repo, candidate = prepared["repository"]["root"], prepared["candidate"]["commit"]
+    head = remote_head(control, repo, publication)
+    result["head"] = head
+    relation = remote_relation(control, repo, publication, head, candidate)
+    result["remote"] = relation if relation != "not-integrated" else (
+        "missing" if head == prepared["remote_base"]["commit"] else "stale")
+    result["externally_present"] = relation in ("current", "integrated") and (
+        not result["attempt"] or bool(result["promotion"] and
+                                      load(result["promotion"]).get("externally_present")))
+    return relation
+
+
+def status(args):
+    path = physical_path(args.integration)
+    prepared, control = preparation(path)
+    with integration_lock(prepared["repository"]):
+        publication = selected_target(control, prepared, args.remote)
+        result = result_facts(path, prepared, control, publication)
+        try:
+            remote_facts(control, prepared, publication, result)
+            if prepared["repository"]["kind"] == "jj":
+                require(not jj_read(control, prepared["repository"]["root"], "bookmark", "list",
+                                    "--tracked", "exact:" + prepared["branch"]).stdout.strip(),
+                        "local main was retracked; observation cannot import")
+            observe_head(control, prepared, publication, result["head"],
+                         f"refs/remotes/honey-{prepared['transaction']}/status-{uuid.uuid4().hex}")
+        except (Rejected, OSError, subprocess.SubprocessError) as error:
+            result["error"] = str(error)
+        return result
 
 
 def land(args):
-    result = None
-    try:
-        with sandbox_launcher():
-            result, journal = land_candidate(args)
-    except BaseException as error:
-        if result is not None:
-            result.update(cleanup_error=str(error) or "interrupted", finished=now())
-            save(journal, result)
-        raise
-    return result
+    with sandbox_launcher():
+        return land_candidate(args)
 
 
 def land_candidate(args):
-    state = outside(args.state_dir, args.repo)
-    state.mkdir(parents=True, exist_ok=True)
-    with (state / "landing.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        transaction = {"schema": 1, "started": now(), "status": "checking"}
-        journal = state / (uuid.uuid4().hex + ".json")
-        save(journal, transaction)
+    path = physical_path(args.integration)
+    prepared, control = preparation(path)
+    repo, candidate = prepared["repository"]["root"], prepared["candidate"]["commit"]
+    base, remote = prepared["base"]["commit"], prepared["remote_base"]["commit"]
+    directory = path.parent
+    with integration_lock(prepared["repository"]) as state:
+        require(preparation(path)[0] == prepared, "prepared integration changed while waiting for lock")
+        pending_promotion(state, prepared["transaction"])
+        publication = selected_target(control, prepared, args.remote)
+        result = result_facts(path, prepared, control, publication)
+        retained, record, checked_control = accepted_evidence(args.evidence, repo)
+        require(record["schema"] == 2 and record["integration"] == integration_binding(path, prepared),
+                "feature-only evidence cannot publish; verify the prepared integration")
+        require(control.identities == checked_control.identities, "landing controls differ from verification")
+        reviewed(args.review, record, retained)
+        require(descendant(control, repo, base, candidate) and descendant(control, repo, remote, candidate),
+                "candidate is not fast-forward from both accepted baselines")
+        if prepared["repository"]["kind"] == "jj":
+            untracked = jj_read(control, repo, "bookmark", "list", "--tracked", "exact:" + prepared["branch"]).stdout
+            require(not untracked.strip(), "local main was retracked; prepare again")
+        relation = remote_facts(control, prepared, publication, result)
+        if relation in ("current", "integrated") and result["promotion"]:
+            require(result["local"] == "promoted", "local promotion changed; no new publication")
+            promote(path, prepared, control, retained, args.review)
+            return result
+        require(result["head"] == remote or result["promotion"],
+                "stale remote integration base; re-integrate, reverify and review")
+        # Unknown sends to this physical target/ref block every new send while
+        # their old expected head remains current, even for a different candidate.
+        for previous_path in (state / "transactions").glob("*/attempts/*.json"):
+            previous = load(previous_path)
+            if (previous.get("status") in ("publishing", "unknown") and
+                    previous.get("argv") and previous.get("ref") == publication.ref and
+                    publication_may_share_target(previous["target_identity"], publication.identity)):
+                require(result["head"] != previous["remote_base"] or relation in ("current", "integrated"),
+                        "earlier publication is uncertain; inspect remote, never retry automatically")
+        adr_recheck(control, record, retained)
+        receipt = promote(path, prepared, control, retained, args.review,
+                          externally_present=relation in ("current", "integrated"))
+        result.update(local="promoted", local_main=candidate, promotion=str(receipt))
+        # Rerun both sealed-history checks after local activation. Every mutable
+        # input and the complete live default are reopened after remote I/O.
+        publication = selected_target(control, prepared, args.remote)
+        adr_recheck(control, record, retained)
+        relation = remote_facts(control, prepared, publication, result)
+        if relation in ("current", "integrated"):
+            result["externally_present"] = True
+            return result
+        require(result["head"] == remote, "remote changed after local promotion; prepare again")
+        # A transport observation can block while another writer changes live
+        # files. Recheck after it, before the first snapshot-capable send hook.
+        require(preparation(path)[0] == prepared, "prepared integration changed before publication")
+        _, fresh_record, _ = accepted_evidence(args.evidence, repo)
+        require(fresh_record == record, "verification evidence changed before publication")
+        reviewed(args.review, record, retained)
+        selected_target(control, prepared, args.remote)
+        promote(path, prepared, control, retained, args.review)
+        require(result["local"] == "promoted", "local promotion changed before publication")
+        attempts = state_directory(directory / "attempts")
+        journal = attempts / (uuid.uuid4().hex + ".json")
+        ref = publication.ref
+        argv = [*control.git_context(repo), "-c", "push.followTags=false",
+                "-c", "push.recurseSubmodules=check", "push", "--porcelain", "--atomic",
+                "--no-follow-tags", "--recurse-submodules=check",
+                f"--force-with-lease={ref}:{remote}", publication.alias, f"{candidate}:{ref}"]
+        attempt = {"schema": 2, "candidate": candidate, "remote_base": remote, "ref": ref,
+                   "target_identity": publication.identity, "endpoint": publication.endpoint,
+                   "integration": integration_binding(path, prepared), "promotion": digest(directory / "local.json"),
+                   "argv": [control.path("git"), "--no-replace-objects", *argv],
+                   "transport_config": dict(publication.config), "status": "publishing",
+                   "head_before": remote, "head_after": None, "returncode": None, "reason": None,
+                   "stdout": "", "stderr": "", "started": now()}
+        save(journal, attempt)
+        result["attempt"] = str(journal)
         try:
-            retained, record, control = accepted_evidence(args.evidence, args.repo)
-            reviewed(args.review, record, retained)
-            candidate = commit(control, args.repo, record["candidate"])
-            base = commit(control, args.repo, record["base"])
-            require(candidate != base and descendant(control, args.repo, base, candidate),
-                    "non-fast-forward candidate rejected")
-            publication = target(control, args)
-            ref = publication.ref
-            transaction.update(remote=publication.endpoint, target_identity=publication.identity,
-                               ref=ref, expected=base, candidate=candidate)
-            previous = [load(path) for path in state.glob("*.json") if path != journal]
-            uncertain = any(item.get("status") in ("publishing", "unknown") and item.get("argv") and
-                            item.get("candidate") == candidate and
-                            publication_may_share_target(item["target_identity"], publication.identity) and
-                            item.get("ref") == ref for item in previous)
-            if uncertain:
-                transaction["status"] = "unknown"
-            head = remote_head(control, args.repo, publication)
-            transaction["observed"] = head
-            relation = remote_relation(control, args.repo, publication, head, candidate)
+            pushed = control.git_command(*argv, ok=False, config=publication.config)
+            attempt.update(returncode=pushed.returncode, stdout=pushed.stdout, stderr=pushed.stderr)
+        except (Rejected, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            attempt["reason"] = str(error) or "interrupted"
+        attempt["status"] = "unknown"
+        save(journal, attempt)
+        result["remote"], result["head"] = "unknown", None
+        try:
+            relation = remote_facts(control, prepared, publication, result)
             if relation in ("current", "integrated"):
-                transaction["status"] = relation
+                attempt["status"] = relation
+            elif (attempt["returncode"] not in (None, 0) and
+                  re.search(r"(?m)^!\t[^\n]*\[(?:remote )?rejected\]", attempt["stdout"])):
+                attempt["status"] = "rejected"
+                attempt["reason"] = "remote explicitly rejected publication"
             else:
-                require(head == base, "stale integration base; re-integrate, reverify and review")
-                require(not uncertain, "earlier publication is uncertain; inspect remote, never retry automatically")
-                check = record["checks"][0]
-                control_paths, control_literals = control.protection
-                files, literals = protections((*external_identities(record), *tool_paths(check["tool"])))
-                env, paths = judge_context(control, retained)
-                adr = command(sandbox_command(
-                    check["argv"], [paths["candidate"], paths["trusted"], *control_paths, *files],
-                    (*control_literals, *literals)), cwd=paths["trusted"], env=env)
-                transaction["adr_stdout"], transaction["adr_stderr"] = adr.stdout, adr.stderr
-                validate_external(record)
-                argv = [*control.git_context(args.repo), "-c", "push.followTags=false",
-                        "-c", "push.recurseSubmodules=check", "push", "--porcelain", "--atomic",
-                        "--no-follow-tags", "--recurse-submodules=check",
-                        f"--force-with-lease={ref}:{base}", publication.alias, f"{candidate}:{ref}"]
-                transaction["argv"] = [control.path("git"), "--no-replace-objects", *argv]
-                transaction["transport_config"] = dict(publication.config)
-                transaction["status"] = "publishing"
-                save(journal, transaction)
-                transaction["status"] = "unknown"
-                try:
-                    pushed = control.git_command(*argv, ok=False, config=publication.config)
-                    transaction.update(returncode=pushed.returncode, stdout=pushed.stdout, stderr=pushed.stderr)
-                except (Rejected, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-                    transaction["publication_error"] = str(error) or "interrupted"
-                try:
-                    readback = remote_head(control, args.repo, publication)
-                    transaction["readback"] = readback
-                    relation = remote_relation(control, args.repo, publication, readback, candidate)
-                    if relation in ("current", "integrated"):
-                        transaction["status"] = relation
-                    elif transaction.get("returncode") not in (None, 0):
-                        transaction["status"] = "rejected"
-                        transaction["error"] = "remote rejected publication; no retry"
-                    else:
-                        transaction["error"] = "publication outcome uncertain; inspect remote, no retry"
-                except (Rejected, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-                    transaction["error"] = f"publication outcome uncertain; no retry: {error}"
-        except AncestryUnknown as error:
-            transaction["status"], transaction["error"] = "unknown", str(error)
-        except (Rejected, OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
-            if transaction["status"] not in ("publishing", "unknown"):
-                transaction["status"] = "rejected"
-            transaction["error"] = str(error) or "interrupted"
-        finally:
-            transaction["finished"] = now()
-            save(journal, transaction)
-        require(transaction["status"] in ("current", "integrated"),
-                f"landing {transaction['status']}: {transaction.get('error')}; transaction: {journal}")
-        return transaction, journal
+                attempt["reason"] = "publication outcome uncertain; no retry"
+        except (Rejected, OSError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            result["remote"] = "unknown"
+            attempt["reason"] = str(error) or "interrupted readback"
+        attempt["head_after"] = result["head"]
+        attempt["finished"] = now()
+        save(journal, attempt)
+        result.update(attempt=str(journal), returncode=attempt["returncode"])
+        if attempt["status"] in ("current", "integrated"):
+            # Only the actual bound endpoint's observation may update tracking.
+            try:
+                observe_head(control, prepared, publication, result["head"],
+                             f"refs/remotes/honey-{prepared['transaction']}/readback")
+            except (Rejected, OSError, subprocess.SubprocessError) as error:
+                result["observer_error"] = str(error)
+        require(attempt["status"] in ("current", "integrated"),
+                f"landing {attempt['status']}: {attempt['reason']}; attempt: {journal}")
+        facts = result_facts(path, prepared, control, publication)
+        result.update({key: facts[key] for key in ("local", "local_main", "promotion")})
+        return result
 
 
 def parser():
@@ -1722,10 +2436,11 @@ def parser():
     task.add_argument("--task-dir", required=True)
     task.add_argument("--name")
     check = sub.add_parser("verify", help="retain exact-candidate evidence")
-    check.add_argument("--repo", required=True)
-    check.add_argument("--base", required=True)
+    check.add_argument("--integration")
+    check.add_argument("--repo")
+    check.add_argument("--base")
     check.add_argument("--implementation-author", required=True)
-    identity = check.add_mutually_exclusive_group(required=True)
+    identity = check.add_mutually_exclusive_group()
     identity.add_argument("--candidate")
     identity.add_argument("--finalize", action="store_true")
     plan = check.add_mutually_exclusive_group(required=True)
@@ -1739,15 +2454,20 @@ def parser():
     reviewer.add_argument("--reviewer", required=True)
     reviewer.add_argument("--scope-confirmed", action="store_true")
     reviewer.add_argument("--verifier-upgrade-reviewed", action="store_true")
+    integration = sub.add_parser("integrate", help="prepare an exact central integration without moving default")
+    integration.add_argument("--repo", required=True)
+    integration.add_argument("--base", required=True)
+    integration.add_argument("--head", nargs=2, action="append", default=[], metavar=("SOURCE", "FULL_ID"))
+    integration.add_argument("--remote", required=True)
+    integration.add_argument("--branch", default="main")
+    integration.add_argument("--git-only", action="store_true")
     for name in ("land", "status"):
-        action = sub.add_parser(name, help="publish or reconcile actual remote state")
-        action.add_argument("--repo", required=True)
-        action.add_argument("--evidence", required=True)
-        action.add_argument("--remote", required=True)
-        action.add_argument("--branch", default="main")
+        action = sub.add_parser(name, help="promote locally then publish, or observe actual state")
+        action.add_argument("--integration", required=True)
+        action.add_argument("--remote")
         if name == "land":
+            action.add_argument("--evidence", required=True)
             action.add_argument("--review", required=True)
-            action.add_argument("--state-dir", required=True)
     return cli
 
 
@@ -1755,7 +2475,8 @@ def main():
     args = parser().parse_args()
     previous = signal.signal(signal.SIGTERM, lambda signum, frame: signal.default_int_handler(signum, frame))
     try:
-        result = {"workspace": workspace, "verify": verify, "review": review, "land": land, "status": status}[args.command](args)
+        result = {"workspace": workspace, "integrate": integrate, "verify": verify, "review": review,
+                  "land": land, "status": status}[args.command](args)
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
     except (Rejected, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:

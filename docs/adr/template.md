@@ -1,12 +1,12 @@
 # decision record template
 
-copy the fenced document into a new entry's `README.md`. replace every placeholder before publication. use the actual UTC first-publication date for `recorded`; correct a draft's planned date before landing if necessary. omit `decided` unless the earlier decision date is known. add either `revises: "<predecessor-id>"` or `supersedes: "<predecessor-id>"` for a follow-up, never both. see the [format reference](README.md).
+copy the fenced document into a new entry's `README.md`. replace every placeholder before first accepted landing on local `main`. use that landing's actual UTC date for `recorded`; correct a draft's planned date before landing if necessary. local acceptance seals the record even when remote publication is pending. omit `decided` unless the earlier decision date is known. add either `revises: "<predecessor-id>"` or `supersedes: "<predecessor-id>"` for a follow-up, never both. see the [format reference](README.md).
 
 ```markdown
 ---
 schema: 1
 id: "<id>"
-recorded: "<actual-UTC-publication-date>"
+recorded: "<actual-UTC-local-main-acceptance-date>"
 ---
 
 # <decision title>

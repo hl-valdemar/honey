@@ -18,12 +18,12 @@ use the [template](template.md). schema 1 permits only these frontmatter keys:
 | --- | --- |
 | `schema` | required integer `1`. |
 | `id` | required quoted decimal string matching the folder name exactly. |
-| `recorded` | required valid `YYYY-MM-DD` UTC calendar date of first accepted publication on `main`. |
+| `recorded` | required valid `YYYY-MM-DD` UTC calendar date of first accepted landing on local `main`. |
 | `decided` | optional valid date of the decision, only when known. |
 | `revises` | optional quoted predecessor ID, for a refinement retaining the overall approach. |
 | `supersedes` | optional quoted predecessor ID, for a complete replacement. |
 
-use at most one predecessor field. quote dates in frontmatter. omit unknown decision dates rather than reconstructing them. draft publication dates must be checked against the actual UTC landing date before first publication. a draft date does not prove publication occurred.
+use at most one predecessor field. quote dates in frontmatter. omit unknown decision dates rather than reconstructing them. check draft dates against actual UTC before first accepted landing on local `main`. local acceptance seals the record even when remote publication is pending. never amend a promoted record's date; resolve later corrections append-only. a draft date does not prove acceptance occurred.
 
 put the title in one Markdown H1. include `context`, `decision`, `rationale`, `consequences`, and `evidence` sections. follow-ups also include `changes from predecessor` and a relative Markdown link to the predecessor. every follow-up restates the complete resulting decision, including retained requirements. readers must not need to apply textual amendments.
 
@@ -47,7 +47,7 @@ state the decision and enough rationale in the main document. attachments supply
 
 use relative links for local documents. new links must resolve inside the repository. accepted links are not repaired in place when mutable source paths move. cite source revisions where the historical source identity matters.
 
-`tooling/adr.py` is the structural validator. it compares explicit accepted-base and candidate commit identities. its intended checks cover frozen content, metadata, required sections, predecessor relationships, and new local links. `tooling/test_adr.py` contains its focused regression cases. those checks must be demonstrated before enforcement. validation does not decide whether a change warrants an ADR, whether `revises` is the right classification, whether rationale is truthful, or whether implementation conforms. those are review responsibilities. a local validator is not tamper-proof server enforcement.
+`tooling/adr.py` is the structural validator. it compares explicit accepted-base and candidate commit identities. integration uses the same trusted local-base checker against both accepted local and published remote bases when distinct, preserving both frozen histories. its intended checks cover frozen content, metadata, required sections, predecessor relationships, and new local links. `tooling/test_adr.py` contains its focused regression cases. those checks must be demonstrated before enforcement. validation does not decide whether a change warrants an ADR, whether `revises` is the right classification, whether rationale is truthful, or whether implementation conforms. those are review responsibilities. a local validator is not tamper-proof server enforcement.
 
 ## existing records
 
@@ -55,3 +55,4 @@ use relative links for local documents. new links must resolve inside the reposi
 - [0002: append-only ADR convention](0002/README.md) defines the new format.
 - [0003: authority, parallel work, and autonomous delivery](0003/README.md) defines workflow authority and landing requirements.
 - [0004: admission execution and process lifetimes](0004/README.md) records the internal architecture selected from implementation experiments.
+- [0005: local-first integration and publication](0005/README.md) revises 0003 and states the complete current authority and delivery decision. 0004 remains independently applicable.
