@@ -760,6 +760,8 @@ class ControlTools:
         self.environment = git_environment()
         self.identities = {}
         self.repositories = {}
+        self.revisions = {}
+        self.trees = {}
         roots = (*roots, repo) if repo is not None else roots
         cwd = Path.cwd()
         native = repo is not None and (Path(repo) / ".jj").exists()
@@ -838,6 +840,11 @@ class ControlTools:
         result = physical_path(location.stdout.strip())
         self.repositories[repo] = lookup, result, object_binding(result)
         return result
+
+    def object_key(self, repo, oid):
+        require(bool(IDENTITY.fullmatch(oid)), "use a full commit ID, not a revision expression")
+        identity = object_binding(self.gitdir(repo))
+        return identity["path"], *identity["object"], oid
 
     def git_context(self, repo):
         # Keep Git's relative transport paths rooted in the task checkout,
@@ -1476,7 +1483,7 @@ def validate_external(record):
     validate_tools([*record["control_tools"].values(), *(check["tool"] for check in record["checks"])])
 
 
-def accepted_evidence(path, repo=None):
+def accepted_evidence(path, repo=None, *, control=None):
     evidence = outside(path, repo) if repo is not None else physical_path(path)
     record = load(evidence / "evidence.json")
     require(record.get("schema") in (1, 2) and record.get("complete") is True and record.get("status") == "ready",
@@ -1488,7 +1495,7 @@ def accepted_evidence(path, repo=None):
     expected = ["adr"] + (["adr-remote"] if len(adr_bases) == 2 else []) + [
         c["name"] for c in record["plan"]["checks"]]
     if record["schema"] == 2:
-        prepared, _ = preparation(record["integration"]["path"])
+        prepared, _ = preparation(record["integration"]["path"], control=control)
         require(integration_binding(record["integration"]["path"], prepared) == record["integration"],
                 "stale integration evidence")
         require(record["base"] == prepared["base"]["commit"] and
@@ -1701,9 +1708,13 @@ def jj_id(control, repo, expression):
 
 
 def revision(control, repo, oid):
-    oid = commit(control, repo, oid)
-    values = control.git(repo, "show", "-s", "--format=%T%n%P", oid).stdout.splitlines()
-    return {"commit": oid, "tree": values[0], "parents": values[1].split() if len(values) > 1 else []}
+    key = control.object_key(repo, oid)
+    if key not in control.revisions:
+        commit(control, repo, oid)
+        values = control.git(repo, "show", "-s", "--format=%T%n%P", oid).stdout.splitlines()
+        control.revisions[key] = {"commit": oid, "tree": values[0],
+                                  "parents": values[1].split() if len(values) > 1 else []}
+    return control.revisions[key]
 
 
 def object_binding(path):
@@ -1934,7 +1945,7 @@ def integration_binding(path, prepared):
             "repository": prepared["repository"]}
 
 
-def preparation(path):
+def preparation(path, *, control=None):
     path = physical_path(path)
     value = load(path)
     require(isinstance(value, dict) and value.get("schema") == 2, "schema2 prepared integration required")
@@ -1944,7 +1955,11 @@ def preparation(path):
     require(repository["kind"] in ("jj", "git"), "invalid repository kind")
     expected = workflow_state(repository) / "transactions" / value["transaction"] / "prepared.json"
     require(path == expected and not path.is_symlink(), "prepared integration is outside canonical state")
-    control = ControlTools(repository["root"], retained=value["control_tools"])
+    if control is None:
+        control = ControlTools(repository["root"], retained=value["control_tools"])
+    else:
+        require(control.identities == value["control_tools"], "integration control tools changed")
+        validate_tools(control.identities.values())
     require(repository_binding(control, repository["root"], repository["kind"] == "git") == repository,
             "central repository or default identity changed")
     revisions = {}
@@ -1964,6 +1979,9 @@ def preparation(path):
 
 
 def tree_manifest(control, repo, oid):
+    key = control.object_key(repo, oid)
+    if key in control.trees:
+        return control.trees[key]
     result = {}
     for entry in control.git(repo, "ls-tree", "-r", "-z", oid).stdout.split("\0"):
         if entry:
@@ -1972,6 +1990,7 @@ def tree_manifest(control, repo, oid):
             require(kind == "blob" and mode in ("100644", "100755", "120000"),
                     "unsupported default materialization (submodule or special entry)")
             result[name] = [mode, object_id]
+    control.trees[key] = result
     return result
 
 
@@ -2320,11 +2339,11 @@ def land_candidate(args):
     base, remote = prepared["base"]["commit"], prepared["remote_base"]["commit"]
     directory = path.parent
     with integration_lock(prepared["repository"]) as state:
-        require(preparation(path)[0] == prepared, "prepared integration changed while waiting for lock")
+        require(preparation(path, control=control)[0] == prepared, "prepared integration changed while waiting for lock")
         pending_promotion(state, prepared["transaction"])
         publication = selected_target(control, prepared, args.remote)
         result = result_facts(path, prepared, control, publication)
-        retained, record, checked_control = accepted_evidence(args.evidence, repo)
+        retained, record, checked_control = accepted_evidence(args.evidence, repo, control=control)
         require(record["schema"] == 2 and record["integration"] == integration_binding(path, prepared),
                 "feature-only evidence cannot publish; verify the prepared integration")
         require(control.identities == checked_control.identities, "landing controls differ from verification")
@@ -2365,8 +2384,8 @@ def land_candidate(args):
         require(result["head"] == remote, "remote changed after local promotion; prepare again")
         # A transport observation can block while another writer changes live
         # files. Recheck after it, before the first snapshot-capable send hook.
-        require(preparation(path)[0] == prepared, "prepared integration changed before publication")
-        _, fresh_record, _ = accepted_evidence(args.evidence, repo)
+        require(preparation(path, control=control)[0] == prepared, "prepared integration changed before publication")
+        _, fresh_record, _ = accepted_evidence(args.evidence, repo, control=control)
         require(fresh_record == record, "verification evidence changed before publication")
         reviewed(args.review, record, retained)
         selected_target(control, prepared, args.remote)
