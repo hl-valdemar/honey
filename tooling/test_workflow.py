@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -3384,6 +3385,305 @@ class WorkflowCLI(unittest.TestCase):
             new = path.lstat()
             self.assertTrue(os.path.samestat(old, new), path)
             self.assertEqual(old.st_mode, new.st_mode, path)
+
+
+    def boundary_wrapper(self, program, name):
+        binary = shutil.which(program, path=self.env["PATH"])
+        self.assertIsNotNone(binary)
+        directory = self.root / name
+        directory.mkdir()
+        control, events = directory / "control.json", directory / "events.jsonl"
+        wrapper = directory / program
+        wrapper.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f'''\
+            import json, os, subprocess, sys
+            from pathlib import Path
+            control, events = Path({str(control)!r}), Path({str(events)!r})
+            args = sys.argv[1:]
+            if not control.exists():
+                os.execv({binary!r}, [{binary!r}, *args])
+            spec = json.loads(control.read_text())
+            if not all(token in args for token in spec["match"]):
+                os.execv({binary!r}, [{binary!r}, *args])
+            number = len(events.read_text().splitlines()) + 1 if events.exists() else 1
+            active = spec.get("at", 1) in (0, number)
+            if active and spec.get("when"):
+                active = subprocess.run(spec["when"], timeout=5).returncode == 0
+            if active and spec.get("before"):
+                subprocess.run(spec["before"], check=True, timeout=5)
+            result = subprocess.run([{binary!r}, *args])
+            with events.open("a") as out:
+                out.write(json.dumps({{"number": number, "argv": args, "returncode": result.returncode}}) + "\\n")
+            if active and result.returncode == 0 and spec.get("after"):
+                subprocess.run(spec["after"], check=True, timeout=5)
+            raise SystemExit(spec.get("exit", result.returncode) if active and result.returncode == 0 else result.returncode)
+            '''))
+        wrapper.chmod(0o755)
+        self.env["PATH"] = str(directory) + os.pathsep + self.env["PATH"]
+        return control, events, binary
+
+    def test_final_target_relocation_never_sends_to_stale_endpoint(self):
+        candidate = self.candidate()
+        central = self.central_at()
+        self.run_command("git", "-C", central, "remote", "add", "delivery", self.remote)
+        control, events, binary = self.boundary_wrapper("git", "relocation-control")
+        evidence, _ = self.delivery_verify(candidate, remote="delivery")
+        review, _ = self.review(evidence)
+        moved, count = self.root / "relocated.git", self.root / "relocation-receives"
+        decoy, stale_count = self.root / "old-path-repository.git", self.root / "stale-endpoint-receives"
+        self.run_command(binary, "clone", "-q", "--bare", self.remote, decoy)
+        hook = decoy / "hooks/pre-receive"
+        hook.write_text(f"#!/bin/sh\ncat >> '{stale_count}'\n")
+        hook.chmod(0o755)
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text(f"#!/bin/sh\ncat >> '{count}'\n")
+        hook.chmod(0o755)
+        activated = ("import subprocess; "
+                     f"head=subprocess.run([{binary!r}, '-C', {str(central)!r}, 'rev-parse', 'HEAD'], "
+                     "text=True, capture_output=True, check=True).stdout.strip(); "
+                     f"raise SystemExit(head != {candidate!r})")
+        action = ("from pathlib import Path; import subprocess; "
+                  f"Path({str(self.remote)!r}).rename({str(moved)!r}); "
+                  f"Path({str(decoy)!r}).rename({str(self.remote)!r}); "
+                  f"subprocess.run([{binary!r}, '-C', {str(central)!r}, 'remote', 'set-url', "
+                  f"'delivery', {str(moved)!r}], check=True); Path({str(control)!r}).unlink()")
+        control.write_text(json.dumps({"match": ["ls-remote"], "at": 0,
+                                       "when": [sys.executable, "-c", activated],
+                                       "after": [sys.executable, "-c", action]}))
+        result = self.land(evidence, review, good=False)
+        self.assertTrue(moved.is_dir(), "post-activation observation did not trigger relocation")
+        self.assertEqual(self.head(), self.base, "publication reached the old endpoint's separate repository")
+        self.assertFalse(stale_count.exists())
+        self.assertGreaterEqual(len(events.read_text().splitlines()), 2)
+        attempts = self.attempts(evidence)
+        if result.returncode:
+            self.assertFalse(attempts, result.stdout + result.stderr)
+            self.assertFalse(count.exists())
+            self.assertEqual(self.run_command(binary, "--git-dir", moved, "rev-parse",
+                                              "refs/heads/main").stdout.strip(), self.base)
+        else:
+            self.assertEqual(json.loads(result.stdout)["remote"], "current")
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0]["endpoint"], str(moved))
+        control.unlink(missing_ok=True)
+        self.land(evidence, review, remote=moved)
+        self.land(evidence, review, remote=moved)
+        self.assertEqual(self.run_command(binary, "--git-dir", moved, "rev-parse",
+                                          "refs/heads/main").stdout.strip(), candidate)
+        self.assertEqual(self.run_command(binary, "-C", central, "rev-parse", "HEAD").stdout.strip(), candidate)
+        self.assertEqual(self.run_command(binary, "-C", central, "status", "--porcelain=v1").stdout.strip(), "")
+        self.assertEqual(count.read_text().splitlines(), [f"{self.base} {candidate} refs/heads/main"])
+        self.assertEqual(self.head(), self.base)
+        self.assertFalse(stale_count.exists())
+        self.assertTrue(all(attempt["endpoint"] == str(moved) for attempt in self.attempts(evidence)))
+
+    def test_unknown_attempt_observation_order_keeps_uncertainty_live(self):
+        first = self.candidate()
+        control, events, binary = self.boundary_wrapper("git", "unknown-order-control")
+        evidence, _ = self.delivery_verify(first)
+        review, _ = self.review(evidence)
+        count = self.lose_local_routing_readback(first, evidence, review, self.remote, self.remote, "ordering")
+        unknown, = self.attempts(evidence)
+        self.assertEqual(unknown["status"], "unknown")
+        (self.remote / "hooks/post-receive").unlink()
+        writer = self.root / "ordering-writer"
+        self.run_command(binary, "clone", "-q", self.remote, writer)
+        (writer / "remote.txt").write_text("remote advance\n")
+        divergent = self.record(writer, self.base, "remote divergence")
+        self.run_command(binary, "-C", writer, "push", self.remote, f"{divergent}:refs/heads/object-pool")
+        (self.seed / "next.txt").write_text("next feature\n")
+        next_head = self.record(self.seed, first, "next feature")
+
+        def set_head(oid):
+            self.run_command(binary, "--git-dir", self.remote, "update-ref", "refs/heads/main", oid)
+
+        def sequence(initial, final):
+            set_head(initial)
+            events.unlink(missing_ok=True)
+            control.write_text(json.dumps({"match": ["ls-remote"], "at": 2,
+                "before": [binary, "--git-dir", str(self.remote), "update-ref", "refs/heads/main", final]}))
+
+        sequence(divergent, self.base)
+        self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+        self.assertEqual(self.attempts(evidence), [unknown])
+        control.unlink()
+        set_head(divergent)
+        fresh, _ = self.delivery_verify(next_head, base=first)
+        fresh_review, _ = self.review(fresh)
+        prepared = self.integrations[str(fresh)]
+        for initial, final in ((self.base, divergent), (divergent, self.base)):
+            with self.subTest(initial=initial, final=final):
+                sequence(initial, final)
+                self.assertNotEqual(self.land(fresh, fresh_review, good=False).returncode, 0)
+                self.assertEqual(self.run_command(binary, "-C", self.central, "rev-parse", "HEAD").stdout.strip(), first)
+                self.assertFalse((self.central / "next.txt").exists())
+                self.assertFalse((Path(prepared["state"]) / "local.json").exists())
+                self.assertFalse(self.attempts(fresh))
+                self.assertEqual(self.attempts(evidence), [unknown])
+                self.assertEqual(count.read_text().splitlines(), ["received"])
+        control.unlink()
+        set_head(divergent)
+        events.unlink(missing_ok=True)
+        activated = ("import subprocess; "
+                     f"head=subprocess.run([{binary!r}, '-C', {str(self.central)!r}, 'rev-parse', 'HEAD'], "
+                     "text=True, capture_output=True, check=True).stdout.strip(); "
+                     f"raise SystemExit(head != {prepared['candidate']!r})")
+        restore = ("import subprocess; from pathlib import Path; "
+                   f"subprocess.run([{binary!r}, '--git-dir', {str(self.remote)!r}, 'update-ref', "
+                   f"'refs/heads/main', {self.base!r}], check=True); Path({str(control)!r}).unlink()")
+        control.write_text(json.dumps({"match": ["ls-remote"], "at": 0,
+                                       "when": [sys.executable, "-c", activated],
+                                       "before": [sys.executable, "-c", restore]}))
+        self.assertNotEqual(self.land(fresh, fresh_review, good=False).returncode, 0)
+        self.assertFalse(control.exists(), "restoration must follow real local acceptance")
+        self.assertEqual(self.run_command(binary, "-C", self.central, "rev-parse", "HEAD").stdout.strip(),
+                         prepared["candidate"])
+        self.assertEqual(self.head(), self.base)
+        self.assertFalse(self.attempts(fresh))
+        self.assertEqual(count.read_text().splitlines(), ["received"])
+        self.assertEqual(self.attempts(evidence), [unknown])
+        set_head(divergent)
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text(f"#!/bin/sh\ncat >> '{count}'\n")
+        hook.chmod(0o755)
+        self.land(fresh, fresh_review)
+        self.land(fresh, fresh_review)
+        self.assertEqual(self.head(), prepared["candidate"])
+        self.assertEqual(count.read_text().splitlines(),
+                         ["received", f"{divergent} {prepared['candidate']} refs/heads/main"])
+        self.assertEqual(self.attempts(evidence), [unknown])
+
+    def test_withdrawn_admission_before_activation_never_seals_changed_bytes(self):
+        candidate = self.candidate()
+        original_path, original_remote = self.env["PATH"], self.remote
+        for artifact, present in (("review", False), ("stdout", True)):
+            with self.subTest(artifact=artifact, already_present=present):
+                self.env["PATH"] = original_path
+                self.remote = self.root / ("withdrawal-" + artifact + ".git")
+                self.run_command("git", "clone", "-q", "--bare", original_remote, self.remote)
+                self.central = self.root / ("withdrawal-" + artifact)
+                self.central_at()
+                if present:
+                    self.run_command("git", "-C", self.seed, "push", self.remote, f"{candidate}:refs/heads/main")
+                control, events, _ = self.boundary_wrapper("git", "withdrawal-control-" + artifact)
+                prepared = self.prepare(None if present else candidate)
+                evidence, _ = self.verify(prepared=prepared)
+                review, _ = self.review(evidence)
+                record = json.loads((evidence / "evidence.json").read_text())
+                output = evidence / record["checks"][-1]["stdout"]
+                original_review, original_output = review.read_bytes(), output.read_bytes()
+                if artifact == "review":
+                    action = ("import json; from pathlib import Path; "
+                              f"p=Path({str(review)!r}); r=json.loads(p.read_text()); "
+                              "r['decision']='withdraw'; p.write_text(json.dumps(r))")
+                else:
+                    action = (f"from pathlib import Path; p=Path({str(output)!r}); "
+                              "p.write_bytes(p.read_bytes()+b'withdrawn output\\n')")
+                control.write_text(json.dumps({"match": ["ls-remote"],
+                                               "after": [sys.executable, "-c", action]}))
+                index = (self.central / ".git/index").read_bytes()
+                self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+                self.assertTrue(events.exists())
+                self.assertEqual(self.run_command("git", "-C", self.central, "rev-parse", "HEAD").stdout.strip(), self.base)
+                self.assertEqual((self.central / ".git/index").read_bytes(), index)
+                self.assertFalse((self.central / "feature.txt").exists())
+                self.assertEqual(self.head(), candidate if present else self.base)
+                self.assertFalse(self.attempts(evidence))
+                self.assertFalse((Path(prepared["state"]) / "local.json").exists())
+                self.assertEqual(json.loads(self.observe(evidence).stdout)["local"], "unpromoted")
+                control.unlink()
+                review.write_bytes(original_review)
+                output.write_bytes(original_output)
+                self.land(evidence, review)
+                self.assertEqual(self.head(), candidate)
+                self.assertEqual((self.central / "feature.txt").read_text(), "feature\n")
+                self.assertEqual(len(self.attempts(evidence)), 0 if present else 1)
+        self.env["PATH"], self.remote = original_path, original_remote
+
+    def test_interrupted_successor_protects_passthrough_before_bookmark_export(self):
+        (self.seed / ".gitignore").write_text("/cache.*\n")
+        self.base = self.record(self.seed, self.base, "passthrough policy")
+        self.run_command("git", "-C", self.seed, "push", self.remote, f"{self.base}:refs/heads/main")
+        candidate = self.candidate()
+        original_path, original_remote = self.env["PATH"], self.remote
+        for change in ("changed", "added", "deleted"):
+            with self.subTest(change=change):
+                self.env["PATH"] = original_path
+                self.remote = self.root / ("recovery-" + change + ".git")
+                self.run_command("git", "clone", "-q", "--bare", original_remote, self.remote)
+                self.central = self.root / ("recovery-" + change)
+                self.run_command("jj", "git", "clone", "--colocate", self.remote, self.central)
+                cache = self.central / "cache.bin"
+                cache.write_bytes(b"retained bytes\x00\n")
+                control, events, _ = self.boundary_wrapper("jj", "recovery-control-" + change)
+                evidence, _ = self.delivery_verify(candidate)
+                review, _ = self.review(evidence)
+                prepared = self.integrations[str(evidence)]
+                count = self.root / ("recovery-receives-" + change)
+                hook = self.remote / "hooks/pre-receive"
+                hook.write_text(f"#!/bin/sh\ncat >> '{count}'\n")
+                hook.chmod(0o755)
+                control.write_text(json.dumps({"match": ["edit"], "exit": 75}))
+                self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+                self.assertEqual(json.loads(events.read_text().splitlines()[0])["returncode"], 0)
+                control.unlink()
+                if change == "changed":
+                    cache.write_bytes(b"changed unowned bytes\n")
+                elif change == "added":
+                    (self.central / "cache.extra").write_text("new local artifact\n")
+                else:
+                    cache.unlink()
+                status = json.loads(self.observe(evidence).stdout)
+                self.assertEqual(status["local"], "changed")
+                self.assertFalse((Path(prepared["state"]) / "local.json").exists())
+                exact = self.jj_oid(self.central, "@")
+                self.assertEqual(self.jj_oid(self.central, "@-"), candidate)
+                index = (self.central / ".git/index").read_bytes()
+                self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+                self.assertEqual(self.jj_oid(self.central, "@"), exact)
+                self.assertEqual(self.jj_oid(self.central, "main"), self.base)
+                self.assertEqual(self.run_command("git", "-C", self.central, "rev-parse",
+                                                  "refs/heads/main").stdout.strip(), self.base)
+                self.assertEqual((self.central / ".git/index").read_bytes(), index)
+                self.assertFalse((Path(prepared["state"]) / "local.json").exists())
+                self.assertFalse(self.attempts(evidence))
+                self.assertFalse(count.exists())
+                self.assertEqual(self.head(), self.base)
+                if change == "changed":
+                    self.assertEqual(cache.read_bytes(), b"changed unowned bytes\n")
+                elif change == "added":
+                    self.assertEqual((self.central / "cache.extra").read_text(), "new local artifact\n")
+                else:
+                    self.assertFalse(cache.exists())
+        self.env["PATH"], self.remote = original_path, original_remote
+
+    def test_git_fast_forward_interruption_is_promoting_and_resumes_once(self):
+        (self.seed / ".gitignore").write_text("/cache.*\n")
+        self.base = self.record(self.seed, self.base, "passthrough policy")
+        self.run_command("git", "-C", self.seed, "push", self.remote, f"{self.base}:refs/heads/main")
+        candidate = self.candidate()
+        self.central_at()
+        cache = self.central / "cache.bin"
+        cache.write_bytes(b"retained bytes\x00\n")
+        control, events, binary = self.boundary_wrapper("git", "git-recovery-control")
+        evidence, _ = self.delivery_verify(candidate)
+        review, _ = self.review(evidence)
+        prepared = self.integrations[str(evidence)]
+        count = self.root / "git-recovery-receives"
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text(f"#!/bin/sh\ncat >> '{count}'\n")
+        hook.chmod(0o755)
+        control.write_text(json.dumps({"match": ["merge", "--ff-only"], "exit": 75}))
+        self.assertNotEqual(self.land(evidence, review, good=False).returncode, 0)
+        self.assertEqual(json.loads(events.read_text().splitlines()[0])["returncode"], 0)
+        control.unlink()
+        self.assertEqual(json.loads(self.observe(evidence).stdout)["local"], "promoting")
+        self.assertFalse((Path(prepared["state"]) / "local.json").exists())
+        self.land(evidence, review)
+        self.land(evidence, review)
+        self.assertEqual(self.head(), candidate)
+        self.assertEqual(self.run_command(binary, "-C", self.central, "rev-parse", "HEAD").stdout.strip(), candidate)
+        self.assertEqual(count.read_text().splitlines(), [f"{self.base} {candidate} refs/heads/main"])
+        self.assertEqual(len(self.attempts(evidence)), 1)
 
 if __name__ == "__main__":
     unittest.main()

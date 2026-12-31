@@ -161,6 +161,13 @@ def load(path):
     return json.loads(Path(path).read_text())
 
 
+def load_hashed(path):
+    path = Path(path)
+    require(not path.is_symlink(), f"symlink input: {path}")
+    data = path.read_bytes()
+    return json.loads(data), hashlib.sha256(data).hexdigest()
+
+
 # Keep launch spelling in filesystem lookup order. Safety decisions use the
 # vnode's actual spelling, including on normalization-insensitive APFS.
 def fd_path(descriptor):
@@ -1321,7 +1328,7 @@ def verify(args):
     if args.integration:
         require(not any((args.repo, args.base, args.candidate, args.finalize)),
                 "--integration cannot override repository, base or candidate")
-        prepared, _ = preparation(args.integration)
+        prepared, _, _ = preparation(args.integration)
         args.repo = prepared["repository"]["root"]
         args.base = prepared["base"]["commit"]
         args.candidate = prepared["candidate"]["commit"]
@@ -1357,12 +1364,11 @@ def verify_candidate(args, evidence, record):
         record.update(base=base, candidate=candidate, **{
             key: value for key, value in revision(control, repo, candidate).items() if key != "commit"})
         if args.integration:
-            prepared, prepared_control = preparation(args.integration)
+            prepared, prepared_control, integration = preparation(args.integration)
             require(prepared_control.identities == control.identities, "integration control tools changed")
             require(prepared["candidate"] == revision(control, repo, candidate),
                     "prepared candidate changed")
-            record.update(schema=2, integration=integration_binding(args.integration, prepared),
-                          remote_base=prepared["remote_base"]["commit"])
+            record.update(schema=2, integration=integration, remote_base=prepared["remote_base"]["commit"])
         require(base != candidate and descendant(control, repo, base, candidate),
                 "candidate must strictly descend from accepted base")
         changed = control.git(repo, "diff", "--no-renames", "--name-only", "-z", base, candidate).stdout.rstrip("\0").split("\0")
@@ -1483,9 +1489,15 @@ def validate_external(record):
     validate_tools([*record["control_tools"].values(), *(check["tool"] for check in record["checks"])])
 
 
+def validate_check_outputs(evidence, record):
+    for check in record["checks"]:
+        for stream in ("stdout", "stderr"):
+            require(digest(evidence / check[stream]) == check[stream + "_sha256"], "stale check output")
+
+
 def accepted_evidence(path, repo=None, *, control=None):
     evidence = outside(path, repo) if repo is not None else physical_path(path)
-    record = load(evidence / "evidence.json")
+    record, evidence_sha256 = load_hashed(evidence / "evidence.json")
     require(record.get("schema") in (1, 2) and record.get("complete") is True and record.get("status") == "ready",
             "verification evidence is incomplete or failed")
     require(record.get("checks") and all(check["status"] == "passed" for check in record["checks"]),
@@ -1495,9 +1507,8 @@ def accepted_evidence(path, repo=None, *, control=None):
     expected = ["adr"] + (["adr-remote"] if len(adr_bases) == 2 else []) + [
         c["name"] for c in record["plan"]["checks"]]
     if record["schema"] == 2:
-        prepared, _ = preparation(record["integration"]["path"], control=control)
-        require(integration_binding(record["integration"]["path"], prepared) == record["integration"],
-                "stale integration evidence")
+        prepared, _, integration = preparation(record["integration"]["path"], control=control)
+        require(integration == record["integration"], "stale integration evidence")
         require(record["base"] == prepared["base"]["commit"] and
                 record["remote_base"] == prepared["remote_base"]["commit"] and
                 {key: record[key] for key in ("candidate", "tree", "parents")} ==
@@ -1508,52 +1519,50 @@ def accepted_evidence(path, repo=None, *, control=None):
     require([check["name"] for check in record["checks"]] == expected, "required check evidence mismatch")
     validate_external(record)
     require(digest(record["adr_tool"]["retained_path"]) == record["adr_tool"]["sha256"], "trusted ADR checker changed")
-    for check in record["checks"]:
-        for stream in ("stdout", "stderr"):
-            require(digest(evidence / check[stream]) == check[stream + "_sha256"], "stale check output")
+    validate_check_outputs(evidence, record)
     root, trusted = evidence / "candidate", evidence / "trusted"
     control = ControlTools(repo, retained=record["control_tools"], roots=(root, trusted))
     clean(control, root, record["candidate"])
     clean(control, trusted, record["base"])
     tree = control.git(root, "rev-parse", record["candidate"] + "^{tree}").stdout.strip()
     require(tree == record["tree"], "candidate tree mismatch")
-    return evidence, record, control
+    return evidence, record, control, evidence_sha256
 
 
-def binding(record, evidence):
+def binding(record, evidence_sha256):
     result = {key: record[key] for key in ("base", "candidate", "tree", "parents", "implementation_author")} | {
-        "plan_sha256": record["plan_identity"]["sha256"],
-        "evidence_sha256": digest(Path(evidence) / "evidence.json")}
+        "plan_sha256": record["plan_identity"]["sha256"], "evidence_sha256": evidence_sha256}
     if record["schema"] == 2:
         result.update(integration=record["integration"], remote_base=record["remote_base"])
     return result
 
 
 def review(args):
-    evidence, record, _ = accepted_evidence(args.evidence)
+    _, record, _, evidence_sha256 = accepted_evidence(args.evidence)
     require(args.reviewer.strip() and args.reviewer != record["implementation_author"], "review must be independent of builder")
     require(args.scope_confirmed, "reviewer must confirm approved scope")
     require(not record["gate_changes"] or args.verifier_upgrade_reviewed,
             "reviewer must assess independent verifier upgrade evidence and criteria")
     path = Path(args.review)
     require(not path.exists(), "review artifact already exists; preserve old review and create a fresh one")
-    result = {"schema": record["schema"], **binding(record, evidence), "reviewer": args.reviewer,
+    result = {"schema": record["schema"], **binding(record, evidence_sha256), "reviewer": args.reviewer,
               "approved_scope": record["plan"]["approved_scope"], "scope_confirmed": True,
               "verifier_upgrade_reviewed": args.verifier_upgrade_reviewed, "decision": "approve", "recorded": now()}
     save(path, result)
     return result
 
 
-def reviewed(path, record, evidence):
-    review_record = load(path)
+def reviewed(path, record, evidence_sha256):
+    review_record, review_sha256 = load_hashed(path)
     require(review_record.get("schema") == record["schema"] and review_record.get("decision") == "approve",
             "independent approval required")
-    require(all(review_record.get(k) == v for k, v in binding(record, evidence).items()), "stale review identity")
+    require(all(review_record.get(k) == v for k, v in binding(record, evidence_sha256).items()), "stale review identity")
     require(review_record.get("reviewer") and review_record["reviewer"] != record["implementation_author"], "review is not independent")
     require(review_record.get("scope_confirmed") is True and
             review_record.get("approved_scope") == record["plan"]["approved_scope"], "review scope mismatch")
     require(not record["gate_changes"] or review_record.get("verifier_upgrade_reviewed") is True,
             "verifier upgrade criteria were not independently reviewed")
+    return review_sha256
 
 
 def publication_identity(control, repo, endpoint):
@@ -1940,14 +1949,9 @@ def integrate(args):
                 "lock": str(state / "lock")}
 
 
-def integration_binding(path, prepared):
-    return {"path": str(physical_path(path)), "sha256": digest(path), "transaction": prepared["transaction"],
-            "repository": prepared["repository"]}
-
-
 def preparation(path, *, control=None):
     path = physical_path(path)
-    value = load(path)
+    value, sha256 = load_hashed(path)
     require(isinstance(value, dict) and value.get("schema") == 2, "schema2 prepared integration required")
     require(isinstance(value.get("transaction"), str) and re.fullmatch(r"[a-f0-9]{32}", value["transaction"]),
             "invalid integration transaction")
@@ -1975,7 +1979,9 @@ def preparation(path, *, control=None):
            control.git(repository["root"], "rev-parse", value["pin"]).stdout.strip())
     require(pin == candidate, "integration retention pin changed")
     finalized(control, repository["root"], candidate)
-    return value, control
+    binding = {"path": str(path), "sha256": sha256, "transaction": value["transaction"],
+               "repository": repository}
+    return value, control, binding
 
 
 def tree_manifest(control, repo, oid):
@@ -2123,19 +2129,32 @@ def read_default(control, prepared, accepted):
     return state
 
 
-def selected_target(control, prepared, selector=None):
+def selected_target(control, prepared, selector=None, *, observed=None):
     publication = target(control, argparse.Namespace(repo=prepared["repository"]["root"],
                          branch=prepared["branch"], remote=selector or prepared["selector"]))
     pinned = prepared["publication"]
     require(publication.ref == pinned["ref"] and publication_may_share_target(pinned["identity"], publication.identity),
             "publication target changed; prepare a new integration")
+    if observed is not None:
+        # Only the synthetic transport alias and its config nonce may differ.
+        require((publication.endpoint, publication.identity, publication.ref) ==
+                (observed.endpoint, observed.identity, observed.ref),
+                "publication binding changed since remote observation; run land again")
     return publication
 
 
-def receipt_bindings(path, prepared, evidence, review):
-    return {"schema": 2, "integration": integration_binding(path, prepared),
-            "evidence": {"path": str(evidence), "sha256": digest(evidence / "evidence.json")},
-            "review": {"path": str(physical_path(review)), "sha256": digest(review)}}
+def landing_approval(args, integration, control):
+    evidence, record, checked_control, evidence_sha256 = accepted_evidence(
+        args.evidence, integration["repository"]["root"], control=control)
+    require(record["schema"] == 2 and record["integration"] == integration,
+            "feature-only evidence cannot publish; verify the prepared integration")
+    require(control.identities == checked_control.identities, "landing controls differ from verification")
+    review_path = physical_path(args.review, entry=True)
+    review_sha256 = reviewed(review_path, record, evidence_sha256)
+    bindings = {"schema": 2, "integration": integration,
+                "evidence": {"path": str(evidence), "sha256": evidence_sha256},
+                "review": {"path": str(review_path), "sha256": review_sha256}}
+    return evidence, record, bindings
 
 
 def adr_recheck(control, record, retained):
@@ -2157,19 +2176,27 @@ def same_promoted_default(current, sealed):
         name == "working_copy_operation" or current[name] == value for name, value in sealed.items())
 
 
-def promote(path, prepared, control, evidence, review, *, externally_present=False):
-    directory = Path(path).parent
+def validated_promotion(receipt_path, prepared, control, bindings):
+    receipt, sha256 = load_hashed(receipt_path)
+    require(all(receipt.get(key) == value for key, value in bindings.items()), "stale local promotion receipt")
+    candidate = prepared["candidate"]["commit"]
+    require(local_main(control, prepared) == candidate and
+            same_promoted_default(read_default(control, prepared, candidate), receipt["after"]),
+            "local promotion changed")
+    backing_main(control, prepared, candidate)
+    return sha256
+
+
+def same_passthrough(before, after):
+    return before["manifest"]["passthrough"] == after["manifest"]["passthrough"]
+
+
+def promote(directory, prepared, control, bindings, confirm_approval, *, externally_present):
     intent_path, receipt_path = directory / "promotion-intent.json", directory / "local.json"
-    bindings = receipt_bindings(path, prepared, evidence, review)
     repo, kind = prepared["repository"]["root"], prepared["repository"]["kind"]
     base, candidate = prepared["base"]["commit"], prepared["candidate"]["commit"]
     if receipt_path.exists():
-        receipt = load(receipt_path)
-        require(all(receipt.get(key) == value for key, value in bindings.items()), "stale local promotion receipt")
-        require(local_main(control, prepared) == candidate and
-                same_promoted_default(read_default(control, prepared, candidate), receipt["after"]),
-                "local promotion changed")
-        backing_main(control, prepared, candidate)
+        validated_promotion(receipt_path, prepared, control, bindings)
         return receipt_path
     if intent_path.exists():
         intent = load(intent_path)
@@ -2206,6 +2233,7 @@ def promote(path, prepared, control, evidence, review, *, externally_present=Fal
             successor = None
         intent = {**bindings, "before": before, "successor": successor,
                   "recovery": recovery, "externally_present": externally_present, "started": now()}
+        confirm_approval()
         save(intent_path, intent)
     main = local_main(control, prepared)
     require(main in (base, candidate), "local main changed during promotion")
@@ -2227,30 +2255,36 @@ def promote(path, prepared, control, evidence, review, *, externally_present=Fal
             # preflight. Normal jj edit can snapshot a nonparticipating editor.
             guarded = (successor + " & roots(ancestors(@ & " + active + ")):: & "
                        "roots(ancestors(bookmarks(exact:" + json.dumps(prepared["branch"]) + ") & " + base + "))::")
+            confirm_approval()
             control.jj("--at-op=@", "-R", repo, "--config", "snapshot.auto-update-stale=false",
                        "--config", "experimental-advance-branches.enabled-branches=[]", "edit", guarded)
-        require(jj_id(control, repo, "@") == successor, "default is not the exact owned successor")
-        after = read_default(control, prepared, candidate)
-        require(after["revision"]["commit"] == successor, "default changed after activation")
         if main == base:
             check_adr_dates(control, repo, (base, prepared["remote_base"]["commit"]), candidate)
+        after = read_default(control, prepared, candidate)
+        require(after["revision"]["commit"] == successor, "default is not the exact owned successor")
+        require(same_passthrough(intent["before"], after),
+                "protected local paths changed before moving or exporting main; preserve and inspect")
+        if main == base:
+            confirm_approval()
             jj_read(control, repo, "bookmark", "move", "exact:" + prepared["branch"],
                     "--from", base, "--to", candidate)
+        confirm_approval()
         jj_read(control, repo, "git", "export")
         require(control.git(repo, "rev-parse", "refs/heads/" + prepared["branch"]).stdout.strip() == candidate,
                 "accepted local main was not exported to backing Git")
-    else:
-        if main == base:
-            require(read_default(control, prepared, base) == intent["before"], "default changed before activation")
-            check_adr_dates(control, repo, (base, prepared["remote_base"]["commit"]), candidate)
-            control.git(repo, "merge", "--ff-only", "--no-autostash", candidate)
+    elif main == base:
+        check_adr_dates(control, repo, (base, prepared["remote_base"]["commit"]), candidate)
+        require(read_default(control, prepared, base) == intent["before"], "default changed before activation")
+        confirm_approval()
+        control.git(repo, "merge", "--ff-only", "--no-autostash", candidate)
     require(local_main(control, prepared) == candidate, "local main changed after activation")
     backing_main(control, prepared, candidate)
     after = read_default(control, prepared, candidate)
-    require(after["manifest"]["passthrough"] == intent["before"]["manifest"]["passthrough"],
+    require(same_passthrough(intent["before"], after),
             "protected local paths changed during activation; preserve and inspect")
     if kind == "jj":
         require(after["revision"]["commit"] == intent["successor"], "default successor changed")
+    confirm_approval()
     save(receipt_path, {**bindings, "before": intent["before"], "after": after,
                         "successor": intent["successor"], "recovery": intent["recovery"],
                         "externally_present": intent["externally_present"], "finished": now()})
@@ -2270,28 +2304,35 @@ def local_fact(path, prepared, control):
                 same_promoted_default(read_default(control, prepared, candidate), value["after"])
                 else "changed"), main
     if intent.exists():
-        value = load(intent)
-        current = read_default(control, prepared, candidate)
-        if main == base and current == value["before"]:
-            return "promoting", main
-        if main in (base, candidate) and current["revision"]["commit"] == value["successor"]:
-            return "promoting", main
+        if main in (base, candidate):
+            value = load(intent)
+            accepted = candidate if prepared["repository"]["kind"] == "jj" else main
+            current = read_default(control, prepared, accepted)
+            if main == base and current == value["before"]:
+                return "promoting", main
+            if (current["revision"]["commit"] == (value["successor"] or candidate) and
+                    same_passthrough(value["before"], current)):
+                return "promoting", main
         return "changed", main
     return ("unpromoted" if main == base and read_default(control, prepared, base) == prepared["default"]
             else "changed"), main
 
 
-def result_facts(path, prepared, control, publication):
+def result_records(path, prepared, publication):
     directory = Path(path).parent
     attempts = sorted((directory / "attempts").glob("*.json"), key=lambda item: item.stat().st_mtime_ns)
     latest = attempts[-1] if attempts else None
-    result = {"local": "unknown", "remote": "unknown", "externally_present": False,
-              "head": None, "endpoint": publication.endpoint,
-              "ref": publication.ref, "candidate": prepared["candidate"]["commit"],
-              "integration": str(path), "transaction": prepared["transaction"], "local_main": None,
-              "attempt": str(latest) if latest else None,
-              "promotion": str(directory / "local.json") if (directory / "local.json").exists() else None,
-              "returncode": load(latest).get("returncode") if latest else None}
+    receipt = directory / "local.json"
+    return {"local": "unknown", "remote": "unknown", "externally_present": False,
+            "head": None, "endpoint": publication.endpoint,
+            "ref": publication.ref, "candidate": prepared["candidate"]["commit"],
+            "integration": str(path), "transaction": prepared["transaction"], "local_main": None,
+            "attempt": str(latest) if latest else None, "promotion": str(receipt) if receipt.exists() else None,
+            "returncode": load(latest).get("returncode") if latest else None}
+
+
+def result_facts(path, prepared, control, publication):
+    result = result_records(path, prepared, publication)
     try:
         result["local"], result["local_main"] = local_fact(path, prepared, control)
     except (Rejected, OSError, subprocess.SubprocessError) as error:
@@ -2317,9 +2358,20 @@ def remote_facts(control, prepared, publication, result):
     return relation
 
 
+def check_uncertain_attempts(state, publication, head, relation):
+    if relation in ("current", "integrated"):
+        return
+    for previous_path in (state / "transactions").glob("*/attempts/*.json"):
+        previous = load(previous_path)
+        if (previous.get("status") in ("publishing", "unknown") and previous.get("argv") and
+                previous.get("remote_base") == head and previous.get("ref") == publication.ref and
+                publication_may_share_target(previous["target_identity"], publication.identity)):
+            raise Rejected("earlier publication is uncertain; inspect remote, never retry automatically")
+
+
 def status(args):
     path = physical_path(args.integration)
-    prepared, control = preparation(path)
+    prepared, control, _ = preparation(path)
     with integration_lock(prepared["repository"]):
         publication = selected_target(control, prepared, args.remote)
         result = result_facts(path, prepared, control, publication)
@@ -2343,63 +2395,69 @@ def land(args):
 
 def land_candidate(args):
     path = physical_path(args.integration)
-    prepared, control = preparation(path)
+    prepared, control, integration = preparation(path)
     repo, candidate = prepared["repository"]["root"], prepared["candidate"]["commit"]
     base, remote = prepared["base"]["commit"], prepared["remote_base"]["commit"]
     directory = path.parent
     with integration_lock(prepared["repository"]) as state:
-        require(preparation(path, control=control)[0] == prepared, "prepared integration changed while waiting for lock")
+        retained, record, bindings = landing_approval(args, integration, control)
         pending_promotion(state, prepared["transaction"])
-        publication = selected_target(control, prepared, args.remote)
-        result = result_facts(path, prepared, control, publication)
-        retained, record, checked_control = accepted_evidence(args.evidence, repo, control=control)
-        require(record["schema"] == 2 and record["integration"] == integration_binding(path, prepared),
-                "feature-only evidence cannot publish; verify the prepared integration")
-        require(control.identities == checked_control.identities, "landing controls differ from verification")
-        reviewed(args.review, record, retained)
         require(descendant(control, repo, base, candidate) and descendant(control, repo, remote, candidate),
                 "candidate is not fast-forward from both accepted baselines")
-        if prepared["repository"]["kind"] == "jj":
-            untracked = jj_read(control, repo, "bookmark", "list", "--tracked", "exact:" + prepared["branch"]).stdout
-            require(not untracked.strip(), "local main was retracked; prepare again")
-        relation = remote_facts(control, prepared, publication, result)
-        if relation in ("current", "integrated") and result["promotion"]:
-            require(result["local"] == "promoted", "local promotion changed; no new publication")
-            promote(path, prepared, control, retained, args.review)
-            return result
-        require(result["head"] == remote or result["promotion"],
-                "stale remote integration base; re-integrate, reverify and review")
-        # Unknown sends to this physical target/ref block every new send while
-        # their old expected head remains current, even for a different candidate.
-        for previous_path in (state / "transactions").glob("*/attempts/*.json"):
-            previous = load(previous_path)
-            if (previous.get("status") in ("publishing", "unknown") and
-                    previous.get("argv") and previous.get("ref") == publication.ref and
-                    publication_may_share_target(previous["target_identity"], publication.identity)):
-                require(result["head"] != previous["remote_base"] or relation in ("current", "integrated"),
-                        "earlier publication is uncertain; inspect remote, never retry automatically")
-        adr_recheck(control, record, retained)
-        receipt = promote(path, prepared, control, retained, args.review,
-                          externally_present=relation in ("current", "integrated"))
-        result.update(local="promoted", local_main=candidate, promotion=str(receipt))
-        # Rerun both sealed-history checks after local activation. Every mutable
-        # input and the complete live default are reopened after remote I/O.
+
+        def recheck_approval():
+            _, _, fresh_bindings = landing_approval(args, integration, control)
+            require(fresh_bindings == bindings, "verification evidence or review changed during landing")
+            if prepared["repository"]["kind"] == "jj":
+                tracked = jj_read(control, repo, "bookmark", "list", "--tracked", "exact:" + prepared["branch"]).stdout
+                require(not tracked.strip(), "local main was retracked; prepare again")
+
+        def confirm_approval():
+            # Local preflight and retention commands can run after full admission.
+            # Reopen the pinned bytes without accepting a replacement approval.
+            review = physical_path(args.review, entry=True)
+            require(physical_path(args.evidence) == retained and str(review) == bindings["review"]["path"] and
+                    digest(path) == integration["sha256"] and
+                    digest(retained / "evidence.json") == bindings["evidence"]["sha256"] and
+                    digest(review) == bindings["review"]["sha256"],
+                    "prepared integration, verification evidence or review changed during landing")
+            validate_check_outputs(retained, record)
+
         publication = selected_target(control, prepared, args.remote)
-        adr_recheck(control, record, retained)
+        result = result_records(path, prepared, publication)
         relation = remote_facts(control, prepared, publication, result)
-        if relation in ("current", "integrated"):
+        present = relation in ("current", "integrated")
+        check_uncertain_attempts(state, publication, result["head"], relation)
+        require(result["head"] == remote or (present and result["promotion"]),
+                "stale remote integration base; re-integrate, reverify and review")
+        adr_recheck(control, record, retained)
+        publication = selected_target(control, prepared, args.remote, observed=publication)
+        activation_head = remote_head(control, repo, publication)
+        if activation_head != result["head"]:
+            check_uncertain_attempts(state, publication, activation_head, "not-integrated")
+            raise Rejected("remote changed before local promotion; prepare again")
+        selected_target(control, prepared, args.remote, observed=publication)
+        recheck_approval()
+        receipt = promote(directory, prepared, control, bindings, confirm_approval, externally_present=present)
+        result.update(local="promoted", local_main=candidate, promotion=str(receipt))
+        if present:
+            confirm_approval()
+            return result
+
+        adr_recheck(control, record, retained)
+        publication = selected_target(control, prepared, args.remote)
+        result["endpoint"] = publication.endpoint
+        relation = remote_facts(control, prepared, publication, result)
+        present = relation in ("current", "integrated")
+        check_uncertain_attempts(state, publication, result["head"], relation)
+        require(present or result["head"] == remote, "remote changed after local promotion; prepare again")
+        recheck_approval()
+        promotion_sha256 = validated_promotion(receipt, prepared, control, bindings)
+        publication = selected_target(control, prepared, args.remote, observed=publication)
+        confirm_approval()
+        if present:
             result["externally_present"] = True
             return result
-        require(result["head"] == remote, "remote changed after local promotion; prepare again")
-        # A transport observation can block while another writer changes live
-        # files. Recheck after it, before the first snapshot-capable send hook.
-        require(preparation(path, control=control)[0] == prepared, "prepared integration changed before publication")
-        _, fresh_record, _ = accepted_evidence(args.evidence, repo, control=control)
-        require(fresh_record == record, "verification evidence changed before publication")
-        reviewed(args.review, record, retained)
-        selected_target(control, prepared, args.remote)
-        promote(path, prepared, control, retained, args.review)
-        require(result["local"] == "promoted", "local promotion changed before publication")
         attempts = state_directory(directory / "attempts")
         journal = attempts / (uuid.uuid4().hex + ".json")
         ref = publication.ref
@@ -2409,7 +2467,7 @@ def land_candidate(args):
                 f"--force-with-lease={ref}:{remote}", publication.alias, f"{candidate}:{ref}"]
         attempt = {"schema": 2, "candidate": candidate, "remote_base": remote, "ref": ref,
                    "target_identity": publication.identity, "endpoint": publication.endpoint,
-                   "integration": integration_binding(path, prepared), "promotion": digest(directory / "local.json"),
+                   "integration": integration, "promotion": promotion_sha256,
                    "argv": [control.path("git"), "--no-replace-objects", *argv],
                    "transport_config": dict(publication.config), "status": "publishing",
                    "head_before": remote, "head_after": None, "returncode": None, "reason": None,
