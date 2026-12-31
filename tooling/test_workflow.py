@@ -3326,5 +3326,64 @@ class WorkflowCLI(unittest.TestCase):
         self.assertEqual(count.read_text().splitlines(), ["receive", "receive"])
         self.assertEqual((self.central / "docs/adr/0002/README.md").read_text(), entry.read_text())
 
+    def test_empty_default_directories_survive_landing_but_late_symlinks_refuse(self):
+        (self.seed / ".gitignore").write_text("/tooling/local/settings.cache\n")
+        self.base = self.record(self.seed, self.base, "base ignores local settings")
+        self.run_command("git", "-C", self.seed, "push", self.remote, f"{self.base}:refs/heads/main")
+        candidate = self.candidate()
+        self.native_central(colocated=True)
+        local = self.central / "tooling/local"
+        empty = local / "empty"
+        empty.mkdir(parents=True)
+        empty.chmod(0o750)
+        settings = local / "settings.cache"
+        settings.write_bytes(b"unowned settings\x00\n")
+        directories = (local, empty)
+        before_dirs = [path.lstat() for path in directories]
+        evidence, _ = self.delivery_verify(candidate)
+        review, _ = self.review(evidence)
+
+        outside = self.root / "outside"
+        outside.write_text("outside target\n")
+        link = empty / "untracked"
+        link.symlink_to(outside)
+        before = self.jj_oid(self.central, "@")
+        index = (self.central / ".git/index").read_bytes()
+        count = self.root / "receives"
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text(f"#!/bin/sh\ncat >> '{count}'\n")
+        hook.chmod(0o755)
+        result = self.land(evidence, review, good=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.jj_oid(self.central, "@"), before)
+        self.assertEqual(self.jj_oid(self.central, "main"), self.base)
+        self.assertEqual((self.central / ".git/index").read_bytes(), index)
+        self.assertEqual(self.head(), self.base)
+        self.assertFalse(count.exists())
+        self.assertFalse((self.central / "feature.txt").exists())
+        self.assertEqual(link.readlink(), outside)
+        self.assertEqual(outside.read_text(), "outside target\n")
+
+        link.unlink()
+        self.land(evidence, review)
+        successor = self.jj_oid(self.central, "@")
+        self.assertEqual(self.jj_oid(self.central, "@-"), candidate)
+        self.assertEqual(self.jj_oid(self.central, "main"), candidate)
+        self.assertEqual(self.head(), candidate)
+        self.assertEqual(count.read_text().splitlines(), [f"{self.base} {candidate} refs/heads/main"])
+        self.assertEqual((self.central / "feature.txt").read_text(), "feature\n")
+        self.run_command("jj", "--at-op=@", "-R", self.central, "status")
+        self.assertEqual(self.jj_oid(self.central, "@"), successor)
+        self.assertEqual(json.loads(self.observe(evidence).stdout)["local"], "promoted")
+        self.land(evidence, review)
+        self.assertEqual(self.jj_oid(self.central, "@"), successor)
+        self.assertEqual(count.read_text().splitlines(), [f"{self.base} {candidate} refs/heads/main"])
+        self.assertEqual(list(empty.iterdir()), [])
+        self.assertEqual(settings.read_bytes(), b"unowned settings\x00\n")
+        for path, old in zip(directories, before_dirs):
+            new = path.lstat()
+            self.assertTrue(os.path.samestat(old, new), path)
+            self.assertEqual(old.st_mode, new.st_mode, path)
+
 if __name__ == "__main__":
     unittest.main()

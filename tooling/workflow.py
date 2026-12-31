@@ -2004,7 +2004,7 @@ def manifest(control, repo, oid, candidate=None):
     expected = tree_manifest(control, repo, oid)
     future = tree_manifest(control, repo, candidate) if candidate and candidate != oid else expected
     tracked = tuple(footprint(name) for name in expected.keys() | future.keys())
-    actual, ignored = {}, []
+    actual, passthrough = {}, []
     directories = {str(parent) for name in expected for parent in Path(name).parents if str(parent) != "."}
     algorithm = "sha256" if len(oid) == 64 else "sha1"
     def walk(directory):
@@ -2020,26 +2020,27 @@ def manifest(control, repo, oid, candidate=None):
                         repo, "--work-tree", repo, "-c", "core.bare=false", "check-ignore",
                         "--no-index", "--quiet", "--", relative + ("/" if is_directory else ""), ok=False)
                     require(classification.returncode in (0, 1), "cannot classify live default ignore policy")
-                    if classification.returncode == 0:
-                        key = footprint(relative)
-                        require(not any(key == name or name.startswith(key + "/") or key.startswith(name + "/")
-                                        for name in tracked), f"ignored default path collides with checkout: {relative}")
-                        require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or is_directory,
-                                f"unsupported ignored entry: {relative}")
-                        item = {"path": relative, "object": [info.st_dev, info.st_ino], "mode": info.st_mode,
-                                "mtime": info.st_mtime_ns, "ctime": info.st_ctime_ns}
+                    ignored = classification.returncode == 0
+                    require(ignored or is_directory, f"default has nonignored untracked work: {relative}")
+                    key = footprint(relative)
+                    label = "ignored" if ignored else "untracked directory"
+                    require(not any(key == name or name.startswith(key + "/") or key.startswith(name + "/")
+                                    for name in tracked), f"{label} default path collides with checkout: {relative}")
+                    require(stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or is_directory,
+                            f"unsupported ignored entry: {relative}")
+                    item = {"kind": "ignored" if ignored else "empty-directory", "path": relative,
+                            "object": [info.st_dev, info.st_ino], "mode": info.st_mode}
+                    if ignored:
+                        item.update(mtime=info.st_mtime_ns, ctime=info.st_ctime_ns)
                         if stat.S_ISLNK(info.st_mode):
                             item["target"] = os.readlink(entry.path)
-                        ignored.append(item)
+                    passthrough.append(item)
+                    if ignored:
                         continue
-                    require(is_directory, f"default has nonignored untracked work: {relative}")
                 if is_directory:
+                    # Nonignored directories are metadata only if every child
+                    # is another such directory or an already-safe ignored root.
                     walk(Path(entry.path))
-                    # An untracked directory containing only ignored roots is
-                    # permitted; an empty unignored directory is not.
-                    require(relative in directories or any(
-                        item["path"].startswith(relative + "/") for item in ignored),
-                        f"unexpected default directory: {relative}")
                     continue
                 h = hashlib.new(algorithm)
                 if stat.S_ISLNK(info.st_mode):
@@ -2061,12 +2062,12 @@ def manifest(control, repo, oid, candidate=None):
                 actual[relative] = [mode, h.hexdigest()]
     walk(Path(repo))
     require(actual == expected, "default has dirty or missing tracked files")
-    if ignored:
+    if passthrough:
         policy = lambda values: {name: value for name, value in values.items() if Path(name).name == ".gitignore"}
         require(policy(expected) == policy(future),
-                "tracked ignore-policy changes with protected ignored data require explicit resolution")
+                "tracked ignore-policy changes with protected local paths require explicit resolution")
     return {"source": hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest(),
-            "ignored": sorted(ignored, key=lambda item: item["path"])}
+            "passthrough": sorted(passthrough, key=lambda item: item["path"])}
 
 
 def read_default(control, prepared, accepted):
@@ -2150,6 +2151,12 @@ def adr_recheck(control, record, retained):
     validate_external(record)
 
 
+def same_promoted_default(current, sealed):
+    # Writable jj observations can advance this op without changing the accepted checkout.
+    return current.keys() == sealed.keys() and all(
+        name == "working_copy_operation" or current[name] == value for name, value in sealed.items())
+
+
 def promote(path, prepared, control, evidence, review, *, externally_present=False):
     directory = Path(path).parent
     intent_path, receipt_path = directory / "promotion-intent.json", directory / "local.json"
@@ -2160,7 +2167,8 @@ def promote(path, prepared, control, evidence, review, *, externally_present=Fal
         receipt = load(receipt_path)
         require(all(receipt.get(key) == value for key, value in bindings.items()), "stale local promotion receipt")
         require(local_main(control, prepared) == candidate and
-                read_default(control, prepared, candidate) == receipt["after"], "local promotion changed")
+                same_promoted_default(read_default(control, prepared, candidate), receipt["after"]),
+                "local promotion changed")
         backing_main(control, prepared, candidate)
         return receipt_path
     if intent_path.exists():
@@ -2239,8 +2247,8 @@ def promote(path, prepared, control, evidence, review, *, externally_present=Fal
     require(local_main(control, prepared) == candidate, "local main changed after activation")
     backing_main(control, prepared, candidate)
     after = read_default(control, prepared, candidate)
-    require(after["manifest"]["ignored"] == intent["before"]["manifest"]["ignored"],
-            "protected ignored paths changed during activation; preserve and inspect")
+    require(after["manifest"]["passthrough"] == intent["before"]["manifest"]["passthrough"],
+            "protected local paths changed during activation; preserve and inspect")
     if kind == "jj":
         require(after["revision"]["commit"] == intent["successor"], "default successor changed")
     save(receipt_path, {**bindings, "before": intent["before"], "after": after,
@@ -2258,7 +2266,8 @@ def local_fact(path, prepared, control):
     if receipt.exists():
         value = load(receipt)
         backing_main(control, prepared, candidate)
-        return ("promoted" if main == candidate and read_default(control, prepared, candidate) == value["after"]
+        return ("promoted" if main == candidate and
+                same_promoted_default(read_default(control, prepared, candidate), value["after"])
                 else "changed"), main
     if intent.exists():
         value = load(intent)
